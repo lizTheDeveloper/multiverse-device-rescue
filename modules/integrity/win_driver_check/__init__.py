@@ -25,39 +25,48 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "20s"
 
+    emits_codes = ["integrity.win_driver_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
-        # Check for devices with problems
+        # Devices Windows reports as having a problem (only devices that are
+        # plugged in/present: Windows keeps "Unknown" ghosts of old hardware).
         problem_devices = self._get_problem_devices()
-        if problem_devices:
-            for device in problem_devices:
-                findings.append(
-                    Finding(
-                        title=f"Problem with: {device['friendly_name']}",
-                        description=(
-                            f"Your computer is reporting a problem with the {device['friendly_name']} "
-                            f"({device['class']}). The status is: {device['status']}. "
-                            "This usually means the software that controls this hardware "
-                            "is missing, outdated, or the hardware itself is failing. "
-                            "\n\n"
-                            "What to do: Open Device Manager, find this device, and check "
-                            "for a yellow warning icon. If you see one, right-click it "
-                            "and choose 'Update driver'."
-                        ),
-                        severity=Severity.CRITICAL,
-                        category=self.category,
-                        data={
-                            "check": "problem_device",
-                            "friendly_name": device["friendly_name"],
-                            "class": device["class"],
-                            "status": device["status"],
-                        },
-                    )
+        if problem_devices is None:
+            not_checked.append("devices reporting a problem")
+            problem_devices = []
+        for device in problem_devices:
+            findings.append(
+                Finding(
+                    title=f"Problem with: {device['friendly_name']}",
+                    description=(
+                        f"Your computer is reporting a problem with the {device['friendly_name']} "
+                        f"({device['class']}). The status is: {device['status']}. "
+                        "This usually means the software that controls this hardware "
+                        "is missing, outdated, or the hardware itself is failing. "
+                        "\n\n"
+                        "What to do: Open Device Manager, find this device, and check "
+                        "for a yellow warning icon. If you see one, right-click it "
+                        "and choose 'Update driver'."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    data={
+                        "check": "problem_device",
+                        "friendly_name": device["friendly_name"],
+                        "class": device["class"],
+                        "status": device["status"],
+                    },
                 )
+            )
 
-        # Check for unsigned drivers
+        # Drivers Windows itself says are not digitally signed
         unsigned_drivers = self._get_unsigned_drivers()
+        if unsigned_drivers is None:
+            not_checked.append("unsigned drivers")
+            unsigned_drivers = []
         if unsigned_drivers:
             findings.append(
                 Finding(
@@ -84,24 +93,35 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for stopped drivers
-        stopped_drivers = self._get_stopped_drivers()
+        # Installed drivers: the list gives the total and which automatic ones are stopped
+        rows = self._get_driver_rows()
+        stopped_drivers: list[str] = []
+        total_drivers = None
+        if rows is None:
+            not_checked.append("the list of installed drivers")
+        else:
+            total_drivers = len(rows)
+            stopped_drivers = [
+                r["name"] for r in rows
+                if r["state"].lower() == "stopped"
+                and r["start_mode"].lower() in ("auto", "boot", "system")
+            ]
         if stopped_drivers:
             findings.append(
                 Finding(
-                    title=f"{len(stopped_drivers)} driver(s) are currently stopped",
+                    title=f"{len(stopped_drivers)} automatic driver(s) are currently stopped",
                     description=(
-                        f"Windows lists {len(stopped_drivers)} driver(s) as 'stopped'. "
-                        "This usually means the software for a piece of hardware is not "
-                        "running right now. This is often normal for devices you don't "
-                        "use (like a USB stick that is unplugged) or after a recent update. "
+                        f"Windows lists {len(stopped_drivers)} driver(s) set to start "
+                        "automatically that are not running right now. "
+                        "This is common: many drivers start only when their hardware "
+                        "is used, or after a recent update. "
                         "\n\n"
                         f"Examples: {', '.join(stopped_drivers[:3])}.\n\n"
                         "What to do: Nothing right now. If a specific device (like your "
                         "mouse or camera) isn't working, restart your computer to see "
                         "if it comes back."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "stopped_drivers",
@@ -111,8 +131,11 @@ class Module(ModuleBase):
                 )
             )
 
-        # Get recently updated drivers
+        # Recently updated drivers (needs administrator)
         recent_drivers = self._get_recent_drivers()
+        if recent_drivers is None:
+            not_checked.append("recently updated drivers (needs administrator)")
+            recent_drivers = []
         if recent_drivers:
             findings.append(
                 Finding(
@@ -134,35 +157,46 @@ class Module(ModuleBase):
                 )
             )
 
-        # Get driver summary
-        total_drivers = self._get_total_driver_count()
-        if total_drivers >= 0:
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some driver checks could not run",
+                    description=(
+                        "These could not be read, so they were not checked: "
+                        + ", ".join(not_checked)
+                        + ". That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_driver_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
+
+        # Summary: only claim what was actually looked at
+        if total_drivers is not None:
             summary = {
                 "total": total_drivers,
                 "problematic": len(problem_devices),
-                "unsigned": len(unsigned_drivers) if unsigned_drivers else 0,
-                "stopped": len(stopped_drivers) if stopped_drivers else 0,
-                "recent": len(recent_drivers) if recent_drivers else 0,
+                "unsigned": len(unsigned_drivers),
+                "stopped": len(stopped_drivers),
+                "recent": len(recent_drivers),
             }
-
-            status_msg = "all drivers healthy"
-            if problem_devices or unsigned_drivers or stopped_drivers:
+            if problem_devices or unsigned_drivers:
                 status_msg = "issues detected"
-                description = (
-                    f"Total drivers installed: {summary['total']}. "
-                    f"Problematic: {summary['problematic']}, "
-                    f"Unsigned: {summary['unsigned']}, "
-                    f"Stopped: {summary['stopped']}, "
-                    f"Recently updated (30 days): {summary['recent']}. "
-                    "Review driver issues above and keep drivers updated."
-                )
+            elif not_checked:
+                status_msg = "partly checked"
             else:
-                description = (
-                    f"All {summary['total']} drivers are healthy and functioning properly. "
-                    f"No problematic devices, unsigned drivers, or stopped drivers detected. "
-                    "Keep drivers updated for stability and security."
-                )
-
+                status_msg = "no problems found"
+            description = (
+                f"Total drivers installed: {summary['total']}. "
+                f"Devices with a problem: {summary['problematic']}, "
+                f"Unsigned: {summary['unsigned']}, "
+                f"Automatic but stopped: {summary['stopped']}, "
+                f"Recently updated (30 days): {summary['recent']}."
+            )
+            if not_checked:
+                description += " Some checks could not run; see the note above."
             findings.append(
                 Finding(
                     title=f"Driver status: {status_msg}",
@@ -289,105 +323,90 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_problem_devices(self) -> list[dict]:
-        """Get devices with problem status via PowerShell Get-PnpDevice."""
+    @staticmethod
+    def _run(cmd: list[str], timeout: int = 60):
         try:
-            ps_cmd = (
-                "Get-PnpDevice | Where-Object {$_.Status -ne 'OK'} | "
-                "Select-Object Status, Class, FriendlyName, InstanceId | ConvertTo-Json"
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                stdin=subprocess.DEVNULL,
             )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if result.returncode != 0:
-                return []
-
-            return _parse_pnp_devices(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
-            return []
+            return None
 
-    def _get_unsigned_drivers(self) -> list[str]:
-        """Get unsigned drivers via PowerShell Get-WmiObject."""
+    def _get_problem_devices(self) -> list[dict] | None:
+        """Present devices whose status is Error or Degraded; None if unreadable."""
+        ps_cmd = (
+            "@(Get-PnpDevice -PresentOnly | "
+            "Where-Object { $_.Status -eq 'Error' -or $_.Status -eq 'Degraded' } | "
+            "Select-Object Status, Class, FriendlyName, InstanceId) | ConvertTo-Json"
+        )
+        result = self._run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        if result is None or result.returncode != 0:
+            return None
+        return _parse_pnp_devices(result.stdout)
+
+    def _get_unsigned_drivers(self) -> list[str] | None:
+        """Names of installed, non-Microsoft drivers Windows reports as unsigned.
+
+        ``Win32_SystemDriver`` has no signature property; ``Win32_PnPSignedDriver``
+        has ``IsSigned``. None if unreadable.
+        """
+        ps_cmd = (
+            "@(Get-CimInstance Win32_PnPSignedDriver | "
+            "Where-Object { $_.IsSigned -eq $false -and $_.DeviceName -and "
+            "$_.DriverProviderName -ne 'Microsoft' } | "
+            "Select-Object -ExpandProperty DeviceName) | ConvertTo-Json"
+        )
+        result = self._run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        if result is None or result.returncode != 0:
+            return None
+        return _parse_string_array(result.stdout)
+
+    def _get_driver_rows(self) -> list[dict] | None:
+        """Installed drivers from ``driverquery /v /fo CSV``; None if unreadable.
+
+        Real columns: "Module Name","Display Name","Description","Driver Type",
+        "Start Mode","State","Status",... (English headings; other languages make
+        the columns unfindable, which is reported as not checked).
+        """
+        result = self._run(["driverquery", "/v", "/fo", "CSV"], timeout=120)
+        if result is None or result.returncode != 0:
+            return None
+        lines = [l for l in result.stdout.splitlines() if l.strip()]
+        if len(lines) < 2:
+            return None
+        headers = [h.strip().lower() for h in _parse_csv_line(lines[0])]
         try:
-            ps_cmd = (
-                "Get-WmiObject Win32_SystemDriver | Where-Object {$_.IsSigned -eq $false} | "
-                "Select-Object -ExpandProperty Name | ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if result.returncode != 0:
-                return []
+            name_i = headers.index("module name")
+            mode_i = headers.index("start mode")
+            state_i = headers.index("state")
+        except ValueError:
+            return None
+        rows = []
+        for line in lines[1:]:
+            fields = _parse_csv_line(line)
+            if len(fields) > max(name_i, mode_i, state_i):
+                rows.append({
+                    "name": fields[name_i],
+                    "start_mode": fields[mode_i],
+                    "state": fields[state_i],
+                })
+        return rows
 
-            return _parse_string_array(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return []
-
-    def _get_stopped_drivers(self) -> list[str]:
-        """Get drivers in stopped state via driverquery."""
-        try:
-            result = subprocess.run(
-                ["driverquery", "/v", "/fo", "CSV"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if result.returncode != 0:
-                return []
-
-            return _parse_driverquery_csv(result.stdout, "State", "Stopped")
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return []
-
-    def _get_recent_drivers(self) -> list[str]:
-        """Get recently updated drivers (last 30 days) via PowerShell Get-WindowsDriver."""
-        try:
-            ps_cmd = (
-                "Get-WindowsDriver -Online -ErrorAction SilentlyContinue | "
-                "Where-Object {$_.Date -gt (Get-Date).AddDays(-30)} | "
-                "Select-Object -ExpandProperty OriginalFileName | ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if result.returncode != 0:
-                return []
-
-            return _parse_string_array(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return []
-
-    def _get_total_driver_count(self) -> int:
-        """Get total installed driver count via driverquery."""
-        try:
-            result = subprocess.run(
-                ["driverquery"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if result.returncode != 0:
-                return -1
-
-            # Count lines: skip header (2 lines) and count data rows
-            lines = [line.strip() for line in result.stdout.split("\n") if line.strip()]
-            if len(lines) > 2:
-                return len(lines) - 2
-            return 0
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return -1
+    def _get_recent_drivers(self) -> list[str] | None:
+        """Driver packages added in the last 30 days (needs administrator); None if unreadable."""
+        ps_cmd = (
+            "@(Get-WindowsDriver -Online -ErrorAction Stop | "
+            "Where-Object {$_.Date -gt (Get-Date).AddDays(-30)} | "
+            "Select-Object -ExpandProperty OriginalFileName) | ConvertTo-Json"
+        )
+        result = self._run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        if result is None or result.returncode != 0:
+            return None
+        return _parse_string_array(result.stdout)
 
 
-def _parse_pnp_devices(json_output: str) -> list[dict]:
+def _parse_pnp_devices(json_output: str) -> list[dict] | None:
     """Parse PowerShell JSON output from Get-PnpDevice."""
     devices = []
 
@@ -402,19 +421,19 @@ def _parse_pnp_devices(json_output: str) -> list[dict]:
         for device in data:
             devices.append(
                 {
-                    "status": device.get("Status", "Unknown"),
-                    "class": device.get("Class", "Unknown"),
-                    "friendly_name": device.get("FriendlyName", "Unknown"),
-                    "instance_id": device.get("InstanceId", "Unknown"),
+                    "status": device.get("Status") or "not reported",
+                    "class": device.get("Class") or "unclassified device",
+                    "friendly_name": device.get("FriendlyName") or device.get("InstanceId") or "an unnamed device",
+                    "instance_id": device.get("InstanceId") or "",
                 }
             )
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        pass
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
     return devices
 
 
-def _parse_string_array(json_output: str) -> list[str]:
+def _parse_string_array(json_output: str) -> list[str] | None:
     """Parse PowerShell JSON output as array of strings."""
     items = []
 
@@ -428,7 +447,7 @@ def _parse_string_array(json_output: str) -> list[str]:
         elif isinstance(data, str):
             items = [data]
     except (json.JSONDecodeError, ValueError, TypeError):
-        pass
+        return None
 
     return items
 
