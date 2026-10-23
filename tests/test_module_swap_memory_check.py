@@ -102,9 +102,9 @@ class TestSwapMemoryCheckPageOuts:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                       0.\n"
-            "Pages pageins:                    500000.\n"
-            "Pages pageouts:                 1500000.\n"
+            "Pages occupied by compressor:                       0.\n"
+            "Pageins:                    500000.\n"
+            "Pageouts:                 1500000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 100.00M  free = 3996.00M  (encrypted)"
 
@@ -118,12 +118,9 @@ class TestSwapMemoryCheckPageOuts:
 
             result = mod.check(profile)
 
-        assert result.has_issues
-        warning_finding = next(
-            (f for f in result.findings if f.data.get("check") == "high_page_outs"), None
-        )
-        assert warning_finding is not None
-        assert warning_finding.severity == Severity.WARNING
+        # Pageouts is a total since boot; a big total alone is not a warning
+        assert not [f for f in result.findings if f.severity == Severity.WARNING]
+        assert next(f for f in result.findings if f.data.get("check") == "page_activity").data["page_outs"] == 1_500_000
 
     def test_normal_page_outs(self):
         """Test that normal page-out activity doesn't trigger warning."""
@@ -136,9 +133,9 @@ class TestSwapMemoryCheckPageOuts:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                       0.\n"
-            "Pages pageins:                     50000.\n"
-            "Pages pageouts:                   100000.\n"
+            "Pages occupied by compressor:                       0.\n"
+            "Pageins:                     50000.\n"
+            "Pageouts:                   100000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 50.00M  free = 4046.00M  (encrypted)"
 
@@ -171,12 +168,12 @@ class TestSwapMemoryCheckMemoryPressure:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                 100000.\n"
-            "Pages pageins:                    500000.\n"
-            "Pages pageouts:                   500000.\n"
+            "Pages occupied by compressor:                 100000.\n"
+            "Pageins:                    500000.\n"
+            "Pageouts:                   500000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 2048.00M  free = 2048.00M  (encrypted)"
-        pressure_output = "kern.memorystatus_vm_pressure_level: 2"  # Critical
+        pressure_output = "kern.memorystatus_vm_pressure_level: 4"  # Critical (1 normal, 2 warn, 4 critical)
 
         with patch("subprocess.run") as mock_run:
             mock_results = [
@@ -206,9 +203,9 @@ class TestSwapMemoryCheckMemoryPressure:
             "Pages active:                     3000000.\n"
             "Pages inactive:                   2000000.\n"
             "Pages wired down:                 1000000.\n"
-            "Pages compressed:                       0.\n"
-            "Pages pageins:                     50000.\n"
-            "Pages pageouts:                    50000.\n"
+            "Pages occupied by compressor:                       0.\n"
+            "Pageins:                     50000.\n"
+            "Pageouts:                    50000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 10.00M  free = 4086.00M  (encrypted)"
         pressure_output = "kern.memorystatus_vm_pressure_level: 0"  # Normal
@@ -242,9 +239,9 @@ class TestSwapMemoryCheckInfoFindings:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                       0.\n"
-            "Pages pageins:                     50000.\n"
-            "Pages pageouts:                    50000.\n"
+            "Pages occupied by compressor:                       0.\n"
+            "Pageins:                     50000.\n"
+            "Pageouts:                    50000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 512.00M  free = 3584.00M  (encrypted)"
 
@@ -276,9 +273,9 @@ class TestSwapMemoryCheckInfoFindings:
             "Pages active:                     2000000.\n"
             "Pages inactive:                   1500000.\n"
             "Pages wired down:                  500000.\n"
-            "Pages compressed:                  100000.\n"
-            "Pages pageins:                    100000.\n"
-            "Pages pageouts:                   100000.\n"
+            "Pages occupied by compressor:                  100000.\n"
+            "Pageins:                    100000.\n"
+            "Pageouts:                   100000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 100.00M  free = 3996.00M  (encrypted)"
 
@@ -311,9 +308,9 @@ class TestSwapMemoryCheckInfoFindings:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                       0.\n"
-            "Pages pageins:                    500000.\n"
-            "Pages pageouts:                   200000.\n"
+            "Pages occupied by compressor:                       0.\n"
+            "Pageins:                    500000.\n"
+            "Pageouts:                   200000.\n"
         )
         swap_output = "vm.swapusage: total = 4096.00M  used = 100.00M  free = 3996.00M  (encrypted)"
 
@@ -332,8 +329,8 @@ class TestSwapMemoryCheckInfoFindings:
         )
         assert activity_finding is not None
         assert activity_finding.severity == Severity.INFO
-        assert "Page-ins: 500,000" in activity_finding.description
-        assert "Page-outs: 200,000" in activity_finding.description
+        assert "page-ins: 500,000" in activity_finding.description
+        assert "page-outs: 200,000" in activity_finding.description
 
 
 class TestSwapMemoryCheckFix:
@@ -356,25 +353,6 @@ class TestSwapMemoryCheckFix:
         assert fix.actions[0].success
         assert fix.actions[0].risk_level == RiskLevel.SAFE
         assert "Activity Monitor" in fix.actions[0].description
-
-    def test_fix_high_page_outs(self):
-        """Test fix actions for high page-out activity."""
-        mod = _get_module()
-        from rescue.models import CheckResult, Finding
-
-        finding = Finding(
-            title="Warning: High page-out activity detected",
-            description="Test",
-            severity=Severity.WARNING,
-            category="performance",
-            data={"check": "high_page_outs"},
-        )
-        check = CheckResult(module_name=mod.name, findings=[finding])
-        fix = mod.fix(check, Mode.MANUAL)
-
-        assert len(fix.actions) > 0
-        assert fix.actions[0].success
-        assert "thrashing" in fix.actions[0].title.lower()
 
     def test_fix_critical_memory_pressure(self):
         """Test fix actions for critical memory pressure."""
@@ -426,9 +404,9 @@ class TestSwapMemoryCheckParseVmStat:
             "Pages active:                      500000.\n"
             "Pages inactive:                    300000.\n"
             "Pages wired down:                  200000.\n"
-            "Pages compressed:                  100000.\n"
-            "Pages pageins:                    150000.\n"
-            "Pages pageouts:                   200000.\n"
+            "Pages occupied by compressor:                  100000.\n"
+            "Pageins:                    150000.\n"
+            "Pageouts:                   200000.\n"
         )
         info = {}
         mod._parse_vm_stat(vm_stat_output, info)
@@ -441,3 +419,68 @@ class TestSwapMemoryCheckParseVmStat:
         assert info["compressed_pages"] == 100000
         assert info["page_ins"] == 150000
         assert info["page_outs"] == 200000
+
+
+# Captured from `vm_stat` on macOS 26 (Apple silicon, 16 KB pages).
+REAL_VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                             1255652.
+Pages active:                            669951.
+Pages inactive:                          660813.
+Pages speculative:                         7428.
+Pages throttled:                              0.
+Pages wired down:                        365946.
+Pages purgeable:                          49383.
+"Translation faults":               10967172409.
+Pages stored in compressor:             3164214.
+Pages occupied by compressor:           1177505.
+Pageins:                             6903788025.
+Pageouts:                               1041317.
+Swapins:                                2169377.
+Swapouts:                               3432944.
+"""
+
+
+def test_real_vm_stat_compressed_and_page_counters():
+    mod = _get_module()
+    info = {}
+    mod._parse_vm_stat(REAL_VM_STAT, info)
+    assert info["compressed_pages"] == 1177505
+    assert info["page_ins"] == 6903788025
+    assert info["page_outs"] == 1041317
+    assert info["wired_pages"] == 365946
+    assert info["page_size"] == 16384
+
+
+def test_real_vm_stat_big_pageouts_total_is_not_a_warning_and_level_1_is_quiet():
+    mod = _get_module()
+    profile = _make_profile()
+    with patch("subprocess.run") as mock_run:
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="vm.swapusage: total = 9216.00M  used = 7831.75M  free = 1384.25M  (encrypted)"),
+            MagicMock(returncode=0, stdout=REAL_VM_STAT),
+            MagicMock(returncode=0, stdout="kern.memorystatus_vm_pressure_level: 1"),
+        ]
+        result = mod.check(profile)
+    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+    stats = next(f for f in result.findings if f.data.get("check") == "memory_stats")
+    assert stats.data["compressed_bytes"] == 1177505 * 16384
+
+
+def test_pressure_level_2_is_info_not_critical():
+    mod = _get_module()
+    with patch("subprocess.run") as mock_run:
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="vm.swapusage: total = 1024.00M  used = 10.00M  free = 1014.00M"),
+            MagicMock(returncode=0, stdout=REAL_VM_STAT),
+            MagicMock(returncode=0, stdout="kern.memorystatus_vm_pressure_level: 2"),
+        ]
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "critical_memory_pressure" for f in result.findings)
+    assert any(f.data.get("check") == "elevated_memory_pressure" and f.severity == Severity.INFO for f in result.findings)
+
+
+def test_unreadable_memory_commands_are_unsupported():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=OSError("nope")):
+        result = mod.check(_make_profile())
+    assert result.supported is False
