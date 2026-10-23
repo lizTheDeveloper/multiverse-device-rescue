@@ -223,7 +223,7 @@ def test_linux_clean_machine_no_warnings():
     result = _check(Platform.LINUX, ss=(FIX / "clean_linux_ss.txt").read_text())
     assert not _warnings(result)
     listed = [f for f in result.findings if f.data.get("check") == "listening_ports"]
-    assert listed and listed[0].data["count"] == 3
+    assert listed and listed[0].data["count"] == 2  # sshd on IPv4+IPv6 is one port, plus cupsd
 
 
 def test_windows_clean_machine_no_warnings():
@@ -314,3 +314,20 @@ def test_skips_data_count_commands():
     with patch("rescue.command.run", side_effect=run):
         _get_module().check(_make_profile(Platform.LINUX))
     assert seen == [["ss", "-tunapH"]]
+
+
+def test_same_port_on_ipv4_and_ipv6_is_one_port_and_scope_is_stated():
+    """Real Mac: 22 sockets were reported as '22 ports'; each port was listed for IPv4 and IPv6."""
+    lsof = (
+        "COMMAND   PID  USER  FD   TYPE             DEVICE SIZE/OFF NODE NAME\n"
+        "ControlCe 100 me    8u  IPv4  0x1 0t0 TCP *:7000 (LISTEN)\n"
+        "ControlCe 100 me    9u  IPv6  0x2 0t0 TCP *:7000 (LISTEN)\n"
+        "redis-ser 200 me    6u  IPv4  0x3 0t0 TCP 127.0.0.1:6379 (LISTEN)\n"
+        "redis-ser 200 me    7u  IPv6  0x4 0t0 TCP [::1]:6379 (LISTEN)\n"
+    )
+    result = _check(lsof=lsof)
+    listed = [f for f in result.findings if f.data.get("check") == "listening_ports"][0]
+    assert listed.data["count"] == 2
+    assert listed.data["open_to_network"] == 1
+    assert "ControlCe" in listed.data["ports"][0] and "open to your whole network" in listed.data["ports"][0]
+    assert "this computer only" in listed.data["ports"][1]
