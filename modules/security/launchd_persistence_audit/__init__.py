@@ -79,6 +79,8 @@ class Module(ModuleBase):
         ".cargo", ".rustup", ".rbenv", ".rvm", ".fnm", ".npm", ".npm-global",
         ".deno", ".sdkman", ".pnpm", ".nodenv", ".goenv", ".gem", ".conda",
         ".virtualenvs", ".pipx", ".uv", ".mise", ".config", "virtualenv",
+        # Mainstream AI coding tools that keep their own programs in a home folder.
+        ".claude", ".codex", ".cursor", ".ollama",
     }
 
     # Locations holding macOS's own programs (SIP-protected; /usr/local is NOT
@@ -114,19 +116,42 @@ class Module(ModuleBase):
             if starts[-1][1]:
                 tasks[starts[-1][1]] = (label, program_path, arguments)
             if not program_path:
+                reason = self._no_program_reason(starts[-1][1])
+                if reason == "dangling_symlink":
+                    title = f"Background item whose file link is broken: {label}"
+                    detail = (
+                        f"The launchd item '{label}' is a shortcut to a file that no "
+                        "longer exists, so nothing can run from it. This usually "
+                        "means the app that installed it was removed."
+                    )
+                elif reason == "unreadable":
+                    title = f"Background item that could not be read: {label}"
+                    detail = (
+                        f"The file for the launchd item '{label}' could not be read "
+                        "(it may be damaged or badly formatted, in which case macOS "
+                        "will not run it either), so what it would run is unknown. "
+                        "If you do not recognize it, check where it came from."
+                    )
+                else:
+                    title = f"Background item with no program to run: {label}"
+                    detail = (
+                        f"The launchd item '{label}' names no program to run, so it "
+                        "does nothing. Updaters for apps such as Dropbox and Google "
+                        "leave files like this behind after they are switched off."
+                    )
                 findings.append(
                     Finding(
-                        title=f"Background item with a missing file: {label}",
-                        description=(
-                            f"The launchd item '{label}' has no program this tool could read "
-                            "(the file may be damaged, in an unusual format, or have an "
-                            "unexpected layout). If you do not recognize it, check where "
-                            "it came from."
-                        ),
+                        title=title,
+                        description=detail,
                         severity=Severity.INFO,
                         category=self.category,
                         code="security.launchd_persistence_audit.non_apple_info",
-                        data={"check": "non_apple_info", "label": label, "program": ""},
+                        data={
+                            "check": "non_apple_info",
+                            "label": label,
+                            "program": "",
+                            "reason": reason,
+                        },
                     )
                 )
                 continue
@@ -418,6 +443,22 @@ class Module(ModuleBase):
             items.append((label, program, keep_alive, run_at_load, arguments, str(plist_path)))
 
         return items
+
+    @staticmethod
+    def _no_program_reason(plist_path: str | None) -> str:
+        """Why an item has no program: a broken link, an unreadable file, or
+        a readable file that simply names nothing to run."""
+        if not plist_path:
+            return "no_program"
+        path = Path(plist_path)
+        try:
+            if path.is_symlink() and not path.exists():
+                return "dangling_symlink"
+            with open(path, "rb") as f:
+                data = plistlib.load(f)
+        except Exception:
+            return "unreadable"
+        return "no_program" if isinstance(data, dict) else "unreadable"
 
     @staticmethod
     def _extract_from_plist(
