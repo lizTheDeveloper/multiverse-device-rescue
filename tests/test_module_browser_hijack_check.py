@@ -153,3 +153,108 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.browser_hijack_check.") for c in declared)
+
+
+# --- allow-list must match registrable domains, not substrings ---------------
+
+import json as _json
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize(
+    "url",
+    [
+        "https://google.evil-search.xyz",
+        "https://www.google.com.evil.xyz/search",
+        "https://evilgoogle.com",
+        "https://notbing.com",
+        "https://evil.xyz/?q=google.com",
+        "https://google.com@evil.xyz/",
+        "https://apple.com.phish.example",
+        "https://google.xyz",
+    ],
+)
+def test_lookalike_hosts_are_not_legitimate(url):
+    mod = _get_module()
+    assert not mod._is_legitimate_homepage(url)
+
+
+@_pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.google.com",
+        "https://www.google.co.uk/",
+        "https://www.bing.com/search?q=x",
+        "https://duckduckgo.com",
+        "https://www.apple.com/startpage/",  # Safari's real default start page
+        "about:blank",
+        "{google:baseURL}search?q={searchTerms}&{google:RLZ}",  # Chrome's real Google template
+    ],
+)
+def test_real_hosts_are_legitimate(url):
+    mod = _get_module()
+    assert mod._is_legitimate_homepage(url)
+
+
+def test_safari_search_identifier_is_whole_value():
+    mod = _get_module()
+    assert mod._is_legitimate_search_engine("com.google.www")
+    assert not mod._is_legitimate_search_engine("com.google.evil-search")
+    assert not mod._is_legitimate_search_engine("google.evil-search.xyz")
+
+
+def _chrome_prefs(home, name, prefs):
+    d = home / "Library/Application Support/Google/Chrome" / name
+    d.mkdir(parents=True)
+    (d / "Preferences").write_text(_json.dumps(prefs))
+
+
+# Shape captured from a real Chrome: the default engine lives in
+# default_search_provider_data.mirrored_template_url_data (url/short_name/keyword).
+_GOOGLE_TPL = {
+    "short_name": "Google",
+    "keyword": "google.com",
+    "url": "{google:baseURL}search?q={searchTerms}&{google:RLZ}ie={inputEncoding}",
+}
+
+
+def _run_with_home(mod, home):
+    safari = _fake_run_healthy()
+    with patch("subprocess.run", side_effect=safari), patch.object(Path, "home", return_value=home), patch(
+        "modules.security.browser_hijack_check.Path.home", return_value=home
+    ):
+        return mod.check(_make_profile())
+
+
+def test_every_chrome_profile_is_read_and_hijack_in_a_later_profile_is_found(tmp_path):
+    mod = _get_module()
+    _chrome_prefs(tmp_path, "Default", {"default_search_provider_data": {"mirrored_template_url_data": _GOOGLE_TPL}})
+    bad = dict(_GOOGLE_TPL, short_name="Google", url="https://google.evil-search.xyz/s?q={searchTerms}")
+    _chrome_prefs(tmp_path, "Profile 3", {"default_search_provider_data": {"mirrored_template_url_data": bad}})
+    _chrome_prefs(tmp_path, "Profile 7", {
+        "session": {"restore_on_startup": 4, "startup_urls": ["https://start.evil-hijack.xyz/"]},
+    })
+    result = _run_with_home(mod, tmp_path)
+    checks = [f.data["check"] for f in result.findings]
+    assert "chrome_search_engine_suspicious" in checks
+    assert "chrome_homepage_suspicious" in checks
+    assert "all_browsers_clean" not in checks
+
+
+def test_clean_chrome_profiles_say_what_was_checked(tmp_path):
+    mod = _get_module()
+    for n in ("Default", "Profile 1"):
+        _chrome_prefs(tmp_path, n, {"default_search_provider_data": {"mirrored_template_url_data": _GOOGLE_TPL}})
+    result = _run_with_home(mod, tmp_path)
+    clean = next(f for f in result.findings if f.data["check"] == "all_browsers_clean")
+    assert "2 profiles" in clean.description
+
+
+def test_unreadable_chrome_profile_is_couldnt_check_not_clean(tmp_path):
+    mod = _get_module()
+    d = tmp_path / "Library/Application Support/Google/Chrome/Default"
+    d.mkdir(parents=True)
+    (d / "Preferences").write_text("{not json")
+    result = _run_with_home(mod, tmp_path)
+    cc = [f for f in result.findings if f.data["check"] == "couldnt_check"]
+    assert cc and "Default" in cc[0].description
