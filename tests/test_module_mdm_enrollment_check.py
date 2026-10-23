@@ -262,3 +262,63 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.mdm_enrollment_check.") for c in declared)
+
+
+# --- Real output captured on macOS 26 (Apple Silicon), run as a normal user ---
+_REAL_ENROLLMENT_NOT_ENROLLED = "Enrolled via DEP: No\nMDM enrollment: No\n"
+_REAL_USER_PROFILES_NONE = "There are no configuration profiles installed for user 'someone'\n"
+
+
+def _fake_run_real_non_admin():
+    """What a normal (non-admin, non-root) user really gets from `profiles`."""
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "sudo":
+            return _make_subprocess_result(stderr="sudo: a password is required", returncode=1)
+        if "status -type enrollment" in cmd_str:
+            return _make_subprocess_result(_REAL_ENROLLMENT_NOT_ENROLLED)
+        if "status -type bootstraptoken" in cmd_str:
+            return _make_subprocess_result(stderr="Must be running as root", returncode=1)
+        if "list" in cmd_str:
+            return _make_subprocess_result(_REAL_USER_PROFILES_NONE)
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_mdm_without_admin_says_computer_wide_profiles_not_checked():
+    mod = _get_module()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_fake_run_real_non_admin()):
+        result = mod.check(_make_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.mdm_enrollment_check.couldnt_check" in codes
+    f = next(f for f in result.findings if f.code.endswith("couldnt_check"))
+    assert f.severity == Severity.INFO
+    assert "administrator" in f.description.lower() or "admin" in f.description.lower()
+    assert "computer-wide" in f.description.lower()
+    # Nothing is claimed as installed or enrolled.
+    assert not any(c.endswith(("mdm_enrollment", "all_profiles", "dep_status")) for c in codes)
+
+
+def test_mdm_not_enrolled_but_dep_yes_is_not_enrolled():
+    """'Enrolled via DEP: Yes' with 'MDM enrollment: No' must not read as MDM-enrolled."""
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "sudo":
+            return _make_subprocess_result("", returncode=0)
+        if "status -type enrollment" in cmd_str:
+            return _make_subprocess_result("Enrolled via DEP: Yes\nMDM enrollment: No\n")
+        if "bootstraptoken" in cmd_str:
+            return _make_subprocess_result("Bootstrap Token supported on server: NO\n")
+        return _make_subprocess_result()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "mdm_enrollment" for f in result.findings)
+
+
+def test_mdm_all_commands_fail_is_unsupported_not_clean():
+    mod = _get_module()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_fake_run_profiles_command_fails()):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
