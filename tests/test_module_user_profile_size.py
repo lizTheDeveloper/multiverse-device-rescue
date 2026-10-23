@@ -197,7 +197,7 @@ def test_user_profile_size_handles_missing_users_root(tmp_path):
 
 
 def test_user_profile_size_survives_du_failure(tree):
-    """A failing du is tolerated; sizes fall back to zero."""
+    """A failing du is tolerated; nothing is measured, so nothing is reported as 0 B."""
     mod = _get_module(tree)
     with patch(
         "subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1)
@@ -205,3 +205,52 @@ def test_user_profile_size_survives_du_failure(tree):
         result = mod.check(_make_profile())
 
     assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_timed_out_du_is_not_reported_as_zero_bytes(tree):
+    # On a real Mac `du` on a 200 GB Library takes longer than the old 5 s
+    # timeout; the old code then printed "0.0 B" for the folder and the user.
+    import subprocess
+
+    mod = _get_module(tree)
+    ok = _fake_du(tree, user_blocks=SMALL, subdir_blocks=SMALL)
+
+    def fake_run(cmd, **kwargs):
+        if Path(cmd[-1]).name in ("Library", "alice"):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+        return ok(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+
+    text = "\n".join(f.title + "\n" + f.description for f in result.findings)
+    assert "alice: 0.0 B" not in text
+    assert "Library: 0.0 B" not in text
+    note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+    assert len(note) == 1
+    assert "Library" in note[0].description
+    assert note[0].severity == Severity.INFO
+
+
+def test_nothing_measured_is_unsupported_not_empty(tree):
+    mod = _get_module(tree)
+    with patch(
+        "subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1)
+    ):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_each_folder_is_measured_once(tree):
+    mod = _get_module(tree)
+    calls = []
+    inner = _fake_du(tree)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[-1])
+        return inner(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        mod.check(_make_profile())
+    assert len(calls) == len(set(calls))
