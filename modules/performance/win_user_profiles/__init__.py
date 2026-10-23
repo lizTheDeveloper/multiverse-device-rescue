@@ -1,3 +1,5 @@
+import json
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -28,6 +30,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "30s"
 
+    emits_codes = ["performance.win_user_profiles.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -35,8 +39,25 @@ class Module(ModuleBase):
         profiles = self._get_user_profiles()
         user_accounts = self._get_user_accounts()
 
+        if profiles is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the user profiles, so they were not "
+                    "checked. That is not the same as a clean result."
+                ),
+            )
         if not profiles:
             return CheckResult(module_name=self.name, findings=findings)
+
+        # Local accounts and the machine's own SID prefix. Without the account
+        # list we cannot tell which profiles are orphaned, so none are called so.
+        accounts_known = bool(user_accounts)
+        machine_prefix = ""
+        if accounts_known:
+            machine_prefix = next(iter(user_accounts)).rsplit("-", 1)[0] + "-"
+        unmeasured = 0
 
         # Calculate sizes and analyze profiles
         profile_details = []
@@ -54,8 +75,9 @@ class Module(ModuleBase):
             # that arrives as an object rather than a string must not make an
             # orphan-detection comparison silently meaningless.
             sid = _sid_string(profile.get("SID", ""))
-            last_use_str = profile.get("LastUseTime", "")
+            last_use_str = profile.get("LastUseTime") or ""
             is_special = profile.get("Special", False)
+            is_loaded = bool(profile.get("Loaded", False))
 
             # Skip special profiles (System, NetworkService, etc.)
             if is_special:
@@ -63,21 +85,30 @@ class Module(ModuleBase):
 
             # Calculate profile size
             size = self._get_directory_size_powershell(path)
-            total_size += size
+            if size is None:
+                unmeasured += 1
+                size = 0
+            else:
+                total_size += size
 
-            # Check if profile is orphaned (no corresponding user account)
-            is_orphaned = sid not in user_accounts
+            # Orphaned = a LOCAL account profile whose account no longer exists.
+            # Work/school (domain, Entra ID) and Microsoft-account profiles carry
+            # a different SID prefix and are never called leftover; neither is a
+            # profile that is signed in right now.
+            is_orphaned = (
+                accounts_known
+                and not is_loaded
+                and bool(sid)
+                and sid.startswith(machine_prefix)
+                and sid not in user_accounts
+            )
 
-            # Check if profile is temporary (TEMP in path indicates corruption)
-            is_temp = "TEMP" in path.upper()
+            # Windows names its temporary profile folder TEMP or TEMP.<something>
+            folder = path.replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1].upper()
+            is_temp = folder == "TEMP" or folder.startswith("TEMP.")
 
             # Parse last use time
-            last_use_time = None
-            if last_use_str:
-                try:
-                    last_use_time = datetime.fromisoformat(last_use_str.replace('Z', '+00:00'))
-                except (ValueError, AttributeError):
-                    pass
+            last_use_time = _parse_last_use(last_use_str)
 
             # Check if profile is unused for > 180 days
             is_unused = False
@@ -111,7 +142,7 @@ class Module(ModuleBase):
         # Add INFO finding listing all profiles
         if profile_details:
             profile_list = "\n".join([
-                f"  {d['path']}: {d['size_formatted']} (last used: {d['last_use'] or 'unknown'})"
+                f"  {d['path']}: {d['size_formatted']} (last used: {d['last_use'] or 'not recorded'})"
                 for d in profile_details
             ])
             findings.append(
@@ -120,6 +151,7 @@ class Module(ModuleBase):
                     description=(
                         f"User profiles on system:\n{profile_list}\n\n"
                         f"Total space used by user profiles: {_fmt_bytes(total_size)}"
+                        + (f" (not counting {unmeasured} folder(s) that could not be measured)" if unmeasured else "")
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -146,11 +178,14 @@ class Module(ModuleBase):
                         "These folders exist on your computer but don't belong to any "
                         f"active user account:\n{profile_list}\n\n"
                         "They take up space but don't affect your current login.\n\n"
-                        "What to do: You can safely remove them to free up space. Go "
-                        "type 'Advanced system settings' in the Start menu, click Settings "
-                        "under User Profiles, select the profile and click Delete."
+                        "What to do: Nothing is urgent. Before removing one, open its "
+                        "folder in File Explorer and make sure it holds nothing you "
+                        "need: deleting a profile erases its files for good. If you "
+                        "are sure, type 'Advanced system settings' in the Start menu, "
+                        "click Settings under User Profiles, select the profile and "
+                        "click Delete."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "type": "orphaned_profiles",
@@ -227,19 +262,36 @@ class Module(ModuleBase):
                     description=(
                         f"These profiles haven't been logged into for over 180 days:\n{profile_list}\n\n"
                         "Old profiles just take up disk space. They don't pose a security "
-                        "risk, but they can clutter your system.\n\n"
+                        "risk, but they can clutter your system. (Windows does not always "
+                        "keep this date accurate.)\n\n"
                         "What to do: If you are sure you will never use these accounts "
                         "again, you can delete them: type 'Advanced system settings' in "
                         "the Start menu, click Settings under User Profiles, select the "
                         "profile and click Delete."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "type": "unused_profiles",
                         "count": len(unused_profiles),
                         "profiles": unused_profiles,
                     },
+                )
+            )
+
+        if not accounts_known:
+            findings.append(
+                Finding(
+                    title="Couldn't tell which user profiles are leftovers",
+                    description=(
+                        "Windows would not list this computer's user accounts, so no "
+                        "profile was checked for being a leftover. That is not the "
+                        "same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.win_user_profiles.couldnt_check",
+                    data={"type": "couldnt_check"},
                 )
             )
 
@@ -257,7 +309,7 @@ class Module(ModuleBase):
                         title="User profiles inventory",
                         description=(
                             f"Found {finding.data.get('count', 0)} user profiles using "
-                            f"{finding.data.get('total_size_formatted', 'unknown')} of disk space. "
+                            f"{finding.data.get('total_size_formatted', '0 B')} of disk space. "
                             f"Review the findings below to identify profiles that can be removed."
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -327,121 +379,126 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_user_profiles(self) -> list[dict]:
-        """Get list of user profiles using PowerShell."""
+    def _get_user_profiles(self) -> list[dict] | None:
+        """User profiles via PowerShell; None if Windows would not list them."""
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            (
+                "Get-CimInstance Win32_UserProfile | "
+                "Select-Object LocalPath, @{N='SID';E={[string]$_.SID}}, "
+                "@{N='LastUseTime';E={if ($_.LastUseTime) { $_.LastUseTime.ToString('o') }}}, "
+                "Special, Loaded | ConvertTo-Json"
+            ),
+        ]
         try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                (
-                    "Get-CimInstance Win32_UserProfile | "
-                    "Select-Object LocalPath, SID, LastUseTime, Special | "
-                    "ConvertTo-Json"
-                ),
-            ]
             result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=15,
+                cmd, capture_output=True, text=True, timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                import json
-                try:
-                    data = json.loads(result.stdout.strip())
-                    # Handle both single profile (dict) and multiple profiles (list)
-                    if isinstance(data, dict):
-                        return [data]
-                    return data if isinstance(data, list) else []
-                except json.JSONDecodeError:
-                    return []
-            return []
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return []
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            data = json.loads(result.stdout.strip())
+        except json.JSONDecodeError:
+            return None
+        # Handle both single profile (dict) and multiple profiles (list)
+        if isinstance(data, dict):
+            return [data]
+        return data if isinstance(data, list) else None
 
-    def _get_user_accounts(self) -> set[str]:
-        """Get the set of local user account SIDs, as strings.
+    def _get_user_accounts(self) -> set[str] | None:
+        """The set of local user account SIDs as strings, or None if not readable.
 
-        `Get-LocalUser` returns a SecurityIdentifier *object*, and
-        `ConvertTo-Json` serialises it as a nested object rather than as the
-        "S-1-5-21-..." string everyone expects:
-
-            {"SID": {"BinaryLength": 28, "AccountDomainSid": {...},
-                     "Value": "S-1-5-21-..."}}
-
-        The original query asked for `Select-Object SID` and then put the
-        result straight into a set, so on any real Windows machine this raised
-        `TypeError: unhashable type: 'dict'` and the whole check reported
-        "unavailable". It was never caught because the suite had never been run
-        on Windows.
-
-        Fixed on both sides: the query now projects the string out, and the
-        parser normalises anything object-shaped that reaches it anyway — the
-        exact serialisation varies between PowerShell 5.1 and 7.
+        `Get-LocalUser` returns a SecurityIdentifier *object*, which
+        `ConvertTo-Json` writes as a nested object, so the query projects the
+        string out and the parser still accepts the object shape (it differs
+        between PowerShell 5.1 and 7).
         """
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            (
+                "Get-LocalUser | "
+                "Select-Object @{Name='SID';Expression={$_.SID.Value}} | "
+                "ConvertTo-Json"
+            ),
+        ]
         try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                (
-                    "Get-LocalUser | "
-                    "Select-Object @{Name='SID';Expression={$_.SID.Value}} | "
-                    "ConvertTo-Json"
-                ),
-            ]
             result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=15,
+                cmd, capture_output=True, text=True, timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                import json
-                try:
-                    data = json.loads(result.stdout.strip())
-                except json.JSONDecodeError:
-                    return set()
-                # Handle both single user (dict) and multiple users (list)
-                entries = [data] if isinstance(data, dict) else data
-                if not isinstance(entries, list):
-                    return set()
-                sids = set()
-                for user in entries:
-                    if not isinstance(user, dict):
-                        continue
-                    sid = _sid_string(user.get("SID"))
-                    if sid:
-                        sids.add(sid)
-                return sids
-            return set()
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return set()
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            data = json.loads(result.stdout.strip())
+        except json.JSONDecodeError:
+            return None
+        # Handle both single user (dict) and multiple users (list)
+        entries = [data] if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            return None
+        sids = set()
+        for user in entries:
+            if not isinstance(user, dict):
+                continue
+            sid = _sid_string(user.get("SID"))
+            if sid:
+                sids.add(sid)
+        return sids or None
 
-    def _get_directory_size_powershell(self, path: str) -> int:
-        """Get directory size using PowerShell."""
+    def _get_directory_size_powershell(self, path: str) -> int | None:
+        """Size of a folder in bytes, or None if it could not be measured."""
+        literal = path.replace("'", "''")
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"(Get-ChildItem -LiteralPath '{literal}' -Recurse -Force -File -ErrorAction SilentlyContinue | "
+            "Measure-Object Length -Sum).Sum",
+        ]
         try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                f"(Get-ChildItem '{path}' -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum",
-            ]
             result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=10,
+                cmd, capture_output=True, text=True, timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                try:
-                    return int(result.stdout.strip())
-                except ValueError:
-                    return 0
-            return 0
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return 0
+            return None
+        if result.returncode != 0:
+            return None
+        text = result.stdout.strip()
+        if not text:
+            return 0  # an empty folder has no Sum
+        try:
+            return int(float(text))
+        except ValueError:
+            return None
+
+
+def _parse_last_use(value: str):
+    """LastUseTime as a UTC datetime. Accepts ISO 8601 and PowerShell 5.1's /Date(ms)/."""
+    if not value:
+        return None
+    m = re.search(r"Date\((-?\d+)", value)
+    if m:
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=int(m.group(1)))
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _sid_string(value) -> str:
