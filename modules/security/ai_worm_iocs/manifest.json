@@ -2,5 +2,5 @@
   "version": "1.0.0",
   "last_updated": "2026-07-09",
   "source": "Reclaim City IOC Database",
-  "description": "Indicators of compromise for AI worm detection modules"
+  "description": "Indicators of compromise for AI worm detection modules: domains, file paths, git patterns and MCP server names. The file-hash list (known_hashes.json) and the IP list (known_ips.json) are empty: no published indicators have been added, so hash and IP matching cannot match anything yet."
 }
