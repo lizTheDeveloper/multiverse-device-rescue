@@ -200,6 +200,79 @@ en0: flags=8802<BROADCAST,SIMPLEX,MULTICAST> mtu 1500
         assert len(interface_findings) == 0
 
 
+# Real `route -n get default` on a Mac without a VPN (address redacted to a private example).
+_ROUTE_GET = """   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.0.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+"""
+# Real output with a VPN up: the default route is the tunnel and has no gateway line.
+_ROUTE_GET_VPN = """   route to: default
+destination: default
+       mask: default
+  interface: utun8
+      flags: <UP,DONE,CLONING,STATIC,GLOBAL>
+"""
+_NETSTAT_VPN = """Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#28            UCSg                utun8
+default            192.168.0.1        UGScIg                en0
+"""
+
+
+def _gw_run(route, netstat="", ping_ok=(), ping_calls=None):
+    def f(cmd, *a, **k):
+        r = MagicMock()
+        r.returncode = 0
+        r.stdout = ""
+        if cmd[0] == "route":
+            r.stdout = route
+        elif cmd[0] == "netstat":
+            r.stdout = netstat
+        elif cmd[0] == "ping":
+            if ping_calls is not None:
+                ping_calls.append(cmd)
+            r.returncode = 0 if cmd[-1] in ping_ok else 1
+        return r
+    return f
+
+
+class TestGatewayReal:
+    def test_pings_the_real_router_with_second_timeout(self):
+        mod = _get_module()
+        calls = []
+        with patch("socket.getaddrinfo"), patch("subprocess.run", side_effect=_gw_run(_ROUTE_GET, ping_ok=("192.168.0.1",), ping_calls=calls)):
+            result = mod.check(_make_profile())
+        assert calls[0][-1] == "192.168.0.1"
+        assert "-W" not in calls[0] and "-t" in calls[0]
+        assert not any(f.data.get("check_type") == "gateway" for f in result.findings)
+
+    def test_gateway_found_through_netstat_when_vpn_hides_it(self):
+        mod = _get_module()
+        calls = []
+        with patch("socket.getaddrinfo"), patch("subprocess.run", side_effect=_gw_run(_ROUTE_GET_VPN, _NETSTAT_VPN, ping_ok=("192.168.0.1",), ping_calls=calls)):
+            result = mod.check(_make_profile())
+        assert calls[0][-1] == "192.168.0.1"
+        assert not any("gateway" in f.data.get("check_type", "") for f in result.findings)
+
+    def test_router_ignoring_ping_is_fine_if_internet_answers(self):
+        mod = _get_module()
+        with patch("socket.getaddrinfo"), patch("subprocess.run", side_effect=_gw_run(_ROUTE_GET, ping_ok=("1.1.1.1",))):
+            result = mod.check(_make_profile())
+        assert not any(f.data.get("check_type") == "gateway" for f in result.findings)
+
+    def test_unknown_gateway_is_couldnt_check_not_clean_or_critical(self):
+        mod = _get_module()
+        with patch("socket.getaddrinfo"), patch("subprocess.run", side_effect=_gw_run("", "")):
+            result = mod.check(_make_profile())
+        f = next(f for f in result.findings if f.data.get("check_type") == "couldnt_check_gateway")
+        assert f.severity == Severity.INFO
+
+
 class TestGatewayReachability:
     def test_gateway_reachable(self):
         mod = _get_module()
@@ -209,6 +282,9 @@ class TestGatewayReachability:
                     result_mock = MagicMock()
                     if cmd[0] == "ping":
                         result_mock.returncode = 0  # Ping successful
+                    elif cmd[0] == "route":
+                        result_mock.returncode = 0
+                        result_mock.stdout = _ROUTE_GET
                     else:
                         result_mock.returncode = 0
                         result_mock.stdout = ""
@@ -224,15 +300,17 @@ class TestGatewayReachability:
         mod = _get_module()
         with patch("socket.getaddrinfo"):
             with patch("subprocess.run") as mock_run:
-                result_mock = MagicMock()
-                result_mock.returncode = 1  # Ping failed
-                result_mock.stdout = ""
-                mock_run.return_value = result_mock
+                def side_effect(cmd, *args, **kwargs):
+                    r = MagicMock()
+                    r.returncode = 1 if cmd[0] == "ping" else 0
+                    r.stdout = _ROUTE_GET if cmd[0] == "route" else ""
+                    return r
+                mock_run.side_effect = side_effect
                 result = mod.check(_make_profile())
 
         gateway_findings = [f for f in result.findings if f.data.get("check_type") == "gateway"]
         assert len(gateway_findings) == 1
-        assert gateway_findings[0].severity == Severity.CRITICAL
+        assert gateway_findings[0].severity == Severity.WARNING
         assert "reach your router" in gateway_findings[0].title
 
     def test_ping_timeout(self):
@@ -244,7 +322,7 @@ class TestGatewayReachability:
                         raise subprocess.TimeoutExpired(cmd, 3)
                     result_mock = MagicMock()
                     result_mock.returncode = 0
-                    result_mock.stdout = ""
+                    result_mock.stdout = _ROUTE_GET if cmd[0] == "route" else ""
                     return result_mock
 
                 mock_run.side_effect = side_effect
@@ -296,11 +374,7 @@ class TestFix:
     def test_fix_gateway_unreachable(self):
         mod = _get_module()
         with patch("socket.getaddrinfo"):
-            with patch("subprocess.run") as mock_run:
-                result_mock = MagicMock()
-                result_mock.returncode = 1
-                result_mock.stdout = ""
-                mock_run.return_value = result_mock
+            with patch("subprocess.run", side_effect=_gw_run(_ROUTE_GET)):
                 check = mod.check(_make_profile())
 
         fix = mod.fix(check, Mode.MANUAL)
