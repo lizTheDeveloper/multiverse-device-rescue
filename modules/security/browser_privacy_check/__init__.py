@@ -1,3 +1,5 @@
+import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -30,7 +32,6 @@ class Module(ModuleBase):
         "security.browser_privacy_check.cookies_always_allow",
         "security.browser_privacy_check.autofilll_passwords_enabled",
         "security.browser_privacy_check.installed_browsers",
-        "security.browser_privacy_check.saved_passwords",
         "security.browser_privacy_check.privacy_summary",
     ]
 
@@ -45,24 +46,22 @@ class Module(ModuleBase):
         browser_findings = self._check_installed_browsers()
         findings.extend(browser_findings)
 
-        # Check Safari saved passwords
-        password_findings = self._check_safari_passwords()
-        findings.extend(password_findings)
-
         # Add info summary if no issues
         if not findings:
             findings.append(
                 Finding(
                     title="Browser privacy configuration",
                     description=(
-                        "Safari privacy settings are properly configured. "
-                        "Do Not Track is enabled, fraud warnings are enabled, "
-                        "and cookies are blocked appropriately."
+                        "No problem was found in the Safari settings this check can read. "
+                        "It cannot see most of Safari's current privacy options (such as "
+                        "'Prevent cross-site tracking'), so that is not a full review.\n\n"
+                        "What to do: Open Safari > Settings > Privacy to look at them "
+                        "yourself. Other browsers' own settings aren't checked."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.browser_privacy_check.privacy_summary",
-                    data={"check": "privacy_summary", "status": "clean"},
+                    data={"check": "privacy_summary", "status": "nothing_found_in_readable_settings"},
                 )
             )
 
@@ -145,6 +144,8 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.Safari"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             if result.returncode != 0:
                 return findings
@@ -250,41 +251,65 @@ class Module(ModuleBase):
 
         return findings
 
+    # (label, folder under ~/Library/Application Support, kind)
+    BROWSER_FOLDERS = [
+        ("Google Chrome", "Google/Chrome", "chromium"),
+        ("Brave", "BraveSoftware/Brave-Browser", "chromium"),
+        ("Microsoft Edge", "Microsoft Edge", "chromium"),
+        ("Arc", "Arc/User Data", "chromium"),
+        ("Vivaldi", "Vivaldi", "chromium"),
+        ("Opera", "com.operasoftware.Opera", "chromium"),
+        ("Mozilla Firefox", "Firefox/Profiles", "firefox"),
+        ("LibreWolf", "librewolf/Profiles", "firefox"),
+    ]
+
+    @staticmethod
+    def _count_chromium_profiles(folder: Path) -> int:
+        """Profiles in a Chromium browser's data folder.
+
+        The folder also holds many cache and component folders (ShaderCache, Crashpad,
+        ...), so count real profiles: the entries in 'Local State' (profile.info_cache),
+        or else folders named Default / Profile N.
+        """
+        try:
+            state = json.loads((folder / "Local State").read_text(errors="ignore"))
+            cache = state["profile"]["info_cache"]
+            if isinstance(cache, dict) and cache:
+                return len(cache)
+        except Exception:
+            pass
+        return len([
+            d for d in folder.iterdir()
+            if d.is_dir() and re.fullmatch(r"Default|Profile \d+", d.name)
+        ])
+
     def _check_installed_browsers(self) -> list[Finding]:
-        """Check for installed browsers and profile counts."""
+        """List browsers that have data on this Mac, with profile counts."""
         findings = []
-
-        chrome_path = Path.home() / "Library/Application Support/Google/Chrome"
-        firefox_path = Path.home() / "Library/Application Support/Firefox/Profiles"
-
+        support = Path.home() / "Library/Application Support"
         browsers = []
 
-        # Check Chrome
-        if chrome_path.exists():
+        for label, rel, kind in self.BROWSER_FOLDERS:
+            folder = support / rel
+            if not folder.exists():
+                continue
             try:
-                profiles = [d for d in chrome_path.iterdir() if d.is_dir()]
-                profile_count = len(profiles)
-                browsers.append(f"Google Chrome ({profile_count} profile(s))")
+                if kind == "chromium":
+                    count = self._count_chromium_profiles(folder)
+                else:
+                    count = len([d for d in folder.iterdir() if d.is_dir()])
+                browsers.append(f"{label} ({count} profile(s))")
             except OSError:
-                browsers.append("Google Chrome (unable to read profiles)")
-
-        # Check Firefox
-        if firefox_path.exists():
-            try:
-                profiles = [d for d in firefox_path.iterdir() if d.is_dir()]
-                profile_count = len(profiles)
-                browsers.append(f"Mozilla Firefox ({profile_count} profile(s))")
-            except OSError:
-                browsers.append("Mozilla Firefox (unable to read profiles)")
+                browsers.append(f"{label} (couldn't read profiles)")
 
         if browsers:
             findings.append(
                 Finding(
-                    title=f"Installed browsers: {len(browsers)}",
+                    title=f"Other browsers found: {len(browsers)}",
                     description=(
-                        f"The following browsers are installed on this system: "
-                        f"{', '.join(browsers)}. "
-                        "Review privacy settings in each browser independently."
+                        f"These browsers have data on this Mac: {', '.join(browsers)}. "
+                        "Safari comes with macOS. This check doesn't look at these "
+                        "browsers' privacy settings, so review them in each browser."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -292,43 +317,5 @@ class Module(ModuleBase):
                     data={"check": "installed_browsers", "browsers": browsers},
                 )
             )
-
-        return findings
-
-    def _check_safari_passwords(self) -> list[Finding]:
-        """Check for saved passwords in Safari keychain."""
-        findings = []
-
-        try:
-            # Count internet passwords saved for Safari/websites
-            result = subprocess.run(
-                ["security", "find-internet-password", "-l", ""],
-                capture_output=True,
-                text=True,
-            )
-
-            # Count occurrences of "keychain" in output as approximation
-            if result.returncode == 0:
-                keychain_count = result.stdout.count("keychain:")
-                if keychain_count > 0:
-                    findings.append(
-                        Finding(
-                            title=f"Safari has {keychain_count} saved passwords",
-                            description=(
-                                f"Approximately {keychain_count} internet passwords are saved in Safari. "
-                                "These are stored in your system keychain and protected by your login password. "
-                                "Regularly review and remove passwords for accounts you no longer use."
-                            ),
-                            severity=Severity.INFO,
-                            category=self.category,
-                            code="security.browser_privacy_check.saved_passwords",
-                            data={"check": "saved_passwords", "count": keychain_count},
-                        )
-                    )
-
-        except OSError:
-            pass
-        except Exception:
-            pass
 
         return findings

@@ -240,7 +240,7 @@ def test_browser_privacy_check_chrome_installed():
     assert result.has_issues
     assert any(f.data.get("check") == "installed_browsers" for f in result.findings)
     browser_finding = [f for f in result.findings if f.data.get("check") == "installed_browsers"]
-    assert "Chrome" in browser_finding[0].description
+    assert "Chrome" in browser_finding[0].description and "2 profile(s)" in browser_finding[0].description
 
 
 def test_browser_privacy_check_firefox_installed():
@@ -276,32 +276,6 @@ def test_browser_privacy_check_firefox_installed():
     assert any(f.data.get("check") == "installed_browsers" for f in result.findings)
     browser_finding = [f for f in result.findings if f.data.get("check") == "installed_browsers"]
     assert "Firefox" in browser_finding[0].description
-
-
-def test_browser_privacy_check_saved_passwords():
-    """Test detection of saved passwords in keychain."""
-    mod = _get_module()
-    fake_defaults = _make_defaults_run()
-    fake_security = _make_security_run(password_count=5)
-
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and cmd[0] == "defaults":
-            return fake_defaults(cmd, **kwargs)
-        elif isinstance(cmd, list) and cmd[0] == "security":
-            return fake_security(cmd, **kwargs)
-        result = MagicMock()
-        result.returncode = 0
-        result.stdout = ""
-        return result
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            result = mod.check(_make_profile())
-
-    assert result.has_issues
-    assert any(f.data.get("check") == "saved_passwords" for f in result.findings)
-    password_finding = [f for f in result.findings if f.data.get("check") == "saved_passwords"]
-    assert password_finding[0].data.get("count") == 5
 
 
 def test_browser_privacy_check_fix_dnt():
@@ -389,3 +363,51 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.browser_privacy_check.") for c in declared)
+
+
+def test_chrome_profiles_come_from_local_state_not_cache_folders(tmp_path):
+    # Real layout: ~/Library/Application Support/Google/Chrome holds 9 profiles plus
+    # dozens of cache/component folders (ShaderCache, Crashpad, ...).
+    import json
+    mod = _get_module()
+    home = tmp_path
+    chrome = home / "Library/Application Support/Google/Chrome"
+    chrome.mkdir(parents=True)
+    names = ["Default"] + [f"Profile {i}" for i in (1, 2, 3, 5, 6, 7, 8, 10)]
+    for n in names + ["ShaderCache", "Crashpad", "Safe Browsing", "WidevineCdm", "System Profile", "Guest Profile"]:
+        (chrome / n).mkdir()
+    (chrome / "Local State").write_text(json.dumps({"profile": {"info_cache": {n: {} for n in names}}}))
+    with patch.object(Path, "home", return_value=home):
+        findings = mod._check_installed_browsers()
+    assert "Google Chrome (9 profile(s))" in findings[0].description
+    # and without Local State, only Default/Profile N folders count
+    (chrome / "Local State").unlink()
+    with patch.object(Path, "home", return_value=home):
+        findings = mod._check_installed_browsers()
+    assert "Google Chrome (9 profile(s))" in findings[0].description
+
+
+def test_other_browsers_are_listed(tmp_path):
+    mod = _get_module()
+    support = tmp_path / "Library/Application Support"
+    for rel in ("BraveSoftware/Brave-Browser/Default", "Microsoft Edge/Default", "Arc/User Data/Default",
+                "Vivaldi/Default", "com.operasoftware.Opera/Default", "librewolf/Profiles/abc.default"):
+        (support / rel).mkdir(parents=True)
+    with patch.object(Path, "home", return_value=tmp_path):
+        findings = mod._check_installed_browsers()
+    text = findings[0].description
+    for name in ("Brave", "Microsoft Edge", "Arc", "Vivaldi", "Opera", "LibreWolf"):
+        assert name in text
+
+
+def test_summary_does_not_claim_settings_it_never_read():
+    mod = _get_module()
+    def run(cmd, **kw):
+        r = MagicMock(); r.returncode = 0; r.stderr = ""
+        r.stdout = '{\n    AutoplayPolicyWhitelistConfigurationUpdateDate = "2026-07-31 23:43:28 +0000";\n}'
+        return r
+    with patch("subprocess.run", side_effect=run), patch.object(Path, "exists", return_value=False):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "privacy_summary")
+    assert "Do Not Track is enabled" not in summary.description
+    assert "cannot see" in summary.description
