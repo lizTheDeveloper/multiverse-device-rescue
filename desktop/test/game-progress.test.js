@@ -18,7 +18,7 @@ test('gone after a full scan where its module ran: no longer seen, never reclaim
   const { reconcile, emptyProgress, countReclaimed } = await load();
   let { progress } = reconcile(emptyProgress(), cityWith(mission('a')), new Set(['m']), NOW);
   ({ progress } = reconcile(progress, cityWith(), new Set(['m']), NOW));
-  assert.strictEqual(progress.missions.a.status, 'gone');
+  assert.deepStrictEqual([progress.missions.a.status, progress.missions.a.confirmed], ['reclaimed', false]);
   assert.strictEqual(countReclaimed(progress), 0);
 });
 

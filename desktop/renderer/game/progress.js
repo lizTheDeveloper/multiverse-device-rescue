@@ -2,13 +2,14 @@
 // deck. The scan is the source of truth: progress only remembers what the
 // person chose ("later"), what changed between scans, which lessons they
 // finished, and the deck (points, rank, drill stats, game tags and sweep
-// history). "reclaimed" is only ever set by a re-check of the finding's own
-// check that ran and no longer reports it. A finding that is simply missing
-// from a later scan where its check ran is "gone" (shown as "no longer seen":
-// neutral, no points). One whose check errored or couldn't run is left as it
-// was: unknown. An older stored "reclaimed" with no re-check behind it (no
-// `confirmed` on the record, no deck.confirmed entry) reads as "no longer seen";
-// the record itself is never rewritten for that. Lessons never count
+// history). A finding gone from a later scan where its check ran is stored as
+// "reclaimed" (the status older builds know), with `confirmed`: true only when
+// a re-check of its own check proved it, false after a full scan. Unconfirmed
+// reads as "no longer seen": neutral, no points. One whose check errored or
+// couldn't run is left as it was: unknown. An older stored "reclaimed" with no
+// `confirmed` counts only with a deck.confirmed entry, and otherwise reads as
+// "no longer seen"; the record itself is never rewritten for that. No new
+// status is ever stored: an older build's migrate() drops all progress on one. Lessons never count
 // toward fixes, and nothing in the deck changes anything on the computer.
 //
 // The key keeps its v1 name so a saved Plan A store is found and migrated.
@@ -16,7 +17,7 @@
 import { HELD_MODULES } from './held.js';
 
 export const STORE_KEY = 'device-rescue.game.v1';
-const STATUSES = new Set(['open', 'later', 'yours', 'reclaimed', 'gone']);
+const STATUSES = new Set(['open', 'later', 'yours', 'reclaimed']);
 // Game tags: sorting only.
 export const TAGS = new Set(['mine', 'threat', 'closer', 'noted']);
 // A sweep is a date and counts. Nothing else: no names, no paths.
@@ -151,7 +152,7 @@ export function setDeck(progress, deck) {
 // of the city (held.js), and this skips it again, and drops any older record
 // of it, so nothing about it is ever written.
 // `rechecked`: the modules a re-check just ran (recheck in controller.js). Only
-// their missing findings are reclaimed; a full scan's are "gone".
+// their missing findings are confirmed; a full scan's are not (confirmed: false).
 export function reconcile(progress, city, ranOk, now, rechecked = null) {
   const next = base(progress);
   for (const [id, rec] of Object.entries(next.missions)) {
@@ -165,7 +166,7 @@ export function reconcile(progress, city, ranOk, now, rechecked = null) {
     const prev = next.missions[m.id];
     let status;
     if (m.marked) status = 'yours';
-    else if (!prev || prev.status === 'yours' || prev.status === 'gone') status = 'open';
+    else if (!prev || prev.status === 'yours') status = 'open';
     else if (prev.status === 'reclaimed') {
       status = 'open';
       // "Something you fixed came back" only for a fix a re-check confirmed.
@@ -182,8 +183,8 @@ export function reconcile(progress, city, ranOk, now, rechecked = null) {
   for (const [id, rec] of Object.entries(next.missions)) {
     if (present.has(id) || rec.status === 'reclaimed' || rec.status === 'yours') continue;
     if (!ranOk.has(rec.module)) continue; // couldn't check: unknown, left as it was
-    if (rechecked && rechecked.has(rec.module)) next.missions[id] = { ...rec, status: 'reclaimed', confirmed: true, updatedAt: now };
-    else if (rec.status !== 'gone') next.missions[id] = { ...rec, status: 'gone', updatedAt: now };
+    const confirmed = !!(rechecked && rechecked.has(rec.module));
+    next.missions[id] = { ...rec, status: 'reclaimed', confirmed, updatedAt: now };
   }
   return { progress: next, cameBack };
 }
@@ -193,12 +194,13 @@ export function reconcile(progress, city, ranOk, now, rechecked = null) {
 export function isConfirmed(progress, id, rec) {
   if (!rec || rec.status !== 'reclaimed') return false;
   if (rec.confirmed === true) return true;
+  if (rec.confirmed === false) return false; // a full scan's: deck.confirmed can't override it
   const c = progress && progress.deck && progress.deck.confirmed;
   return !!(c && Object.prototype.hasOwnProperty.call(c, id));
 }
 
 // A finding no longer in the scan, with no re-check behind it.
-const isGone = (progress, id, rec) => !!rec && (rec.status === 'gone' || (rec.status === 'reclaimed' && !isConfirmed(progress, id, rec)));
+const isGone = (progress, id, rec) => !!rec && rec.status === 'reclaimed' && !isConfirmed(progress, id, rec);
 
 // `about` is { districtId, title } of the mission, when known.
 export function setStatus(progress, id, status, module, now, about = {}) {

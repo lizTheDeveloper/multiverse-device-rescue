@@ -107,7 +107,7 @@ test('a district milestone needs every mission reclaimed or yours, and lists the
 test('the HUD counts reclaimed from progress and never counts yours', async () => {
   const v = await views();
   const city = evilCity(v.findingsToCity);
-  const progress = { version: 1, missions: { x: { status: 'reclaimed', module: 'm', confirmed: true }, y: { status: 'yours', module: 'm' }, z: { status: 'gone', module: 'm' } } };
+  const progress = { version: 1, missions: { x: { status: 'reclaimed', module: 'm', confirmed: true }, y: { status: 'yours', module: 'm' }, z: { status: 'reclaimed', module: 'm', confirmed: false } } };
   const hud = v.renderHud({ title: 'T', city, progress });
   assert.match(hud, />1<\/b> <small>RECLAIMED/);
   assert.match(hud, /data-act="list"/);

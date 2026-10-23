@@ -46,7 +46,7 @@ export function districtBadges(d, reclaimed = 0) {
   if (d.fog.length) out.push(`<span class="badge fog">${d.fog.length} COULDN’T CHECK</span>`);
   if (d.held) return out.join('');
   if (reclaimed) out.push(`<span class="badge safe">${reclaimed} RECLAIMED</span>`);
-  else if (d.status === 'clear') out.push('<span class="badge safe">NOTHING FOUND</span>');
+  else if (d.status === 'clear' && !n.marked) out.push('<span class="badge safe">NOTHING FOUND</span>');
   return out.join('');
 }
 
@@ -55,6 +55,7 @@ export function districtLine(d, reclaimed = 0, heldAt = null) {
   if (d.status === 'fog') return 'Couldn’t check here. That doesn’t mean it’s safe.';
   if (d.status === 'none') return 'No checks ran here on this computer.';
   if (d.status === 'clear' && reclaimed) return 'What was found here before is gone now. Reclaim City checked again.';
+  if (d.status === 'clear' && (d.missions || []).some((m) => m.marked)) return 'Only things you marked as yours here. They stay listed.';
   if (d.status === 'clear') return 'Nothing found in the checks that ran here.';
   if (d.status === 'partial') return 'Nothing found in the checks that ran, but some checks here couldn’t run. That part wasn’t looked at.';
   if (d.fog && d.fog.length) return `${d.blurb} Some checks here couldn’t run.`;

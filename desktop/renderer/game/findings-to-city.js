@@ -89,7 +89,7 @@ export function findingItems(findings) {
   });
 }
 
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const ISO_TIME = /\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?/g;
 // A timestamp in an engine's title or description, in words: the date and
 // time as written ("10 October 2026, 18:44 UTC"), never shifted to another zone.
@@ -129,7 +129,9 @@ function emptyDistrict(d) {
 }
 
 function statusOf(d) {
-  if (d.missions.some((m) => OPEN_SEVERITY.has(m.severity))) return d.missions.some((m) => m.severity === 'critical') ? 'hot' : 'warn';
+  // Marked-as-mine missions are counted as MARKED, never as something open.
+  const open = d.missions.filter((m) => !m.marked && OPEN_SEVERITY.has(m.severity));
+  if (open.length) return open.some((m) => m.severity === 'critical') ? 'hot' : 'warn';
   if (d.fog.length && d.checksRan === 0) return 'fog';
   if (d.fog.length) return 'partial';
   return d.checksRan > 0 || d.notes.length || d.missions.length ? 'clear' : 'none';

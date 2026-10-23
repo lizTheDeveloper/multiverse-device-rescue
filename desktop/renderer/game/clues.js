@@ -3,6 +3,7 @@
 // made. Every place note and every "how to read this" line names a file in
 // this repo and a phrase from it; desktop/test/game-clues.test.js checks both.
 import { WATCH_GROUP_CODE, WATCH_SUMMARY_CODE } from './signals.js';
+import { MONTHS } from './findings-to-city.js';
 
 const LAUNCH = { source: 'guides/remediation/review_launch_persistence.md', quote: 'starts on every login' };
 const TEMP = { source: 'rescue/attribution.py', quote: 'a temporary folder any program can write to' };
@@ -105,7 +106,6 @@ export function pathOf(finding) {
   return null;
 }
 
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 // The calendar date the scan recorded, in words ("1 October 2026"), never a
 // raw timestamp. It reads the date as written, so no time zone shifts it.
 export function plainDate(v) {

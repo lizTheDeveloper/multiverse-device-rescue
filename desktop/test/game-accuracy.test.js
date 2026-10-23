@@ -102,7 +102,7 @@ test('gone from a later full scan is "no longer seen": not reclaimed, not green,
   const v = await load();
   let { progress } = v.reconcile(v.emptyProgress(), cityWith(mission('a')), new Set(['m']), NOW);
   ({ progress } = v.reconcile(progress, cityWith(), new Set(['m']), NOW));
-  assert.notStrictEqual(progress.missions.a.status, 'reclaimed');
+  assert.strictEqual(v.isConfirmed(progress, 'a', progress.missions.a), false);
   assert.strictEqual(v.countReclaimed(progress), 0);
   const d = cityWith().districts[0];
   assert.deepStrictEqual(v.reclaimedIn(progress, d), []);
@@ -113,12 +113,30 @@ test('gone from a later full scan is "no longer seen": not reclaimed, not green,
   assert.doesNotMatch(v.districtBadges(d, v.reclaimedIn(progress, d).length), /RECLAIMED/);
 });
 
+// progress.js validMissions before this branch: what an older build accepts.
+const OLD_STATUSES = new Set(['open', 'later', 'yours', 'reclaimed']);
+const oldValidMissions = (m) => !!m && typeof m === 'object' && !Array.isArray(m) && Object.values(m).every((r) => r && OLD_STATUSES.has(r.status));
+
+test('saved state stays readable by an older build: no new status, and confirmed:false beats deck.confirmed', async () => {
+  const v = await load();
+  let { progress } = v.reconcile(v.emptyProgress(), cityWith(mission('a'), mission('b')), new Set(['m']), NOW);
+  ({ progress } = v.reconcile(progress, cityWith(), new Set(['m']), NOW));
+  ({ progress } = v.reconcile(progress, cityWith(), new Set(['m']), NOW, new Set(['m'])));
+  assert.ok(oldValidMissions(JSON.parse(JSON.stringify(progress)).missions), 'an older build would keep this progress');
+  assert.deepStrictEqual([progress.missions.a.status, progress.missions.a.confirmed], ['reclaimed', false]);
+  const withDeck = { ...progress, deck: { ...v.emptyDeck(), confirmed: { a: NOW } } };
+  assert.strictEqual(v.isConfirmed(withDeck, 'a', withDeck.missions.a), false);
+  assert.strictEqual(v.countReclaimed(withDeck), 0);
+  const d = cityWith().districts[0];
+  assert.deepStrictEqual(v.goneIn(withDeck, d).map((r) => r.id), ['a', 'b']);
+});
+
 test('a re-check of that check that no longer finds it: reclaimed, confirmed', async () => {
   const v = await load();
   let { progress } = v.reconcile(v.emptyProgress(), cityWith(mission('a'), mission('b', 'other')), new Set(['m', 'other']), NOW);
   ({ progress } = v.reconcile(progress, cityWith(), new Set(['m', 'other']), NOW, new Set(['m'])));
-  assert.strictEqual(progress.missions.a.status, 'reclaimed');
-  assert.notStrictEqual(progress.missions.b.status, 'reclaimed', 'b’s check was not the one re-checked');
+  assert.strictEqual(v.isConfirmed(progress, 'a', progress.missions.a), true);
+  assert.strictEqual(v.isConfirmed(progress, 'b', progress.missions.b), false, 'b’s check was not the one re-checked');
   assert.strictEqual(v.countReclaimed(progress), 1);
 });
 
@@ -148,6 +166,19 @@ test('a saved reclaimed record with no confirmation reads as no longer seen, and
   // An unconfirmed one that shows up again isn't "something you fixed came back".
   const { cameBack } = v.reconcile(p, cityWith(mission('a'), mission('b')), new Set(['m']), NOW);
   assert.deepStrictEqual(cameBack, ['b']);
+});
+
+test('a district holding only marked findings is not warn or hot, and Scout doesn’t point at it', async () => {
+  const v = await load();
+  const { mapScoutLine } = await import('../renderer/game/scout-lines.js');
+  const marked = { title: 'Marked as yours: ai.example', severity: 'info', category: 'security', code: 'security.launch_agents_audit.unsigned',
+    data: { plist: '/a.plist', marked_by_user: true, original_severity: 'warning', known_item_id: 'k' } };
+  const city = v.findingsToCity(doc(mod('launch_agents_audit', 'security', [marked])));
+  const gate = city.districts.find((d) => d.id === 'gatehouse');
+  assert.ok(!['warn', 'hot'].includes(gate.status), gate.status);
+  assert.doesNotMatch(mapScoutLine(city), /Gatehouse/);
+  assert.doesNotMatch(v.districtBadges(gate), /NOTHING FOUND/, 'something was found: the person marked it');
+  assert.doesNotMatch(v.districtLine(gate), /Nothing found/);
 });
 
 // --- 3. Fog -------------------------------------------------------------------
@@ -275,4 +306,10 @@ test('the plain list shows engine timestamps in words too', () => {
     title: '7 new listening port(s) since 2026-10-10T18:44:55+00:00', description: 'Taken 2026-10-10T18:44:55+00:00.', severity: 'warning', data: {} }])] });
   assert.strictEqual(groups.warning[0].title, '7 new listening port(s) since 10 October 2026, 18:44 UTC');
   assert.strictEqual(groups.warning[0].description, 'Taken 10 October 2026, 18:44 UTC.');
+});
+
+test('clues read dates with the city’s own month names, not a copy', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'game', 'clues.js'), 'utf8');
+  assert.match(src, /import \{[^}]*\bMONTHS\b[^}]*\} from '\.\/findings-to-city\.js'/);
+  assert.doesNotMatch(src, /const MONTHS =/);
 });
