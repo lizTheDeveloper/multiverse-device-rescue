@@ -207,15 +207,14 @@ def test_win_activation_licensed():
 
 
 def test_win_activation_unlicensed():
-    """Windows is unlicensed - CRITICAL."""
+    """Windows is unlicensed - a warning (limited features), not a danger."""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_unlicensed()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    # Should have critical finding
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    assert any("not activated" in f.title.lower() for f in critical_findings)
+    assert not [f for f in result.findings if f.severity == Severity.CRITICAL]
+    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    assert any("not activated" in f.title.lower() for f in warnings)
 
 
 def test_win_activation_oob_grace():
@@ -267,10 +266,11 @@ def test_win_activation_no_data():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_no_data()):
         result = mod.check(_make_profile())
-    # Should have warning about unable to check
     assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    assert any("could not check" in f.title.lower() for f in result.findings)
+    unable = [f for f in result.findings if "could not check" in f.title.lower()]
+    assert unable and unable[0].severity == Severity.INFO
+    assert unable[0].code == "integrity.win_activation.couldnt_check"
+    assert "administrator" not in unable[0].description.lower()
 
 
 def test_win_activation_single_object():
@@ -288,9 +288,8 @@ def test_win_activation_powershell_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
         result = mod.check(_make_profile())
-    # Should have warning about unable to check
     assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.code == "integrity.win_activation.couldnt_check" for f in result.findings)
 
 
 def test_win_activation_fix_licensed():
@@ -342,3 +341,24 @@ def test_win_activation_license_status_parsing():
     # Should have status info in findings
     assert result.has_issues
     assert any("0" in str(f.data.get("license_status")) for f in result.findings)
+
+
+def test_only_the_windows_product_is_queried_not_office():
+    """Regression: the first licensed product was used, which could be Office."""
+    mod = _get_module()
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _make_subprocess_result(_powershell_activation_licensed())
+
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    assert "55c92734-d682-4d71-983e-d6ec3f16059f" in seen[0]  # Windows ApplicationID
+
+
+def test_licensed_windows_key_wins_over_an_unlicensed_one():
+    from modules.integrity.win_activation import _parse_activation_info
+    out = ('[{"Name": "Windows 11 Pro", "LicenseStatus": 5}, '
+           '{"Name": "Windows 11 Pro, OEM_DM channel", "LicenseStatus": 1}]')
+    assert _parse_activation_info(out)["license_status"] == 1
