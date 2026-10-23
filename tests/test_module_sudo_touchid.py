@@ -34,6 +34,24 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
+import os as _os
+
+# Real `bioutil -rs` output (macOS 26.3.1): settings, not fingerprints.
+_BIOUTIL_MACOS26 = """System Touch ID configuration:
+	Biometrics functionality: 1
+	Biometrics for unlock: 1
+	Biometric timeout (in seconds): 172800
+	Match timeout (in seconds): 14400
+	Passcode input timeout (in seconds): 561600
+Operation performed successfully.
+"""
+
+
+def _bioutil_c(n):
+    # real `bioutil -c` output
+    return f"User {_os.getuid()}:\t{n} biometric template(s)\nOperation performed successfully.\n"
+
+
 def _fake_run_healthy_with_touchid():
     """Normal case: Touch ID hardware, fingerprints enrolled, sudo enabled"""
     def fake_run(cmd, **kwargs):
@@ -44,12 +62,10 @@ def _fake_run_healthy_with_touchid():
 
         if "system_profiler SPiBridgeDataType" in cmd_str or cmd == ["system_profiler", "SPiBridgeDataType"]:
             return _make_subprocess_result("Touch ID: present\n")
+        elif "bioutil -c" in cmd_str:
+            return _make_subprocess_result(_bioutil_c(2))
         elif "bioutil -rs" in cmd_str or cmd == ["bioutil", "-rs"]:
-            return _make_subprocess_result(
-                "Fingerprints for user 'testuser':\n"
-                "  1: Right Index Finger\n"
-                "  2: Right Middle Finger\n"
-            )
+            return _make_subprocess_result(_BIOUTIL_MACOS26)
         elif "defaults read com.apple.ApplePay" in cmd_str or cmd == ["defaults", "read", "com.apple.ApplePay", "ApplePayEnabled"]:
             return _make_subprocess_result("1\n")
         return _make_subprocess_result()
@@ -66,8 +82,10 @@ def _fake_run_no_fingerprints():
 
         if "system_profiler SPiBridgeDataType" in cmd_str or cmd == ["system_profiler", "SPiBridgeDataType"]:
             return _make_subprocess_result("Touch ID: present\n")
+        elif "bioutil -c" in cmd_str:
+            return _make_subprocess_result(_bioutil_c(0))
         elif "bioutil -rs" in cmd_str or cmd == ["bioutil", "-rs"]:
-            return _make_subprocess_result("Fingerprints for user 'testuser':\n")
+            return _make_subprocess_result(_BIOUTIL_MACOS26)
         elif "defaults read com.apple.ApplePay" in cmd_str or cmd == ["defaults", "read", "com.apple.ApplePay", "ApplePayEnabled"]:
             return _make_subprocess_result("0\n")
         return _make_subprocess_result()
@@ -269,13 +287,6 @@ def test_emitted_codes_are_declared():
 # There is no T2/iBridge chip, so SPiBridgeDataType never says "Touch ID";
 # the module reported "No Touch ID hardware detected" on a Mac with Touch ID.
 
-_BIOUTIL_MACOS26 = """System Touch ID configuration:
-	Biometrics functionality: 1
-	Biometrics for unlock: 1
-	Biometric timeout (in seconds): 172800
-	Match timeout (in seconds): 14400
-"""
-
 _SP_IBRIDGE_APPLE_SILICON = """Controller:
 
       Model Identifier: Mac15,8
@@ -297,3 +308,35 @@ def test_apple_silicon_touch_id_is_detected():
         assert mod._has_touchid_hardware() is True
         result = mod.check(_make_profile())
     assert not any(f.data.get("check") == "no_hardware" for f in result.findings)
+
+
+def test_settings_lines_are_not_counted_as_fingerprints():
+    """Regression: the old code counted the lines of `bioutil -rs` (7 'fingerprints' for 1)."""
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["bioutil", "-c"]:
+            return _make_subprocess_result(_bioutil_c(1))
+        if cmd == ["bioutil", "-rs"]:
+            return _make_subprocess_result(_BIOUTIL_MACOS26)
+        return _make_subprocess_result("", returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        assert mod._get_enrolled_fingerprints() == 1
+
+
+def test_unreadable_fingerprint_count_is_not_zero_and_not_a_warning():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if cmd == ["bioutil", "-rs"]:
+            return _make_subprocess_result(_BIOUTIL_MACOS26)
+        return _make_subprocess_result("", "failed", 1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        assert mod._get_enrolled_fingerprints() is None
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "no_fingerprints" for f in result.findings)
+    status = next(f for f in result.findings if f.data.get("check") == "touchid_status")
+    assert status.data["fingerprints"] is None
+    assert "None" not in status.description
