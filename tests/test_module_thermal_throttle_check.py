@@ -305,7 +305,7 @@ def test_thermal_critical_fix():
     critical_actions = [a for a in fix.actions if "critical" in a.title.lower()]
     assert len(critical_actions) > 0
     assert "shut down" in critical_actions[0].description.lower()
-    assert "thermal paste" in critical_actions[0].description.lower()
+    assert "service provider" in critical_actions[0].description.lower()
 
 
 def test_thermal_warning_fix():
