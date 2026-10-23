@@ -129,7 +129,7 @@ def _fake_subprocess_run_excessive(cmd, **kwargs):
     if isinstance(cmd, list) and cmd[0] == "reg":
         # Check if this is HKLM\...\Run query
         cmd_str = " ".join(cmd)
-        if "HKLM" in cmd_str and "Run" in cmd_str and "RunOnce" not in cmd_str:
+        if cmd[2] == "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run":
             # Create 21 entries to trigger the excessive warning (>20)
             entries = ""
             for i in range(21):
@@ -265,3 +265,85 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_autoruns_audit.") for c in declared)
+
+
+# Real `reg query` output: Run values are very often REG_EXPAND_SZ with unexpanded %VARS%.
+REG_QUERY_EXPAND_SZ = """
+HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run
+    OneDrive    REG_SZ    "C:\\Users\\User\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe" /background
+    Helper    REG_EXPAND_SZ    %TEMP%\\x.exe
+    Updater    REG_EXPAND_SZ    %LOCALAPPDATA%\\Programs\\App\\app.exe --hidden -e production
+"""
+
+
+def _run_expand_sz(cmd, **kwargs):
+    r = MagicMock()
+    r.returncode = 0
+    r.stderr = ""
+    if cmd[0] == "reg":
+        if cmd[2] == "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run":
+            r.stdout = REG_QUERY_EXPAND_SZ
+        else:
+            r.stdout = "\nHKEY_LOCAL_MACHINE\\X\n"
+    else:
+        r.stdout = ""
+    return r
+
+
+def test_expand_sz_values_are_read_and_unexpanded_temp_is_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_expand_sz):
+        result = mod.check(_make_profile())
+    crit = [f for f in result.findings if f.severity == Severity.CRITICAL]
+    assert [f.data["entry_name"] for f in crit] == ["Helper"]
+    # "-e production" on an ordinary program is not an encoded PowerShell command
+    assert not any(f.code == "security.win_autoruns_audit.obfuscated_command" for f in result.findings)
+    inv = next(f for f in result.findings if f.code == "security.win_autoruns_audit.inventory")
+    assert inv.data["total_count"] == 3
+
+
+def test_wow6432node_and_hkcu_runonce_are_queried():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        if cmd[0] == "reg":
+            seen.append(cmd[2])
+        return _fake_subprocess_run_clean(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    assert any("WOW6432Node" in s for s in seen)
+    assert any(s.startswith("HKCU") and s.endswith("RunOnce") for s in seen)
+
+
+def test_unreadable_main_run_key_is_reported_not_clean():
+    mod = _get_module()
+
+    def hklm_denied(cmd, **kw):
+        r = _fake_subprocess_run_clean(cmd, **kw)
+        if cmd[0] == "reg" and cmd[2] == "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run":
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "ERROR: Access is denied."
+        return r
+
+    with patch("subprocess.run", side_effect=hklm_denied):
+        result = mod.check(_make_profile())
+    cc = next(f for f in result.findings if f.code == "security.win_autoruns_audit.couldnt_check")
+    assert "HKLM" in cc.description
+
+
+def test_nothing_readable_is_unsupported():
+    mod = _get_module()
+
+    def all_fail(cmd, **kw):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "denied"
+        return r
+
+    with patch("subprocess.run", side_effect=all_fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False

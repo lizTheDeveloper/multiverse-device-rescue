@@ -29,18 +29,55 @@ class Module(ModuleBase):
         "security.win_autoruns_audit.obfuscated_command",
         "security.win_autoruns_audit.excessive_entries",
         "security.win_autoruns_audit.inventory",
+        "security.win_autoruns_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         autoruns = {}
+        not_checked = []
 
-        # Collect all autorun entries from different locations
-        autoruns["HKLM\\Run"] = self._query_registry_run("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
-        autoruns["HKCU\\Run"] = self._query_registry_run("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
-        autoruns["HKLM\\RunOnce"] = self._query_registry_run("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce")
-        autoruns["Startup (Current User)"] = self._get_startup_folder_entries("APPDATA")
-        autoruns["Startup (All Users)"] = self._get_startup_folder_entries("PROGRAMDATA")
+        # (label, hive, key, optional). Optional keys are normally absent, so a
+        # failed read of one of them just means "empty".
+        run_keys = [
+            ("HKLM\\Run", "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", False),
+            ("HKCU\\Run", "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", False),
+            ("HKLM\\RunOnce", "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", True),
+            ("HKCU\\RunOnce", "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", True),
+            ("HKLM\\Run (32-bit programs)", "HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", True),
+            ("HKLM\\RunOnce (32-bit programs)", "HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", True),
+            ("HKLM\\Policies Run", "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", True),
+            ("HKCU\\Policies Run", "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", True),
+        ]
+        for label, hive, key, optional in run_keys:
+            entries = self._query_registry_run(hive, key)
+            if entries is None:
+                if optional:
+                    entries = {}
+                else:
+                    not_checked.append(label)
+                    continue
+            autoruns[label] = entries
+        for label, which in (
+            ("Startup (Current User)", "APPDATA"),
+            ("Startup (All Users)", "PROGRAMDATA"),
+        ):
+            entries = self._get_startup_folder_entries(which)
+            if entries is None:
+                not_checked.append(label)
+            else:
+                autoruns[label] = entries
+
+        required = {"HKLM\\Run", "HKCU\\Run", "Startup (Current User)", "Startup (All Users)"}
+        if required.issubset(set(not_checked)):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The startup locations could not be read, so nothing was "
+                    "checked. That is not the same as a clean result."
+                ),
+            )
 
         # Flatten and analyze all entries
         all_entries = {}
@@ -128,6 +165,21 @@ class Module(ModuleBase):
                 )
             )
 
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some startup locations couldn't be checked",
+                    description=(
+                        "These locations could not be read, so they were not checked: "
+                        + ", ".join(not_checked) + ". That is not the same as them being clean."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_autoruns_audit.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
+
         # Always list all entries (INFO)
         if all_entries:
             entry_list = "\n".join(
@@ -193,104 +245,95 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _query_registry_run(self, hive: str, path: str) -> dict[str, str]:
+    def _query_registry_run(self, hive: str, path: str) -> dict[str, str] | None:
         """Query a registry location for autorun entries using reg query.
 
-        Returns a dict of {entry_name: command_path}
+        Returns {entry_name: command}, or None if the key couldn't be read
+        (reg exits 1 both for a missing key and for access denied).
         """
         try:
             result = subprocess.run(
-                ["reg", "query", f"{hive}\\{path}", "/v", "*"],
+                ["reg", "query", f"{hive}\\{path}"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return {}
-            return self._parse_reg_query_output(result.stdout)
         except (OSError, subprocess.SubprocessError):
-            return {}
+            return None
+        if result.returncode != 0:
+            return None
+        return self._parse_reg_query_output(result.stdout)
 
     def _parse_reg_query_output(self, output: str) -> dict[str, str]:
         """Parse the output of 'reg query' command.
 
-        Example output:
-            HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run
-                Windows Defender    REG_SZ    C:\\Program Files\\Windows Defender\\MSASCuiL.exe
-                OneDrive            REG_SZ    C:\\Users\\User\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe
+        Example output (values are REG_SZ or, very often, REG_EXPAND_SZ):
+            HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run
+                OneDrive    REG_SZ    "C:\\Users\\User\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe" /background
+                Teams    REG_EXPAND_SZ    %LOCALAPPDATA%\\Microsoft\\Teams\\Update.exe --processStart
         """
         entries = {}
         for line in output.splitlines():
             line = line.strip()
-            # Skip header lines and empty lines
             if not line or line.startswith("HKEY_"):
                 continue
-            # Parse the entry line: NAME REG_TYPE VALUE
-            # The pattern is: value_name<spaces>REG_TYPE<spaces>data
-            # We need to find REG_SZ or REG_DWORD to split correctly
-            if "REG_SZ" in line or "REG_DWORD" in line:
-                # Find the position of the REG type
-                reg_match = None
-                reg_pos = -1
-                if "REG_SZ" in line:
-                    reg_pos = line.find("REG_SZ")
-                    reg_match = "REG_SZ"
-                elif "REG_DWORD" in line:
-                    reg_pos = line.find("REG_DWORD")
-                    reg_match = "REG_DWORD"
-
-                if reg_pos > 0:
-                    name = line[:reg_pos].strip()
-                    # Find the value after the REG type
-                    value_start = reg_pos + len(reg_match)
-                    value = line[value_start:].strip()
-                    if name and value:
-                        entries[name] = value
+            m = re.match(r"^(.+?)\s+(REG_[A-Z_]+)\s*(.*)$", line)
+            if not m:
+                continue
+            name, reg_type, value = m.group(1).strip(), m.group(2), m.group(3).strip()
+            # Only string values hold commands; numbers and binary blobs do not.
+            if reg_type not in ("REG_SZ", "REG_EXPAND_SZ", "REG_MULTI_SZ"):
+                continue
+            if name and value:
+                entries[name] = value
         return entries
 
-    def _get_startup_folder_entries(self, folder_type: str) -> dict[str, str]:
+    def _get_startup_folder_entries(self, folder_type: str) -> dict[str, str] | None:
         """Get entries from Windows Startup folder using PowerShell.
 
-        folder_type: "APPDATA" for current user or "PROGRAMDATA" for all users
+        folder_type: "APPDATA" for current user or "PROGRAMDATA" for all users.
+        Returns None if the folder couldn't be listed.
         """
+        base = "$env:APPDATA" if folder_type == "APPDATA" else "$env:PROGRAMDATA"
+        ps_cmd = (
+            f'Get-ChildItem "{base}\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" '
+            '-ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name'
+        )
         try:
-            if folder_type == "APPDATA":
-                ps_cmd = (
-                    'Get-ChildItem "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" '
-                    '-ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name'
-                )
-            else:  # PROGRAMDATA
-                ps_cmd = (
-                    'Get-ChildItem "$env:PROGRAMDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" '
-                    '-ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name'
-                )
-
             result = subprocess.run(
-                ["powershell", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return {}
-
-            entries = {}
-            for line in result.stdout.splitlines():
-                line = line.strip()
-                if line:
-                    entries[line] = f"Startup folder: {line}"
-            return entries
         except (OSError, subprocess.SubprocessError):
-            return {}
+            return None
+        if result.returncode != 0:
+            return None
+        entries = {}
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if line:
+                entries[line] = f"Startup folder: {line}"
+        return entries
 
     def _is_temp_path(self, command: str) -> bool:
-        """Check if command path is in a temp directory."""
+        """Check if command path is in a temp or downloads directory.
+
+        Run values are often REG_EXPAND_SZ, so %TEMP% and friends appear
+        unexpanded and are matched as written.
+        """
         temp_patterns = [
             r"\\Temp\\",
-            r"\\TEMP\\",
-            r"\\temp\\",
+            r"\\Temp$",
+            r"%TEMP%",
+            r"%TMP%",
+            r"%LOCALAPPDATA%\\Temp",
             r"AppData\\Local\\Temp",
-            r"AppData\\Local\\temp",
             r"\\Downloads\\",
-            r"\\downloads\\",
+            r"%USERPROFILE%\\Downloads",
         ]
         for pattern in temp_patterns:
             if re.search(pattern, command, re.IGNORECASE):
@@ -299,9 +342,15 @@ class Module(ModuleBase):
 
     def _is_obfuscated_command(self, command: str) -> bool:
         """Check if command uses obfuscation techniques."""
+        # PowerShell encoded command, only when PowerShell is what is being run
+        # (a bare "-e " is an ordinary argument for plenty of programs).
+        if re.search(r"\b(?:powershell|pwsh)(?:\.exe)?\b", command, re.IGNORECASE) and re.search(
+            r"\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedcommand)\s+\S{8,}",
+            command,
+            re.IGNORECASE,
+        ):
+            return True
         obfuscation_patterns = [
-            r"-enc ",  # PowerShell encoded command
-            r"-e ",    # Short form of -encoded
             r"IEX\(",  # PowerShell IEX (Invoke-Expression)
             r"Invoke-Expression",
             r"\|.*iex",  # Pipe to IEX
