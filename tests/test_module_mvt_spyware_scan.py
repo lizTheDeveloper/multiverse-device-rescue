@@ -104,7 +104,9 @@ def test_opt_in_scan_with_detection():
             ):
                 with patch("shutil.which", return_value="/usr/local/bin/mvt-ios"):
                     # Keep the backup under the size guard so it is scanned.
-                    with patch.object(mod, "_estimate_backup_size", return_value=1024):
+                    with patch.object(mod, "_estimate_backup_size", return_value=1024), patch.object(
+                        mod, "_find_indicator_files", return_value=["/x/pegasus.stix2"]
+                    ):
                         with patch.object(
                             mod,
                             "_run_mvt_scan",
@@ -139,7 +141,7 @@ def test_opt_in_scan_skips_oversized_backup():
                 with patch("shutil.which", return_value="/usr/local/bin/mvt-ios"):
                     with patch.object(
                         mod, "_estimate_backup_size", return_value=50 * 1024**3
-                    ):
+                    ), patch.object(mod, "_find_indicator_files", return_value=["/x/a.stix2"]):
                         with patch.object(mod, "_run_mvt_scan") as mock_scan:
                             result = mod.check(_make_profile())
 
@@ -198,3 +200,48 @@ def test_emitted_codes_are_declared():
     assert all(
         c.startswith("security.mvt_spyware_scan.") for c in declared
     )
+
+
+def _scan_with(mod, scan_result, indicators):
+    with patch.object(Path, "exists", return_value=True):
+        with patch.object(Path, "is_dir", return_value=True):
+            with patch.object(Path, "iterdir", return_value=[Path("/fake/backup/abc123")]):
+                with patch("shutil.which", return_value="/usr/local/bin/mvt-ios"):
+                    with patch.object(mod, "_estimate_backup_size", return_value=1024):
+                        with patch.object(mod, "_find_indicator_files", return_value=indicators):
+                            with patch.object(mod, "_run_mvt_scan", return_value=scan_result):
+                                return mod.check(_make_profile())
+
+
+def test_failed_or_timed_out_scan_is_not_reported_as_clean():
+    mod = _get_module()
+    mod.configure({"scan_backups": True})
+    result = _scan_with(mod, None, ["/x/pegasus.stix2"])
+    checks = [f.data.get("check") for f in result.findings]
+    assert "mvt_clean_scan" not in checks
+    assert "couldnt_check" in checks
+
+
+def test_no_indicator_files_is_not_reported_as_clean():
+    # `mvt-ios` prints "You have not yet downloaded any indicators" and has
+    # nothing to compare a backup against, so a clean result would be empty.
+    mod = _get_module()
+    mod.configure({"scan_backups": True})
+    result = _scan_with(mod, [], [])
+    checks = [f.data.get("check") for f in result.findings]
+    assert "mvt_clean_scan" not in checks
+    assert "couldnt_check" in checks
+
+
+def test_folder_with_only_info_plist_is_not_a_device_backup(tmp_path, monkeypatch):
+    mod = _get_module()
+    root = tmp_path / "Library" / "Application Support" / "MobileSync" / "Backup"
+    stub = root / "00008140-000609513A39801C"
+    stub.mkdir(parents=True)
+    (stub / "Info.plist").write_text("x")
+    real = root / "00008140-0000000000000001"
+    real.mkdir()
+    for name in ("Info.plist", "Manifest.plist", "Manifest.db", "Status.plist"):
+        (real / name).write_text("x")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert mod._discover_backups(_make_profile()) == [real]
