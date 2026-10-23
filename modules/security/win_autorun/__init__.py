@@ -29,40 +29,70 @@ class Module(ModuleBase):
         "security.win_autorun.autorun_partial",
         "security.win_autorun.autoplay_enabled",
         "security.win_autorun.autoplay_disabled",
+        "security.win_autorun.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked = []
 
         # Check AutoRun policy for removable drives
-        autorun_policy = self._query_registry(
+        autorun_state, autorun_policy = self._query_registry(
             "HKLM",
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
             "NoDriveTypeAutoRun"
         )
 
         # Check AutoPlay settings
-        autoplay_disabled = self._query_registry(
+        autoplay_state, autoplay_disabled = self._query_registry(
             "HKCU",
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers",
             "DisableAutoplay"
         )
+        if autorun_state == "error":
+            not_checked.append("the AutoRun setting")
+        if autoplay_state == "error":
+            not_checked.append("the AutoPlay setting")
+        if len(not_checked) == 2:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not report the AutoRun and AutoPlay settings, so they "
+                    "were not checked. That is not the same as them being safe."
+                ),
+            )
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some AutoRun settings could not be read",
+                    description=(
+                        "These could not be read, so they were not checked: "
+                        + ", ".join(not_checked)
+                        + ". That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_autorun.couldnt_check",
+                    data={"not_checked": not_checked},
+                )
+            )
 
-        # Analyze AutoRun policy
-        # NoDriveTypeAutoRun values:
-        # - Not present or 0: AutoRun enabled for all drive types
-        # - 0x91: AutoRun disabled for removable drives (USB) and fixed drives (safest)
-        # - Other values disable specific drive types
-
-        if autorun_policy is None or autorun_policy == "0":
-            # AutoRun is enabled for removable drives
+        # NoDriveTypeAutoRun is a bit mask of drive types AutoRun is switched OFF
+        # for: 0x01 unknown, 0x04 removable (USB), 0x08 fixed, 0x10 network,
+        # 0x20 CD/DVD, 0x80 other. When the value is absent Windows uses its
+        # own default (0x95), which already covers removable drives, so absent
+        # is the safe default and not a finding. 0x91 does NOT include 0x04.
+        policy_int = _to_int(autorun_policy)
+        if autorun_state == "value" and policy_int is not None and not policy_int & 0x04:
             findings.append(
                 Finding(
                     title=(
                         "Your computer runs programs automatically when you plug in a USB drive"
                     ),
                     description=(
-                        "A Windows setting called AutoRun is currently on. This means "
+                        "A Windows setting called AutoRun has been set so that it is "
+                        "not switched off for USB drives. This means "
                         "that if you plug in a USB drive that has malicious software on "
                         "it, your computer might start that software automatically without "
                         "asking you first.\n\n"
@@ -82,15 +112,14 @@ class Module(ModuleBase):
                     data={"policy_value": autorun_policy},
                 )
             )
-        elif autorun_policy == "0x91":
-            # AutoRun is properly disabled for removable and fixed drives
+        elif autorun_state == "value" and policy_int is not None:
             findings.append(
                 Finding(
-                    title="AutoRun is properly disabled for removable and fixed drives",
+                    title="AutoRun is turned off for USB drives",
                     description=(
-                        "Windows AutoRun is disabled for both removable and fixed drives. "
-                        "This is a secure configuration that prevents automatic execution "
-                        "of code from USB devices and other removable media."
+                        "Windows AutoRun is switched off for removable drives "
+                        f"(setting {autorun_policy}), so a USB drive cannot start programs "
+                        "by itself."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -98,61 +127,35 @@ class Module(ModuleBase):
                     data={"policy_value": autorun_policy},
                 )
             )
-        elif autorun_policy:
-            # AutoRun is partially disabled
+
+        # Analyze AutoPlay settings. AutoPlay in its normal state only offers a
+        # choice of what to do; it is information, not a warning.
+        if autoplay_state != "error" and _to_int(autoplay_disabled) != 1:
             findings.append(
                 Finding(
-                    title="AutoRun is partially disabled",
+                    title="AutoPlay is on for removable drives",
                     description=(
-                        f"Windows AutoRun policy is set to: {autorun_policy}. "
-                        "This value disables AutoRun for some drive types but not all. "
-                        "Consider setting it to 0x91 to disable AutoRun for removable and fixed drives."
+                        "Windows AutoPlay is on, which is its normal setting. When you "
+                        "plug in a USB drive or memory card, Windows offers to open it "
+                        "or start an app. Turning it off means you choose what to open "
+                        "each time.\n\n"
+                        "What to do: Nothing is required. To turn it off, open the Start "
+                        "menu, type 'AutoPlay', and turn off 'Use AutoPlay for all "
+                        "media and devices'."
                     ),
                     severity=Severity.INFO,
-                    category=self.category,
-                    code="security.win_autorun.autorun_partial",
-                    data={"policy_value": autorun_policy},
-                )
-            )
-
-        # Analyze AutoPlay settings
-        # DisableAutoplay values:
-        # - 0 or not present: AutoPlay handlers enabled
-        # - 1: AutoPlay handlers disabled
-
-        if autoplay_disabled == "0" or autoplay_disabled is None:
-            # AutoPlay is enabled
-            findings.append(
-                Finding(
-                    title=(
-                        "Your computer opens apps automatically when you plug in a USB drive"
-                    ),
-                    description=(
-                        "A Windows feature called AutoPlay is currently on. This makes "
-                        "your computer automatically open folders or start apps when you "
-                        "plug in a USB drive or memory card.\n\n"
-                        "While this is convenient, it can sometimes be used by malicious "
-                        "software to trick your computer into running bad programs. It "
-                        "is safer to turn this off so you can choose what to open each "
-                        "time.\n\n"
-                        "What to do: Open the Start menu and type 'AutoPlay'. In the settings "
-                        "that appear, turn off the switch for 'Use AutoPlay for all devices "
-                        "and removable media'."
-                    ),
-                    severity=Severity.WARNING,
                     category=self.category,
                     code="security.win_autorun.autoplay_enabled",
                     data={"autoplay_disabled": autoplay_disabled},
                 )
             )
-        elif autoplay_disabled == "1":
-            # AutoPlay is properly disabled
+        elif autoplay_state == "value":
             findings.append(
                 Finding(
-                    title="AutoPlay is properly disabled",
+                    title="AutoPlay is turned off",
                     description=(
-                        "Windows AutoPlay for removable media is disabled. This prevents "
-                        "automatic execution of handlers when removable media is connected."
+                        "Windows AutoPlay for removable media is turned off, so nothing "
+                        "opens by itself when a drive is connected."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -227,34 +230,36 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _query_registry(self, hive: str, path: str, value: str) -> str | None:
-        """Query Windows registry using reg query command.
+    def _query_registry(self, hive: str, path: str, value: str) -> tuple[str, str | None]:
+        """Read one registry value with ``reg query``.
 
-        Args:
-            hive: Registry hive (e.g., "HKLM", "HKCU")
-            path: Path to registry key
-            value: Value name to query
-
-        Returns:
-            The registry value as string, or None if not found
+        Returns (state, data): "value" with the data, "absent" if the value or
+        key does not exist, or "error" if it could not be read.
+        ``reg query`` prints ``    NoDriveTypeAutoRun    REG_DWORD    0x95``.
         """
         try:
             result = subprocess.run(
                 ["reg", "query", f"{hive}\\{path}", "/v", value],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-
-            # Parse the output
-            # Format: "    ValueName    REG_DWORD    0x91"
-            if result.returncode == 0:
-                for line in result.stdout.splitlines():
-                    line = line.strip()
-                    if value in line:
-                        # Extract the value (last part of the line)
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            return parts[-1]
-            return None
         except (OSError, subprocess.SubprocessError):
-            return None
+            return "error", None
+        if result.returncode != 0:
+            text = (result.stdout + result.stderr).lower()
+            return ("absent", None) if "unable to find" in text else ("error", None)
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] == value:
+                return "value", parts[-1]
+        return "error", None
+
+
+def _to_int(raw) -> int | None:
+    """Registry DWORD text such as '0x95' or '1' as an integer."""
+    try:
+        return int(raw, 16) if str(raw).lower().startswith("0x") else int(raw)
+    except (TypeError, ValueError):
+        return None

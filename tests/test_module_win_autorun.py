@@ -64,100 +64,85 @@ def test_win_autorun_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_autorun_healthy():
-    """Test when both AutoRun and AutoPlay are properly disabled."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0x91",
-        autoplay_value="1"
-    )):
-        result = mod.check(_make_profile())
+def _codes(result):
+    return {f.code.rsplit(".", 1)[-1]: f for f in result.findings}
 
-    # Should have 2 INFO findings (one for each setting being properly configured)
-    assert result.has_issues
-    assert len(result.findings) == 2
+
+def test_win_autorun_healthy():
+    """0x95 (the Windows default value) covers removable drives; AutoPlay off."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value="0x95", autoplay_value="1")):
+        result = mod.check(_make_profile())
+    assert set(_codes(result)) == {"autorun_disabled_full", "autoplay_disabled"}
     assert all(f.severity == Severity.INFO for f in result.findings)
 
 
 def test_win_autorun_enabled_for_removable_drives():
-    """Test WARNING when AutoRun is enabled for removable drives."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0",
-        autoplay_value="1"
-    )):
+    with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value="0", autoplay_value="1")):
         result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should have 1 WARNING (AutoRun enabled) + 1 INFO (AutoPlay disabled)
-    assert len(result.findings) == 2
-    autorun_findings = [f for f in result.findings if f.code == "security.win_autorun.autorun_enabled"]
-    assert len(autorun_findings) == 1
-    assert autorun_findings[0].severity == Severity.WARNING
+    assert _codes(result)["autorun_enabled"].severity == Severity.WARNING
 
 
-def test_win_autorun_not_found():
-    """Test when AutoRun registry value is not set (defaults to enabled)."""
+def test_hex_values_are_compared_as_numbers_not_decimal_text():
+    """Regression: '0xff' / '0x4' are masks; 0x91 does not cover removable drives (0x04)."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value=None,
-        autoplay_value="1"
-    )):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should have 1 WARNING (AutoRun not found = enabled by default) + 1 INFO
-    autorun_findings = [f for f in result.findings if f.code == "security.win_autorun.autorun_enabled"]
-    assert len(autorun_findings) == 1
-    assert autorun_findings[0].severity == Severity.WARNING
+    for value, expect_warning in (("0xff", False), ("0x4", False), ("0x91", True), ("145", True)):
+        with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value=value, autoplay_value="1")):
+            result = mod.check(_make_profile())
+        assert ("autorun_enabled" in _codes(result)) is expect_warning, value
 
 
-def test_win_autoplay_enabled():
-    """Test WARNING when AutoPlay is enabled for removable media."""
+def test_win_autorun_not_found_is_the_safe_windows_default():
+    """Regression: an absent NoDriveTypeAutoRun (Windows default 0x95) was a WARNING."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0x91",
-        autoplay_value="0"
-    )):
+    with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value=None, autoplay_value="1")):
         result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should have 1 INFO (AutoRun disabled) + 1 WARNING (AutoPlay enabled)
-    assert len(result.findings) == 2
-    autoplay_findings = [f for f in result.findings if f.code == "security.win_autorun.autoplay_enabled"]
-    assert len(autoplay_findings) == 1
-    assert autoplay_findings[0].severity == Severity.WARNING
+    assert "autorun_enabled" not in _codes(result)
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
 
 
-def test_win_autoplay_not_found():
-    """Test WARNING when AutoPlay registry value is not set (defaults to enabled)."""
+def test_win_autoplay_on_is_information_not_a_warning():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0x91",
-        autoplay_value=None
-    )):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should have 1 INFO (AutoRun disabled) + 1 WARNING (AutoPlay not found = enabled)
-    autoplay_findings = [f for f in result.findings if f.code == "security.win_autorun.autoplay_enabled"]
-    assert len(autoplay_findings) == 1
-    assert autoplay_findings[0].severity == Severity.WARNING
+    for value in ("0", None):
+        with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value="0x95", autoplay_value=value)):
+            result = mod.check(_make_profile())
+        f = _codes(result)["autoplay_enabled"]
+        assert f.severity == Severity.INFO
 
 
-def test_win_autorun_both_enabled():
-    """Test multiple WARNINGs when both AutoRun and AutoPlay are enabled."""
+def test_win_autorun_both_off_by_default_are_not_warnings():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0",
-        autoplay_value="0"
-    )):
+    with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value="0", autoplay_value="0")):
         result = mod.check(_make_profile())
+    assert len([f for f in result.findings if f.severity == Severity.WARNING]) == 1
 
-    assert result.has_issues
-    assert len(result.findings) == 2
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) == 2
+
+def test_unreadable_registry_is_not_clean():
+    mod = _get_module()
+
+    def denied(cmd, **kw):
+        r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = "ERROR: Access is denied."
+        return r
+
+    with patch("subprocess.run", side_effect=denied):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_one_unreadable_value_is_listed():
+    mod = _get_module()
+    base = _fake_reg_query_run(autorun_value="0x95", autoplay_value="1")
+
+    def run(cmd, **kw):
+        if "DisableAutoplay" in cmd:
+            r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = "ERROR: Access is denied."
+            return r
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert "couldnt_check" in _codes(result)
 
 
 def test_win_autorun_fix_provides_guidance():
@@ -199,7 +184,7 @@ def test_win_autorun_fix_autoplay_only():
     """Test fix when only AutoPlay needs attention."""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_reg_query_run(
-        autorun_value="0x91",
+        autorun_value="0x95",
         autoplay_value="0"
     )):
         check = mod.check(_make_profile())
