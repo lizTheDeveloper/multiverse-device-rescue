@@ -29,31 +29,37 @@ class Module(ModuleBase):
         findings = []
         service = _parse_service_status(self._run_get_service())
 
-        if service is not None:
-            status = str(service.get("Status", "")).strip()
-            # PowerShell's ConvertTo-Json serializes the ServiceController
-            # Status enum inconsistently across versions: Windows PowerShell
-            # 5.1 emits the raw integer value (4 == Running), while
-            # PowerShell 7+ emits the enum name ("Running"). Accept both.
-            if status and status.lower() not in ("running", "4"):
-                findings.append(
-                    Finding(
-                        title="Windows Update service is not running",
-                        description=(
-                            "Your computer's automatic update system (the Windows Update "
-                            f"service) is currently set to '{status}'. This means your "
-                            "computer is not checking for or installing new security "
-                            "patches.\n\n"
-                            "What to do: Open the Start menu, type 'Services', and press "
-                            "Enter. Scroll down to 'Windows Update', right-click it, "
-                            "and select 'Start'. If it says Disabled, open Properties and set "
-                            "'Startup type' to Manual (the Windows default)."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check": "service_status", "status": status},
-                    )
+        if service is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The Windows Update service could not be queried, so it was not checked."
+                ),
+            )
+
+        status = str(service.get("Status", "")).strip()
+        start_type = str(service.get("StartType", "")).strip()
+        # Stopped is Windows Update's normal resting state (it starts on demand
+        # and when updates are due); only a Disabled start type stops updates.
+        if start_type.lower() == "disabled":
+            findings.append(
+                Finding(
+                    title="Windows Update service is switched off",
+                    description=(
+                        "Your computer's automatic update system (the Windows Update "
+                        "service) is set to Disabled, so Windows cannot install new "
+                        "security patches. Normally it is set to Manual or Automatic. "
+                        "Some people turn it off on purpose, and some malware does it too.\n\n"
+                        "What to do: Open the Start menu, type 'Services', and press "
+                        "Enter. Scroll down to 'Windows Update', open Properties and set "
+                        "'Startup type' to Manual (the Windows default), then click Start."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    data={"check": "service_status", "status": status, "start_type": start_type},
                 )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -69,23 +75,25 @@ class Module(ModuleBase):
                         "powershell",
                         "-NoProfile",
                         "-Command",
-                        "Start-Service -Name wuauserv",
+                        "Set-Service -Name wuauserv -StartupType Manual; Start-Service -Name wuauserv",
                     ],
                     capture_output=True,
                     text=True,
+                    timeout=120,
+                    stdin=subprocess.DEVNULL,
                 )
                 success = result.returncode == 0
                 error = None if success else (
                     result.stderr.strip()
                     or "PowerShell command failed (may require Administrator privileges)"
                 )
-            except OSError as e:
+            except (OSError, subprocess.SubprocessError) as e:
                 success = False
                 error = str(e)
             actions.append(
                 Action(
-                    title="Start Windows Update service",
-                    description="Ran `Start-Service -Name wuauserv`.",
+                    title="Turn Windows Update service back on",
+                    description="Set Windows Update to start on demand (Manual) and started it.",
                     risk_level=RiskLevel.MODERATE,
                     kind=ActionKind.MUTATION,
                     executed=True,
@@ -102,12 +110,16 @@ class Module(ModuleBase):
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-Service -Name wuauserv | ConvertTo-Json",
+                    "Get-Service -Name wuauserv | ForEach-Object { [pscustomobject]@{ "
+                    "Name = [string]$_.Name; Status = [string]$_.Status; "
+                    "StartType = [string]$_.StartType } } | ConvertTo-Json -Compress",
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
@@ -116,6 +128,7 @@ def _parse_service_status(output: str) -> dict | None:
     if not output or not output.strip():
         return None
     try:
-        return json.loads(output)
+        data = json.loads(output)
+        return data if isinstance(data, dict) else None
     except json.JSONDecodeError:
         return None
