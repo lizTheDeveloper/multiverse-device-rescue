@@ -315,13 +315,15 @@ def test_items_feed_attribution(dirs):
 def test_launchctl_failure_is_quiet(dirs):
     result = MagicMock()
     result.stdout = ""
+    result.returncode = 1
     with patch.object(_opt(), "run", return_value=result):
-        assert not _get_module().check(_make_profile()).has_issues
+        res = _get_module().check(_make_profile())
+    assert res.supported is False and res.unsupported_reason
 
 
 def test_fix_is_informational(dirs):
     rows = [("-", 0, "com.x.a")] + _fillers(6)
-    with patch.object(_opt(), "run", return_value=MagicMock(stdout=_launchctl(rows))):
+    with patch.object(_opt(), "run", return_value=MagicMock(stdout=_launchctl(rows), returncode=0)):
         mod = _get_module()
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.AUTO)
@@ -361,3 +363,40 @@ def test_plist_whose_label_does_not_match_is_not_used(dirs):
         plistlib.dump({"Label": "com.apple.something", "Program": "/usr/bin/true"}, fh)
     it = _item(_check(_launchctl([("-", 0, "com.x.decoy")] + _fillers(2))), "com.x.decoy")
     assert it["plist"] is None and it["program"] is None
+
+
+def test_damaged_plist_is_not_counted_as_stale(dirs):
+    # Real: an unescaped "&" makes the Claude updater's plist invalid XML
+    # (plutil: "unknown ampersand-escape sequence"); its program is unknown, not missing.
+    (dirs["user"] / "com.x.updater.plist").write_text(
+        '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>Label</key>'
+        "<string>com.x.updater</string><key>ProgramArguments</key><array>"
+        "<string>/bin/zsh</string><string>-c</string><string>a && b</string></array></dict></plist>"
+    )
+    r = _check(_launchctl([("-", 0, "com.x.updater")] + _fillers(2)))
+    f = r.findings[0]
+    assert _item(r, "com.x.updater")["plist_unreadable"] is True
+    assert f.data["stale_count"] == 0
+    assert "no longer there" not in f.description
+    assert "couldn't read" in f.description
+
+
+def test_settings_file_naming_no_program_is_not_stale(dirs):
+    _write_plist(dirs["user"], "com.x.noprog", RunAtLoad=True)
+    r = _check(_launchctl([("-", 0, "com.x.noprog")] + _fillers(2)))
+    assert r.findings[0].data["stale_count"] == 0
+
+
+def test_apple_shipped_job_without_com_apple_label_is_not_third_party(dirs):
+    mod = _opt()
+    real_isfile = os.path.isfile
+    def fake_isfile(p):
+        return str(p) == "/System/Library/LaunchAgents/com.openssh.ssh-agent.plist" or real_isfile(p)
+    with patch.object(mod.os.path, "isfile", fake_isfile):
+        r = _check(_launchctl([("-", 0, "com.openssh.ssh-agent")] + _fillers(2)))
+    assert not r.findings  # only 2 third-party items remain: below the reporting count
+
+
+def test_description_says_system_daemons_are_not_covered(dirs):
+    r = _check(_launchctl(_fillers(3)))
+    assert "/Library/LaunchDaemons are not included" in r.findings[0].description

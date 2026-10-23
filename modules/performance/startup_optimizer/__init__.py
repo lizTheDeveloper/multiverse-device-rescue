@@ -53,11 +53,22 @@ class Module(ModuleBase):
     estimated_duration = "5s"
 
     def check(self, profile: SystemProfile) -> CheckResult:
-        entries = _parse_launchctl_list(self._run_launchctl_list())
+        raw = self._run_launchctl_list()
+        if raw is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't give a list of background items, so startup items "
+                    "weren't checked."
+                ),
+            )
+        entries = _parse_launchctl_list(raw)
         apps = [e for e in entries if e["label"].startswith("application.")]
         startup = [
             e for e in entries
             if not e["label"].startswith(("application.", "com.apple."))
+            and not _is_apple_shipped(e["label"])
         ]
 
         findings = []
@@ -97,7 +108,11 @@ class Module(ModuleBase):
         self, items: list[dict], apps_registered: int, severity: Severity
     ) -> Finding:
         n = len(items)
-        stale = sum(1 for i in items if i["plist"] and not i["program_exists"])
+        stale = sum(
+            1 for i in items
+            if i["plist"] and i["program"] and not i["program_exists"]
+        )
+        unreadable = sum(1 for i in items if i.get("plist_unreadable"))
         named = "; ".join(_describe_item(i) for i in items[:DESCRIBE_COUNT])
         description = (
             "These are programs that macOS starts for you in the background, "
@@ -111,6 +126,15 @@ class Module(ModuleBase):
                 f" {stale} of them point to a program that is no longer "
                 "there (left over from something that was removed)."
             )
+        if unreadable:
+            description += (
+                f" {unreadable} of them have a settings file this check couldn't read "
+                "(it may be damaged), so what they run is not known."
+            )
+        description += (
+            " This list covers background items in your own login session; "
+            "system-wide services in /Library/LaunchDaemons are not included."
+        )
         description += (
             "\n\nWhat to do: Open System Settings > General > Login Items & "
             "Extensions and, under Allow in the Background, turn off anything you "
@@ -130,8 +154,12 @@ class Module(ModuleBase):
             },
         )
 
-    def _run_launchctl_list(self) -> str:
-        return run(["launchctl", "list"]).stdout or ""
+    def _run_launchctl_list(self):
+        """Output of `launchctl list`, or None if it couldn't be read."""
+        result = run(["launchctl", "list"])
+        if result.returncode != 0 or not (result.stdout or "").strip():
+            return None
+        return result.stdout
 
 
 def _parse_launchctl_list(output: str) -> list[dict]:
@@ -180,13 +208,27 @@ def _find_plist(label: str):
     return None, None
 
 
-def _read_plist(path: Path) -> dict:
+def _is_apple_shipped(label: str) -> bool:
+    """True when macOS itself ships this job (its plist is under /System/Library)."""
+    if not label or "/" in label or "\0" in label or label.startswith("."):
+        return False
+    for directory in ("/System/Library/LaunchAgents", "/System/Library/LaunchDaemons"):
+        try:
+            if os.path.isfile(os.path.join(directory, f"{label}.plist")):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _read_plist(path: Path):
+    """The plist as a dict, or None if the file couldn't be parsed as one."""
     try:
         with open(path, "rb") as fh:
             data = plistlib.load(fh)
     except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _program_of(plist: dict):
@@ -257,6 +299,10 @@ def _trace_item(entry: dict) -> dict:
     if path is None:
         return item
     plist = _read_plist(path)
+    if plist is None:
+        # Damaged or not a dictionary: its program is unknown, not "missing".
+        item["plist_unreadable"] = True
+        return item
     if plist and plist.get("Label") != label:
         # A file named after the job that doesn't declare it isn't its settings.
         item.update(plist=None, scope=None)
@@ -287,6 +333,8 @@ def _describe_item(item: dict) -> str:
     label = _safe_name(item["label"])
     if not item["plist"]:
         return f"{label} — {NO_PLIST_NOTE}"
+    if item.get("plist_unreadable"):
+        return f"{label} — settings file couldn't be read"
     program = item["program"]
     if not program:
         return f"{label} — settings file names no program"
