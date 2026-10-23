@@ -52,28 +52,26 @@ def _fake_system_profiler_run(
             and cmd[0] == "system_profiler"
             and cmd[1] == "SPBluetoothDataType"
         ):
-            lines = ["Bluetooth:"]
-            if not bluetooth_on:
-                lines.append("    State: Off")
-            else:
-                lines.append("    State: On")
-
+            # Real macOS 26 layout: controller block, then "Connected:" and
+            # "Not Connected:" sections with one block per device.
+            lines = ["Bluetooth:", "", "      Bluetooth Controller:"]
+            lines.append("          Address: AA:BB:CC:DD:EE:FF")
+            lines.append("          State: Off" if not bluetooth_on else "          State: On")
+            lines.append("          Chipset: BCM_4388")
             if firmware_version:
-                lines.append(f"    Firmware Version: {firmware_version}")
-
-            for device in paired_devices:
-                lines.append("    Device:")
-                lines.append(f"        Name: {device['name']}")
-                lines.append(f"        Address: AA:BB:CC:DD:EE:{device['name'][:2]}")
-                if device.get("connected"):
-                    lines.append("        Connected: Yes")
-                else:
-                    lines.append("        Connected: No")
-                if device.get("battery") is not None:
-                    lines.append(f"        Battery Level: {device['battery']}%")
-                if device.get("last_connected"):
-                    lines.append(f"        Last Connected: {device['last_connected']}")
-
+                lines.append(f"          Firmware Version: {firmware_version}")
+            lines.append("          Transport: PCIe")
+            for section, want in (("Connected:", True), ("Not Connected:", False)):
+                members = [d for d in paired_devices if bool(d.get("connected")) == want]
+                if not members:
+                    continue
+                lines.append(f"      {section}")
+                for device in members:
+                    lines.append(f"          {device['name']}:")
+                    lines.append("              Address: AA:BB:CC:DD:EE:01")
+                    lines.append("              Vendor ID: 0x004C")
+                    if device.get("battery") is not None:
+                        lines.append(f"              Battery Level: {device['battery']}%")
             result.stdout = "\n".join(lines)
         else:
             result.returncode = 1
@@ -180,33 +178,63 @@ def test_bluetooth_high_paired_count():
         f for f in result.findings if f.data.get("check") == "too_many_paired_devices"
     ]
     assert len(high_count_findings) == 1
-    assert high_count_findings[0].severity == Severity.WARNING
+    assert high_count_findings[0].severity == Severity.INFO
 
 
-def test_bluetooth_stale_devices():
-    """Test warning for paired but never connected devices."""
+def test_bluetooth_unconnected_devices_are_not_called_stale():
+    """macOS reports no 'last used' time, so an unconnected device is not 'old'."""
     mod = _get_module()
     paired_devices = [
-        {"name": "AirPods Pro", "connected": True, "battery": 85, "last_connected": "Today"},
-        {"name": "Old Device", "connected": False, "battery": None, "last_connected": None},
-        {"name": "Another Old", "connected": False, "battery": None, "last_connected": None},
+        {"name": "AirPods Pro", "connected": True, "battery": 85},
+        {"name": "Old Device", "connected": False, "battery": None},
+        {"name": "Another Old", "connected": False, "battery": None},
     ]
-
     with patch(
         "subprocess.run",
-        side_effect=_fake_system_profiler_run(
-            bluetooth_on=True, paired_devices=paired_devices
-        ),
+        side_effect=_fake_system_profiler_run(bluetooth_on=True, paired_devices=paired_devices),
     ):
         result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "stale_devices" for f in result.findings)
+    listing = next(f for f in result.findings if f.data.get("check") == "paired_devices_list")
+    assert "(3)" in listing.title
+    assert "Old Device: Paired" in listing.description
 
-    assert result.has_issues
-    stale_findings = [
-        f for f in result.findings if f.data.get("check") == "stale_devices"
-    ]
-    assert len(stale_findings) == 1
-    assert stale_findings[0].severity == Severity.WARNING
-    assert stale_findings[0].data["stale_count"] == 2
+
+def test_bluetooth_real_layout_counts_every_paired_device():
+    # Trimmed real output (macOS 26); names and addresses redacted.
+    real = """Bluetooth:
+
+      Bluetooth Controller:
+          Address: AA:BB:CC:DD:EE:FF
+          State: On
+          Chipset: BCM_4388
+          Discoverable: Off
+          Firmware Version: 23.3.567.4018
+          Supported services: 0x392039 < HFP AVRCP A2DP HID Braille LEA AACP GATT SerialPort >
+          Transport: PCIe
+          Vendor ID: 0x004C (Apple)
+      Not Connected:
+          Watch:
+              Address: AA:BB:CC:DD:EE:01
+          Pods:
+              Address: AA:BB:CC:DD:EE:02
+              Vendor ID: 0x004C
+              Firmware Version: 6F21
+              Minor Type: Headphones
+              Serial Number (Left): REDACTED
+          Keyboard:
+              Address: AA:BB:CC:DD:EE:03
+              Minor Type: Keyboard
+"""
+    mod = _get_module()
+    def fake_run(cmd, **kw):
+        r = MagicMock(); r.returncode = 0; r.stdout = real; return r
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    listing = next(f for f in result.findings if f.data.get("check") == "paired_devices_list")
+    assert [d["name"] for d in listing.data["devices"]] == ["Watch", "Pods", "Keyboard"]
+    fw = next(f for f in result.findings if f.data.get("check") == "firmware_version")
+    assert fw.data["version"] == "23.3.567.4018"  # the controller's, not a device's
 
 
 def test_bluetooth_paired_devices_list_info():
@@ -272,12 +300,8 @@ def test_bluetooth_profiler_error():
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
 
-    assert result.has_issues
-    error_findings = [
-        f for f in result.findings if f.data.get("check") == "profiler_error"
-    ]
-    assert len(error_findings) == 1
-    assert error_findings[0].severity == Severity.WARNING
+    assert result.supported is False
+    assert result.unsupported_reason
 
 
 def test_bluetooth_fix_is_informational():
@@ -359,5 +383,5 @@ def test_bluetooth_subprocess_timeout():
     ):
         result = mod.check(_make_profile())
 
-    # Should handle timeout gracefully
-    assert result.has_issues
+    # Should handle timeout gracefully: nothing was checked, so not "clean"
+    assert result.supported is False

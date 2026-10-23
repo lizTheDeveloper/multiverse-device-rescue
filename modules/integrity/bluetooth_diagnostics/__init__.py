@@ -30,27 +30,28 @@ class Module(ModuleBase):
         # Get Bluetooth info from system_profiler
         system_profiler_output = self._run_system_profiler()
         if not system_profiler_output:
-            findings.append(
-                Finding(
-                    title="We couldn't check your Bluetooth settings",
-                    description=(
-                        "The check that looks at your Bluetooth status didn't run, so "
-                        "we don't know if it's on or off. This is not the same as everything "
-                        "being fine; it just means we couldn't see.\n\n"
-                        "What to do: Try running the checkup again. If it still fails, "
-                        "check that your Mac is updated."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "profiler_error"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't return any Bluetooth information, so Bluetooth "
+                    "wasn't checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         bt_info = _parse_system_profiler(system_profiler_output)
+        if bt_info["powered_on"] is None and not bt_info["paired_devices"]:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS's Bluetooth report had no controller or devices in it, so "
+                    "Bluetooth wasn't checked (this Mac may have no Bluetooth)."
+                ),
+            )
 
         # Check if Bluetooth is powered on
-        if not bt_info.get("powered_on", True):
+        if bt_info.get("powered_on") is False:
             if bt_info.get("paired_devices", []):
                 findings.append(
                     Finding(
@@ -96,7 +97,7 @@ class Module(ModuleBase):
                         "What to do: Open System Settings > Bluetooth. Look for devices "
                         "you don't use and click the 'i' icon to remove them."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "too_many_paired_devices",
@@ -116,8 +117,13 @@ class Module(ModuleBase):
                 if battery is not None and battery < 20:
                     low_battery_devices.append((device["name"], battery))
 
-                # Check for devices that are never connected
-                if not device.get("connected") and device.get("last_connected") is None:
+                # macOS reports no "last used" time, so an unconnected device can't be
+                # called old or unused. Only report it as paired.
+                if (
+                    not device.get("connected")
+                    and device.get("last_connected") is not None
+                    and device["last_connected"].lower().startswith(("never",))
+                ):
                     stale_devices.append(device["name"])
 
             # Add findings for low battery devices
@@ -339,72 +345,97 @@ class Module(ModuleBase):
                 ["system_profiler", "SPBluetoothDataType"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=60,
             )
+            if result.returncode != 0:
+                return ""
             return result.stdout
         except (OSError, subprocess.SubprocessError):
             return ""
 
 
 def _parse_system_profiler(output: str) -> dict:
-    """Parse system_profiler SPBluetoothDataType output."""
+    """Parse system_profiler SPBluetoothDataType output (macOS 12+ layout).
+
+        Bluetooth:
+              Bluetooth Controller:
+                  State: On
+                  Firmware Version: 23.3.567.4018
+              Connected:
+                  <device name>:
+                      Address: ...
+                      Battery Level: 85%
+              Not Connected:
+                  <device name>:
+                      Address: ...
+    """
     info = {
-        "powered_on": True,  # Default to True, disable if we see "State: Off"
+        "powered_on": None,  # None = the report didn't say
         "paired_devices": [],
         "firmware_version": None,
     }
 
-    # Check if Bluetooth is powered on
-    if "State: Off" in output:
-        info["powered_on"] = False
+    def indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
 
-    # Try to extract firmware version
-    firmware_match = re.search(r"Firmware Version:\s*(.+?)(?:\n|$)", output)
-    if firmware_match:
-        info["firmware_version"] = firmware_match.group(1).strip()
+    section = None  # "controller" | "connected" | "not_connected" | None
+    section_indent = None
+    device_indent = None
+    current = None
+    batteries: list[int] = []
 
-    # Parse paired devices
-    # Look for device sections like:
-    # Device:
-    #     Name: AirPods Pro
-    #     Address: AA:BB:CC:DD:EE:FF
-    #     Connected: Yes
-    #     Battery Level: 85%
+    def close_device():
+        nonlocal current, batteries
+        if current is not None:
+            current["battery"] = min(batteries) if batteries else None
+            info["paired_devices"].append(current)
+        current = None
+        batteries = []
 
-    # Split by "Device:" to find individual device blocks
-    device_blocks = output.split("Device:")
+    for raw in output.splitlines():
+        if not raw.strip():
+            continue
+        ind = indent(raw)
+        text = raw.strip()
 
-    for block in device_blocks[1:]:  # Skip the first empty split
-        device = {}
+        if section_indent is not None and ind <= section_indent and text.endswith(":"):
+            close_device()
+            section = None
+        if section is None:
+            label = text.rstrip(":")
+            if text.endswith(":") and label == "Bluetooth Controller":
+                section, section_indent = "controller", ind
+            elif text.endswith(":") and label == "Connected":
+                section, section_indent, device_indent = "connected", ind, None
+            elif text.endswith(":") and label == "Not Connected":
+                section, section_indent, device_indent = "not_connected", ind, None
+            continue
 
-        # Extract name
-        name_match = re.search(r"Name:\s*(.+?)(?:\n|$)", block)
-        if name_match:
-            device["name"] = name_match.group(1).strip()
-        else:
-            continue  # Skip if we can't find a name
+        if section == "controller":
+            key, _, value = text.partition(":")
+            value = value.strip()
+            if key == "State":
+                info["powered_on"] = value.lower() == "on"
+            elif key == "Firmware Version" and value and not info["firmware_version"]:
+                info["firmware_version"] = value
+            continue
 
-        # Extract connected status
-        if "Connected: Yes" in block:
-            device["connected"] = True
-        else:
-            device["connected"] = False
-
-        # Extract battery level
-        battery_match = re.search(r"Battery Level:\s*(\d+)%", block)
-        if battery_match:
-            device["battery"] = int(battery_match.group(1))
-        else:
-            device["battery"] = None
-
-        # Extract last connected time
-        last_connected_match = re.search(
-            r"Last Connected:\s*(.+?)(?:\n|$)", block
-        )
-        if last_connected_match:
-            device["last_connected"] = last_connected_match.group(1).strip()
-        else:
-            device["last_connected"] = None
-
-        info["paired_devices"].append(device)
-
+        # Device sections: a device header is "<name>:" one level below the section
+        if device_indent is None:
+            device_indent = ind
+        if ind == device_indent and text.endswith(":"):
+            close_device()
+            current = {
+                "name": text[:-1].strip(),
+                "connected": section == "connected",
+                "battery": None,
+                "last_connected": None,
+            }
+            continue
+        if current is not None:
+            m = re.match(r"(?:Left |Right |Case )?Battery Level:\s*(\d+)%", text)
+            if m:
+                batteries.append(int(m.group(1)))
+    close_device()
     return info
