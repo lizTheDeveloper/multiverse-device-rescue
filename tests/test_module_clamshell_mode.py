@@ -26,6 +26,28 @@ def _get_module():
     return next(m for m in modules if m.name == "clamshell_mode")
 
 
+# Real `system_profiler SPDisplaysDataType` layout (macOS 26.3.1, names kept generic)
+_SP_DISPLAYS_BUILTIN_ONLY = (
+    "Graphics/Displays:\n"
+    "    Apple M3 Max:\n"
+    "      Chipset Model: Apple M3 Max\n"
+    "      Displays:\n"
+    "        Color LCD:\n"
+    "          Display Type: Built-in Liquid Retina XDR Display\n"
+    "          Resolution: 3024 x 1964 Retina\n"
+    "          Online: Yes\n"
+    "          Connection Type: Internal\n"
+)
+_SP_DISPLAYS_WITH_EXTERNAL = _SP_DISPLAYS_BUILTIN_ONLY + (
+    "        LG ULTRAGEAR:\n"
+    "          Resolution: 2560 x 1440 (QHD/WQHD - Wide Quad High Definition)\n"
+    "          UI Looks like: 2560 x 1440 @ 120.00Hz\n"
+    "          Mirror: Off\n"
+    "          Online: Yes\n"
+    "          Rotation: Supported\n"
+)
+
+
 def _make_subprocess_result(stdout="", stderr="", returncode=0):
     result = MagicMock()
     result.stdout = stdout
@@ -51,9 +73,7 @@ def _fake_run_healthy():
             )
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
+                _SP_DISPLAYS_BUILTIN_ONLY
             )
         return _make_subprocess_result()
     return fake_run
@@ -76,12 +96,7 @@ def _fake_run_powernap_with_external_display():
             )
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
-                "  External Display:\n"
-                "    Display Connector: HDMI\n"
-                "    Plug/Unplug Status: connected\n"
+                _SP_DISPLAYS_WITH_EXTERNAL
             )
         return _make_subprocess_result()
     return fake_run
@@ -104,9 +119,7 @@ def _fake_run_proximitywake_enabled():
             )
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
+                _SP_DISPLAYS_BUILTIN_ONLY
             )
         return _make_subprocess_result()
     return fake_run
@@ -129,11 +142,7 @@ def _fake_run_both_issues():
             )
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
-                "  External Display:\n"
-                "    Display Connector: DisplayPort\n"
+                _SP_DISPLAYS_WITH_EXTERNAL
             )
         return _make_subprocess_result()
     return fake_run
@@ -151,9 +160,7 @@ def _fake_run_pmset_fails():
             return _make_subprocess_result(returncode=1)
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
+                _SP_DISPLAYS_BUILTIN_ONLY
             )
         return _make_subprocess_result()
     return fake_run
@@ -180,12 +187,11 @@ def test_clamshell_mode_powernap_with_external_display():
     with patch("subprocess.run", side_effect=_fake_run_powernap_with_external_display()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any(
-        f.data.get("issue") == "powernap_with_external_display"
-        for f in warning_findings
-    )
-    assert any(f.data.get("external_display") for f in warning_findings)
+    # Power Nap is a macOS default: noted as information, not a warning
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    notes = [f for f in result.findings if f.data.get("issue") == "powernap_with_external_display"]
+    assert notes and notes[0].severity == Severity.INFO
+    assert any(f.data.get("external_display") for f in notes)
 
 
 def test_clamshell_mode_proximitywake_enabled():
@@ -205,9 +211,8 @@ def test_clamshell_mode_both_issues():
         result = mod.check(_make_profile())
     assert result.has_issues
     warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should have 2 warnings (powernap + proximity wake)
-    assert len(warning_findings) == 2
-    assert any(f.data.get("issue") == "powernap_with_external_display" for f in warning_findings)
+    assert len(warning_findings) == 1  # proximity wake; Power Nap is information only
+    assert any(f.data.get("issue") == "powernap_with_external_display" for f in result.findings)
     assert any(f.data.get("issue") == "unexpected_wakes" for f in warning_findings)
 
 
@@ -215,8 +220,9 @@ def test_clamshell_mode_pmset_fails():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_pmset_fails()):
         result = mod.check(_make_profile())
-    # Should still have INFO about display even if pmset fails
-    assert len(result.findings) == 0  # No findings if pmset fails
+    # pmset gave nothing: this must say it couldn't check, not look like a clean run
+    assert result.supported is False
+    assert len(result.findings) == 0
 
 
 def test_clamshell_mode_fix_is_informational():
@@ -247,9 +253,7 @@ def test_clamshell_mode_powernap_no_warning_without_external_display():
             )
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             return _make_subprocess_result(
-                "Displays:\n"
-                "  MacBook Display:\n"
-                "    Built-in Retina Display\n"
+                _SP_DISPLAYS_BUILTIN_ONLY
             )
         return _make_subprocess_result()
 
@@ -262,3 +266,29 @@ def test_clamshell_mode_powernap_no_warning_without_external_display():
         f.data.get("issue") == "powernap_with_external_display"
         for f in warning_findings
     )
+
+
+def test_external_display_is_detected_in_real_layout():
+    """Regression: an LG UltraGear was connected but the check said 'External display connected: no'."""
+    mod = _get_module()
+    def run(cmd, **kwargs):
+        return _make_subprocess_result(_SP_DISPLAYS_WITH_EXTERNAL)
+    with patch("subprocess.run", side_effect=run):
+        assert mod._has_external_display() is True
+    def run2(cmd, **kwargs):
+        return _make_subprocess_result(_SP_DISPLAYS_BUILTIN_ONLY)
+    with patch("subprocess.run", side_effect=run2):
+        assert mod._has_external_display() is False
+
+
+def test_unreadable_display_list_is_not_no():
+    mod = _get_module()
+    with patch("subprocess.run", return_value=_make_subprocess_result("", "boom", 1)):
+        assert mod._has_external_display() is None
+    assert "could not be read" in mod._format_settings_summary(1, 1, 1, 1, None)
+
+
+def test_setting_pmset_does_not_list_is_not_reported_as_disabled():
+    """Real `pmset -g` has no proximitywake line on this Mac."""
+    mod = _get_module()
+    assert "not reported" in mod._format_settings_summary(1, 1, None, 1, False)
