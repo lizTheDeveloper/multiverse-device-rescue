@@ -644,3 +644,13 @@ def test_full_edge_name_gets_the_browser_threshold():
     assert "microsoft edge" in nm.BROWSER_PREFIXES
     assert not any("\\x" in p for p in nm.BROWSER_PREFIXES)
     assert nm._threshold_for("Microsoft Edge Helper") == nm.BROWSER_CONNECTION_THRESHOLD
+
+
+def test_identical_connections_are_listed_once_with_a_count():
+    # Real lsof: a VPN helper holds 8 separate TCP connections (different local
+    # ports) to the same server:port. They are listed once, "(8 connections)".
+    from modules.security.network_connections_monitor import _grouped  # noqa
+    lines = ["PacketTunnelMac -> 45.56.94.225:49891"] * 8 + ["ssh -> 203.0.113.9:64456"] * 2
+    out = _grouped(lines)
+    assert out == ["PacketTunnelMac -> 45.56.94.225:49891 (8 connections)",
+                   "ssh -> 203.0.113.9:64456 (2 connections)"]

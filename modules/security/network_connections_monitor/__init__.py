@@ -98,6 +98,14 @@ PRIVATE_IP_RANGES = [
 ]
 
 
+def _grouped(lines: list[str]) -> list[str]:
+    """Collapse identical "program -> address:port" lines into "... (N connections)"."""
+    counts: dict[str, int] = {}
+    for line in lines:
+        counts[line] = counts.get(line, 0) + 1
+    return [f"{k} ({n} connections)" if n > 1 else k for k, n in counts.items()]
+
+
 def _numbered(steps: list[str]) -> str:
     return "\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1))
 
@@ -473,6 +481,9 @@ class Module(ModuleBase):
                 )
             )
 
+        unusual_port_connections = _grouped(unusual_port_connections)
+        push_port_connections = _grouped(push_port_connections)
+
         if unusual_port_connections:
             findings.append(
                 Finding(
@@ -480,9 +491,10 @@ class Module(ModuleBase):
                     description=(
                         f"We found {len(unusual_port_connections)} connection(s) using "
                         f"port numbers that are not typically used by standard apps:\n{chr(10).join(unusual_port_connections[:20])}{chr(10) + '... and more' if len(unusual_port_connections) > 20 else ''}\n\n"
-                        "Many legitimate apps use unusual ports for specific features, "
-                        "so this is not automatically a sign of a problem. However, it "
-                        "is good to verify that you recognize the programs listed.\n\n"
+                        "Many legitimate programs use unusual ports (VPNs, remote logins "
+                        "to a server, games, sync tools), so this is not a sign of a "
+                        "problem by itself. It is good to check that you recognize the "
+                        "programs listed.\n\n"
                         "What to do: Check the program names in the list. If you recognize "
                         "them, you can ignore this. If you see a program you do not know, "
                         "look it up to confirm it is safe."
