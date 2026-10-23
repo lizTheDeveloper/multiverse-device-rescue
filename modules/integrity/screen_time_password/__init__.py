@@ -317,7 +317,7 @@ class Module(ModuleBase):
                 # Just return that restrictions are configured
                 return "Content restrictions are active"
             return ""
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ""
 
     def _admin_members(self) -> set[str]:
@@ -330,7 +330,7 @@ class Module(ModuleBase):
                 timeout=15,
                 stdin=subprocess.DEVNULL,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return set()
         if result.returncode != 0:
             return set()
@@ -353,7 +353,7 @@ class Module(ModuleBase):
                 timeout=15,
                 stdin=subprocess.DEVNULL,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
         if result.returncode != 0:
             return False
@@ -402,7 +402,7 @@ class Module(ModuleBase):
                 return []
 
             users = result.stdout.strip().split("\n")
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return []
 
         admins = self._admin_members()
@@ -420,7 +420,7 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 continue
             managed = result.returncode == 0 and bool(result.stdout.strip())
             if managed:
