@@ -301,9 +301,11 @@ class Module(ModuleBase):
             try:
                 # Get all font files in this location
                 font_extensions = {".ttf", ".otf", ".dfont", ".ttc"}
+                # A shortcut (symlink) to another font file is not a second copy.
                 fonts = [
                     f.name for f in location.rglob("*")
-                    if f.is_file() and f.suffix.lower() in font_extensions
+                    if f.is_file() and not f.is_symlink()
+                    and f.suffix.lower() in font_extensions
                 ]
                 for font_name in fonts:
                     font_names[font_name].append(location_str)
