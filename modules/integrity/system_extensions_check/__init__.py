@@ -192,7 +192,7 @@ class Module(ModuleBase):
         if not endpoint_security_exts:
             findings.append(
                 Finding(
-                    title="No extra security software is installed",
+                    title="No security-tool add-ons found",
                     description=(
                         "This check found no third-party security-tool add-ons on your Mac. "
                         "This is not a problem. macOS has built-in protection that works "
