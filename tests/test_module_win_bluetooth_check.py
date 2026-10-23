@@ -43,14 +43,14 @@ def _make_run_result(
 
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
-        # Handle adapter query failure (but not for device query with PresentOnly)
-        if adapter_query_fail and "powershell" in cmd_str and "Get-PnpDevice" in cmd_str and "Bluetooth" in cmd_str and "PresentOnly" not in cmd_str:
+        # Handle adapter query failure (the adapter query selects InstanceId)
+        if adapter_query_fail and "powershell" in cmd_str and "Get-PnpDevice" in cmd_str and "InstanceId, " not in cmd_str.split("Select-Object")[-1] and "Select-Object FriendlyName, Status, InstanceId" in cmd_str:
             result.returncode = 1
             return result
 
         # PowerShell: Get Bluetooth adapters or devices
         if "powershell" in cmd_str and "Get-PnpDevice" in cmd_str and "Bluetooth" in cmd_str:
-            if "PresentOnly" in cmd_str:  # This is device query
+            if "Select-Object FriendlyName, Status)" in cmd_str:  # This is device query
                 if devices:
                     result.stdout = json.dumps(devices)
                 else:
@@ -165,7 +165,7 @@ def test_win_bluetooth_check_service_stopped():
         "        SERVICE_EXIT_CODE  : 0  (0x0)\n"
         "        CHECKPOINT         : 0x0\n"
         "        WAIT_HINT          : 0x0\n"
-        "        START_TYPE         : 2  AUTO_START\n"
+        "        START_TYPE         : 4  DISABLED\n"
     )
     fake_run = _make_run_result(service_status=service_status)
     with patch("subprocess.run", side_effect=fake_run):
@@ -203,7 +203,8 @@ def test_win_bluetooth_check_adapter_query_failed():
     assert result.has_issues
     assert any(f.data.get("check") == "adapter_query_failed" for f in result.findings)
     failed = [f for f in result.findings if f.data.get("check") == "adapter_query_failed"]
-    assert failed[0].severity == Severity.WARNING
+    assert failed[0].severity == Severity.INFO
+    assert failed[0].code == "integrity.win_bluetooth_check.couldnt_check"
 
 
 def test_win_bluetooth_check_multiple_adapters():
@@ -294,7 +295,7 @@ def test_win_bluetooth_check_fix_service_error():
     service_status = (
         "SERVICE_NAME: bthserv\n"
         "        STATE              : 1  STOPPED\n"
-        "        START_TYPE         : 2  AUTO_START\n"
+        "        START_TYPE         : 4  DISABLED\n"
     )
     fake_run = _make_run_result(service_status=service_status)
     with patch("subprocess.run", side_effect=fake_run):
@@ -316,3 +317,25 @@ def test_win_bluetooth_check_handles_subprocess_error():
         result = mod.check(_make_profile())
     # Should handle error gracefully
     assert isinstance(result.findings, list)
+
+
+def test_stopped_on_demand_service_is_not_a_warning():
+    """bthserv is normally stopped (demand start); only a disabled one is a problem."""
+    mod = _get_module()
+    status = ("SERVICE_NAME: bthserv\n        STATE              : 1  STOPPED\n"
+              "        START_TYPE         : 3   DEMAND_START\n")
+    with patch("subprocess.run", side_effect=_make_run_result(service_status=status)):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_no_adapter_is_information_only():
+    mod = _get_module()
+
+    def run(cmd, **kw):
+        r = MagicMock(); r.returncode = 0; r.stderr = ""; r.stdout = ""
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert [f.data["check"] for f in result.findings] == ["no_adapter"]
