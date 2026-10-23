@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -28,27 +29,24 @@ class Module(ModuleBase):
         "security.win_user_accounts.auto_login_enabled",
         "security.win_user_accounts.no_min_password_length",
         "security.win_user_accounts.multiple_admin_accounts",
+        "security.win_user_accounts.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
-        # Get list of all user accounts
-        try:
-            users = self._get_user_list()
-        except Exception as e:
-            users = []
-
-        # Get admin group members
-        try:
-            admin_users = self._get_admin_users()
-        except Exception as e:
-            admin_users = []
+        # Get admin group members (None = could not be read)
+        admin_users = self._get_admin_users()
+        if admin_users is None:
+            not_checked.append("who has administrator rights")
 
         # Check if Guest account is enabled
         try:
             guest_enabled = self._is_guest_enabled()
-            if guest_enabled:
+            if guest_enabled is None:
+                not_checked.append("the Guest account")
+            elif guest_enabled:
                 findings.append(
                     Finding(
                         title="Your computer's Guest account is turned on",
@@ -66,13 +64,15 @@ class Module(ModuleBase):
                         data={"check": "guest_enabled"},
                     )
                 )
-        except Exception as e:
-            pass
+        except Exception:
+            not_checked.append("the Guest account")
 
         # Check if auto-login is configured
         try:
             auto_login_user = self._get_auto_login_user()
-            if auto_login_user:
+            if auto_login_user is None:
+                not_checked.append("automatic sign-in")
+            elif auto_login_user:
                 findings.append(
                     Finding(
                         title=f"Your computer logs in automatically as {auto_login_user}",
@@ -91,34 +91,36 @@ class Module(ModuleBase):
                         data={"check": "auto_login"},
                     )
                 )
-        except Exception as e:
-            pass
+        except Exception:
+            not_checked.append("automatic sign-in")
 
         # Check password policy
         try:
             password_policy = self._get_password_policy()
-            if password_policy and password_policy.get("min_length") == 0:
+            if password_policy is None:
+                not_checked.append("the minimum password length rule")
+            elif password_policy.get("min_length") == 0:
                 findings.append(
                     Finding(
                         title="Your computer allows passwords of any length",
                         description=(
-                            "Your computer is not currently requiring a minimum length "
-                            "for user passwords. This means a user could set a very short, "
-                            "easy-to-guess password, which makes it simpler for someone "
-                            "else to break in if they have access to the device.\n\n"
+                            "Windows is not requiring a minimum length for passwords. "
+                            "That is how Windows is set up by default on home computers, "
+                            "so this is not a sign of a problem. It does mean a very short, "
+                            "easy-to-guess password would be accepted.\n\n"
                             "What to do: This is a system-wide setting. If you are the "
                             "only user, ensure your own password is long and complex. "
                             "If you manage multiple users, ask an IT professional to enforce "
                             "a minimum password length policy."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="security.win_user_accounts.no_min_password_length",
                         data={"check": "password_policy"},
                     )
                 )
-        except Exception as e:
-            pass
+        except Exception:
+            not_checked.append("the minimum password length rule")
 
         # Report admin users (informational)
         if admin_users and len(admin_users) > 1:
@@ -134,6 +136,22 @@ class Module(ModuleBase):
                     category=self.category,
                     code="security.win_user_accounts.multiple_admin_accounts",
                     data={"check": "admin_accounts", "users": admin_users},
+                )
+            )
+
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some account checks could not run",
+                    description=(
+                        "These could not be read, so they were not checked: "
+                        + ", ".join(not_checked)
+                        + ". That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_user_accounts.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
                 )
             )
 
@@ -212,141 +230,99 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_user_list(self) -> list[str]:
-        """Get list of user accounts using 'net user' command."""
-        result = subprocess.run(
-            ["net", "user"],
-            capture_output=True,
-            text=True,
-        )
-        users = []
-        lines = result.stdout.split("\n")
-        # Skip header lines and footer, extract usernames
-        capture = False
-        for line in lines:
-            line = line.strip()
-            if "User accounts for" in line:
-                capture = True
+    @staticmethod
+    def _run(cmd: list[str]):
+        """Run a command with a timeout and no stdin; None if it can't be started."""
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def _get_admin_users(self) -> list[str] | None:
+        """Members of the Administrators group from ``net localgroup Administrators``.
+
+        Real output::
+
+            Alias name     Administrators
+            Comment        Administrators have complete and unrestricted access ...
+
+            Members
+
+            -------------------------------------------------------------------------------
+            Administrator
+            me
+            The command completed successfully.
+
+        Names start after the dashed line. None if it can't be read (for example a
+        non-English Windows, where the group is not called "Administrators").
+        """
+        result = self._run(["net", "localgroup", "Administrators"])
+        if result is None or result.returncode != 0:
+            return None
+        users: list[str] = []
+        after_dashes = False
+        for raw in result.stdout.splitlines():
+            line = raw.strip()
+            if line.startswith("---"):
+                after_dashes = True
                 continue
-            if capture and line and not line.startswith("---"):
-                # Split multiple usernames on same line (space-separated)
-                for user in line.split():
-                    if user and not user.startswith("-"):
-                        users.append(user)
-            if line.startswith("The command completed") or line.startswith("---"):
+            if not after_dashes or not line:
+                continue
+            if line.startswith("The command completed"):
                 break
-        return users
+            users.append(line)
+        return users if after_dashes else None
 
-    def _get_admin_users(self) -> list[str]:
-        """Get list of users in the Administrators group."""
-        try:
-            result = subprocess.run(
-                ["net", "localgroup", "Administrators"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return []
-            users = []
-            lines = result.stdout.split("\n")
-            # Skip header lines, extract usernames
-            capture = False
-            for line in lines:
-                line = line.strip()
-                if "Alias name" in line or "Members" in line:
-                    capture = True
-                    continue
-                if capture and line and not line.startswith("---"):
-                    if line and not line.startswith("The command"):
-                        users.append(line)
-                if line.startswith("The command completed") or (
-                    line.startswith("---") and users
-                ):
-                    break
-            return users
-        except Exception as e:
-            return []
-
-    def _is_guest_enabled(self) -> bool:
-        """Check if the Guest account is enabled."""
-        try:
-            result = subprocess.run(
-                ["net", "user", "Guest"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return False
-            # Look for "Account active" or "Active" status
-            output = result.stdout.lower()
-            if "account active" in output:
-                return "yes" in output or "true" in output
-            return False
-        except Exception as e:
-            return False
+    def _is_guest_enabled(self) -> bool | None:
+        """True/False from the ``Account active`` line of ``net user Guest``; None if unreadable."""
+        result = self._run(["net", "user", "Guest"])
+        if result is None or result.returncode != 0:
+            return None
+        for line in result.stdout.splitlines():
+            if line.strip().lower().startswith("account active"):
+                value = line.strip().split()[-1].lower()
+                if value == "yes":
+                    return True
+                if value == "no":
+                    return False
+        return None
 
     def _get_auto_login_user(self) -> str | None:
-        """Check if automatic login is configured and return the username."""
-        try:
-            # Check registry for auto-login settings
-            result = subprocess.run(
-                [
-                    "reg",
-                    "query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                    "/v",
-                    "AutoAdminLogon",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0 or "0x1" not in result.stdout:
-                return None
-            # If AutoAdminLogon is enabled, get the username
-            result = subprocess.run(
-                [
-                    "reg",
-                    "query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                    "/v",
-                    "DefaultUserName",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                lines = result.stdout.split("\n")
-                for line in lines:
-                    if "DefaultUserName" in line:
-                        parts = line.split()
-                        if len(parts) >= 3:
-                            return parts[-1].strip()
+        """The account Windows signs in automatically, "" if none, None if unreadable.
+
+        ``reg query`` prints ``AutoAdminLogon    REG_SZ    1`` (a string value, not
+        a 0x1 number).
+        """
+        key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+        result = self._run(["reg", "query", key, "/v", "AutoAdminLogon"])
+        if result is None:
             return None
-        except Exception as e:
+        if result.returncode != 0:
+            err = (result.stdout + result.stderr).lower()
+            return "" if "unable to find" in err else None
+        m = re.search(r"AutoAdminLogon\s+REG_\w+\s+(\S+)", result.stdout)
+        if not m:
             return None
+        if m.group(1) not in ("1", "0x1"):
+            return ""
+        name = self._run(["reg", "query", key, "/v", "DefaultUserName"])
+        if name is not None and name.returncode == 0:
+            m = re.search(r"DefaultUserName\s+REG_\w+\s+(.+)", name.stdout)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        return "an account"
 
     def _get_password_policy(self) -> dict | None:
-        """Get password policy information using 'net accounts' command."""
-        try:
-            result = subprocess.run(
-                ["net", "accounts"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return None
-            policy = {}
-            lines = result.stdout.split("\n")
-            for line in lines:
-                line = line.strip()
-                if "Minimum password length" in line:
-                    parts = line.split()
-                    policy["min_length"] = int(parts[-1]) if parts[-1].isdigit() else 0
-                if "Lockout threshold" in line:
-                    parts = line.split()
-                    policy["lockout_threshold"] = (
-                        int(parts[-1]) if parts[-1].isdigit() else 0
-                    )
-            return policy if policy else None
-        except Exception as e:
+        """Minimum password length from ``net accounts``; None if it can't be read."""
+        result = self._run(["net", "accounts"])
+        if result is None or result.returncode != 0:
             return None
+        for line in result.stdout.splitlines():
+            if "Minimum password length" in line:
+                last = line.split()[-1]
+                if last.isdigit():
+                    return {"min_length": int(last)}
+        return None
