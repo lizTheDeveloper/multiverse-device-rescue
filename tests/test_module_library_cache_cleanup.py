@@ -98,7 +98,7 @@ class TestLibraryCacheCleanupTotalSize:
 
         warning = next((f for f in result.findings if f.data.get("type") == "total_cache_size"), None)
         assert warning is not None
-        assert warning.severity == Severity.WARNING
+        assert warning.severity == Severity.INFO  # big caches are normal, not a risk
 
 
 class TestLibraryCacheCleanupSingleCache:
@@ -115,8 +115,22 @@ class TestLibraryCacheCleanupSingleCache:
 
         warning = next((f for f in result.findings if f.data.get("type") == "large_single_cache"), None)
         assert warning is not None
-        assert warning.severity == Severity.WARNING
+        assert warning.severity == Severity.INFO
         assert warning.data.get("app_name") == "com.slack.slack"
+
+    def test_cloudkit_is_not_called_an_app_or_advised_for_deletion(self, tmp_path):
+        """Real Mac: 'Your CloudKit cache ... The app CloudKit' with advice to Trash it."""
+        mod = _get_module()
+        (tmp_path / "Library" / "Caches").mkdir(parents=True)
+        with patch.object(Path, "home", return_value=tmp_path), \
+             patch.object(mod, "_scan_caches", return_value={"CloudKit": 11 * 1024**3}):
+            result = mod.check(_make_profile())
+        f = next(f for f in result.findings if f.data.get("type") == "large_single_cache")
+        assert "The app" not in f.description
+        assert "Leave this one alone" in f.description
+        assert "Trash" not in f.description
+        fix = mod.fix(result, Mode.MANUAL)
+        assert not any("rm -rf" in a.description for a in fix.actions)
 
     def test_single_cache_below_threshold(self, tmp_path):
         mod = _get_module()
@@ -253,7 +267,8 @@ class TestLibraryCacheCleanupFix:
 
         assert fix.all_succeeded
         assert all(a.success for a in fix.actions)
-        assert "rm -rf" in str(fix.actions)
+        assert "rm -rf" not in str(fix.actions)  # no shell deletes of ~/Library/Caches
+    assert "Trash" in str(fix.actions)
 
     def test_fix_total_cache_warning(self, tmp_path):
         mod = _get_module()
@@ -270,7 +285,8 @@ class TestLibraryCacheCleanupFix:
 
         action = next((a for a in fix.actions if "High cache size" in a.title), None)
         assert action is not None
-        assert "rm -rf ~/Library/Caches" in action.description
+        assert "rm -rf" not in action.description
+        assert "Trash" in action.description
 
 
 class TestLibraryCacheCleanupErrorHandling:
