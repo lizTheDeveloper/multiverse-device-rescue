@@ -21,7 +21,7 @@ from rescue.module_base import ModuleBase
 _DARKWAKE_PER_DAY_WARNING = 150
 
 _LOG_LINE = re.compile(
-    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) (Wake|DarkWake)\s+(.*)$"
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) (Wake|DarkWake)\s+((?:Dark)?Wake (?:from|to) .*)$"
 )
 _ASSERTION_LINE = re.compile(
     r"^pid \d+\((?P<process>.+?)\): \[0x[0-9a-fA-F]+\] \d+:\d\d:\d\d "
@@ -80,10 +80,11 @@ class Module(ModuleBase):
                 Finding(
                     title=(
                         f"Your Mac woke briefly in the background {len(darkwakes)} times "
-                        f"over the last {days:.0f} day(s)"
+                        f"between {first:%b %d} and {last:%b %d}"
                     ),
                     description=(
                         f"The power log shows {len(darkwakes)} short background wakes "
+                        f"between {first:%b %d} and {last:%b %d} "
                         f"(about {per_day:.0f} a day). Macs do this to check mail, back "
                         "up, and keep notifications arriving, so some are normal."
                         + (
@@ -409,7 +410,7 @@ class Module(ModuleBase):
 
     def _format_wake_summary(self, recent: list, total: int) -> str:
         """Format the most recent wake events into a readable summary."""
-        lines = [f"The {len(recent)} most recent of {total} wake event(s) in the power log:"]
+        lines = [f"The {len(recent)} latest of {total} wake event(s) in the power log (newest first):"]
         for reason in recent[:10]:
             lines.append(f"  - {reason}")
         if len(recent) > 10:
