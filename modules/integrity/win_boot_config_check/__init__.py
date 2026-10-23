@@ -25,32 +25,22 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_boot_config_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+
+        not_checked = []
 
         # Check boot entries
         boot_entries = self._get_boot_entries()
         if not boot_entries:
-            findings.append(
-                Finding(
-                    title="We couldn't check your boot settings",
-                    description=(
-                        "We tried to look at your computer's startup instructions but "
-                        "the command failed. This means we don't know if your boot settings "
-                        "are normal or if they've been changed.\n\n"
-                        "What to do: Try running the checkup again as an administrator. "
-                        "If it still fails, your system might need a repair, so consider "
-                        "asking a trusted tech for help."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "bcdedit_failed"},
-                )
+            not_checked.append(
+                "the boot menu entries, boot type and boot timeout (bcdedit needs administrator rights)"
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Check boot type
-        boot_type_info = self._check_boot_type()
+        boot_type_info = self._check_boot_type() if boot_entries else None
         if boot_type_info:
             findings.append(
                 Finding(
@@ -68,7 +58,11 @@ class Module(ModuleBase):
 
         # Check Secure Boot
         secure_boot_info = self._check_secure_boot()
-        if secure_boot_info is not None:
+        if secure_boot_info is None:
+            not_checked.append(
+                "Secure Boot (this PC does not report it, which is normal for older BIOS-mode PCs)"
+            )
+        else:
             if not secure_boot_info["enabled"]:
                 findings.append(
                     Finding(
@@ -103,23 +97,21 @@ class Module(ModuleBase):
                 )
 
         # Check boot timeout
-        timeout_info = self._get_boot_timeout()
+        timeout_info = self._get_boot_timeout() if boot_entries else None
         if timeout_info is not None:
             if timeout_info["timeout"] == 0:
                 findings.append(
                     Finding(
-                        title="Your boot menu disappears too quickly",
+                        title="Your boot menu is skipped at startup",
                         description=(
-                            "Your computer is set to skip the boot menu entirely. This "
-                            "means if you need to choose a recovery option or a different "
-                            "operating system at startup, you won't have time to press "
-                            "a key. This is a common setting, but it can make troubleshooting "
-                            "harder if your computer won't start.\n\n"
-                            "What to do: You can change this in your BIOS/UEFI settings "
-                            "if you are comfortable. If you are not, this is a low-risk "
-                            "setting and you can leave it alone until you need to troubleshoot."
+                            "Windows is set to start without showing the boot menu. This "
+                            "is common on single-operating-system PCs. It only matters if "
+                            "you need to pick a recovery option or a different operating "
+                            "system at startup.\n\n"
+                            "What to do: Nothing is needed. If you ever want the menu, an "
+                            "administrator can run 'bcdedit /timeout 5' in Command Prompt."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "boot_timeout_zero"},
                     )
@@ -142,7 +134,7 @@ class Module(ModuleBase):
                 )
 
         # Check for multiple boot entries
-        if boot_entries.get("entry_count", 0) > 1:
+        if boot_entries and boot_entries.get("entry_count", 0) > 1:
             entries_info = ", ".join(boot_entries.get("entries", [])[:5])
             findings.append(
                 Finding(
@@ -163,7 +155,7 @@ class Module(ModuleBase):
             )
 
         # Check Windows Boot Manager
-        if boot_entries.get("default_boot_entry"):
+        if boot_entries and boot_entries.get("default_boot_entry"):
             findings.append(
                 Finding(
                     title=f"Default boot option: {boot_entries['default_boot_entry']}",
@@ -182,7 +174,9 @@ class Module(ModuleBase):
 
         # Check Windows Recovery Environment
         recovery_info = self._check_recovery()
-        if recovery_info is not None:
+        if recovery_info is None:
+            not_checked.append("Windows Recovery Environment (reagentc gave no readable answer)")
+        else:
             if not recovery_info["enabled"]:
                 findings.append(
                     Finding(
@@ -213,23 +207,28 @@ class Module(ModuleBase):
 
         # Check Fast Startup
         fast_startup_info = self._check_fast_startup()
-        if fast_startup_info is not None:
+        if fast_startup_info is None:
+            not_checked.append(
+                "Fast Startup (the setting is not present, for example when hibernation is off)"
+            )
+        else:
             if fast_startup_info["enabled"]:
                 findings.append(
                     Finding(
                         title="Fast Startup is turned on",
                         description=(
                             "Fast Startup makes your computer boot up faster by saving "
-                            "a snapshot of your system. However, it can sometimes cause "
+                            "a snapshot of your system. It is on by default in Windows. "
+                            "It can sometimes cause "
                             "issues with external drives or if you have multiple operating "
                             "systems.\n\n"
-                            "What to do: If you are having trouble with external drives "
-                            "or booting, you can turn this off by searching for 'Power "
-                            "Options' in the Start menu, then clicking 'Choose what the "
-                            "power buttons do' and 'Change settings that are currently "
-                            "unavailable'."
+                            "What to do: Nothing, unless you are having trouble with "
+                            "external drives or booting. Then you can turn it off by "
+                            "searching for 'Power Options' in the Start menu, then clicking "
+                            "'Choose what the power buttons do' and 'Change settings that "
+                            "are currently unavailable'."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "fast_startup_enabled"},
                     )
@@ -247,15 +246,16 @@ class Module(ModuleBase):
                     )
                 )
 
-        # Check last clean boot
+        # When Windows last started (Kernel-General event 12 is logged at every start)
         clean_boot_info = self._check_clean_boot()
         if clean_boot_info:
             findings.append(
                 Finding(
-                    title=f"Last clean boot: {clean_boot_info['time']}",
+                    title=f"Windows last started: {clean_boot_info['time']}",
                     description=(
-                        f"System last booted cleanly at {clean_boot_info['time']}. "
-                        "This indicates no shutdown errors."
+                        f"The event log records Windows starting at {clean_boot_info['time']}. "
+                        "That is logged at every start, so it says nothing about whether "
+                        "the previous shutdown was clean."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -266,13 +266,36 @@ class Module(ModuleBase):
                 )
             )
 
-        if not findings:
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some boot settings couldn't be checked",
+                    description=(
+                        "These were not checked, so they are not cleared: "
+                        + "; ".join(not_checked) + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_boot_config_check.couldnt_check",
+                    data={"check": "bcdedit_failed", "not_checked": not_checked},
+                )
+            )
+            if len(not_checked) >= 4 and not any(
+                f.data.get("check") not in ("bcdedit_failed", "clean_boot_info") for f in findings
+            ):
+                return CheckResult(
+                    module_name=self.name,
+                    supported=False,
+                    unsupported_reason="None of the boot settings could be read, so nothing was checked.",
+                )
+
+        if not any(f.severity != Severity.INFO for f in findings) and not not_checked:
             findings.append(
                 Finding(
                     title="Boot configuration appears normal",
                     description=(
-                        "All checked boot configuration settings appear to be in a normal state. "
-                        "No immediate issues detected."
+                        "The boot settings this check reads (boot menu, Secure Boot, "
+                        "recovery environment, Fast Startup) look ordinary."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -392,193 +415,165 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_boot_entries(self) -> Optional[dict]:
-        """Get boot entries from bcdedit /enum."""
+    def _run(self, cmd: list[str], timeout: int = 60):
         try:
-            result = subprocess.run(
-                ["bcdedit", "/enum"],
+            return subprocess.run(
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_bcdedit_enum(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+
+    def _get_boot_entries(self) -> Optional[dict]:
+        """Get boot entries from bcdedit /enum (needs administrator rights)."""
+        result = self._run(["bcdedit", "/enum"], 30)
+        if result is None or result.returncode != 0 or not result.stdout.strip():
+            return None
+        return _parse_bcdedit_enum(result.stdout)
 
     def _check_boot_type(self) -> Optional[dict]:
         """Check boot type (UEFI vs Legacy BIOS)."""
-        try:
-            result = subprocess.run(
-                ["bcdedit", "/enum", "{current}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_boot_type(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        result = self._run(["bcdedit", "/enum", "{current}"], 30)
+        if result is None or result.returncode != 0:
             return None
+        return _parse_boot_type(result.stdout)
 
     def _check_secure_boot(self) -> Optional[dict]:
-        """Check if Secure Boot is enabled via PowerShell."""
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "Confirm-SecureBootUEFI"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+        """Secure Boot from UEFISecureBootEnabled (0x1 / 0x0); None when not reported.
 
-            enabled = result.returncode == 0 and "true" in result.stdout.lower()
-            return {"enabled": enabled}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        The key is absent on BIOS-mode PCs. Confirm-SecureBootUEFI throws there
+        (and when not elevated), which must not read as "off".
+        """
+        result = self._run(
+            [
+                "reg", "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+                "/v", "UEFISecureBootEnabled",
+            ],
+            30,
+        )
+        if result is None or result.returncode != 0:
             return None
+        m = re.search(r"UEFISecureBootEnabled\s+REG_DWORD\s+0x([0-9a-fA-F]+)", result.stdout)
+        if not m:
+            return None
+        return {"enabled": int(m.group(1), 16) == 1}
 
     def _get_boot_timeout(self) -> Optional[dict]:
         """Get boot timeout from bcdedit /enum {bootmgr}."""
-        try:
-            result = subprocess.run(
-                ["bcdedit", "/enum", "{bootmgr}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_boot_timeout(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        result = self._run(["bcdedit", "/enum", "{bootmgr}"], 30)
+        if result is None or result.returncode != 0:
             return None
+        return _parse_boot_timeout(result.stdout)
 
     def _check_recovery(self) -> Optional[dict]:
-        """Check Windows Recovery Environment status via reagentc /info."""
-        try:
-            result = subprocess.run(
-                ["reagentc", "/info"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            # reagentc /info returns 0 if RE is available/enabled
-            enabled = result.returncode == 0 and "Enabled" in result.stdout
-            return {"enabled": enabled}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Windows Recovery Environment status from `reagentc /info` ("Windows RE status:  Enabled")."""
+        result = self._run(["reagentc", "/info"], 60)
+        if result is None or result.returncode != 0:
             return None
+        m = re.search(r"Windows RE status\s*:\s*(\w+)", result.stdout, re.IGNORECASE)
+        if not m:
+            return None
+        return {"enabled": m.group(1).lower() == "enabled"}
 
     def _check_fast_startup(self) -> Optional[dict]:
-        """Check if Fast Startup is enabled via registry."""
-        try:
-            result = subprocess.run(
-                [
-                    "reg",
-                    "query",
-                    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
-                    "/v",
-                    "HiberbootEnabled",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            # If the key exists and is 1, Fast Startup is enabled
-            enabled = result.returncode == 0 and "0x1" in result.stdout
-            return {"enabled": enabled}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Fast Startup from HiberbootEnabled; None when the value is not present."""
+        result = self._run(
+            [
+                "reg",
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+                "/v",
+                "HiberbootEnabled",
+            ],
+            30,
+        )
+        if result is None or result.returncode != 0:
             return None
+        m = re.search(r"HiberbootEnabled\s+REG_DWORD\s+0x([0-9a-fA-F]+)", result.stdout)
+        if not m:
+            return None
+        return {"enabled": int(m.group(1), 16) == 1}
 
     def _check_clean_boot(self) -> Optional[dict]:
-        """Check last clean boot via event log."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -LogName System -FilterXPath \"*[System[EventID=12]]\" "
-                "-MaxEvents 1 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty TimeCreated"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+        """When Windows last started: Kernel-General event 12, printed as 'yyyy-MM-dd HH:mm'."""
+        ps_cmd = (
+            "$e = Get-WinEvent -FilterHashtable @{LogName='System'; "
+            "ProviderName='Microsoft-Windows-Kernel-General'; Id=12} "
+            "-MaxEvents 1 -ErrorAction SilentlyContinue; "
+            "if ($e) { $e.TimeCreated.ToString('yyyy-MM-dd HH:mm') }"
+        )
+        result = self._run(["powershell", "-NoProfile", "-Command", ps_cmd], 60)
+        if result is not None and result.returncode == 0 and result.stdout.strip():
+            return {"time": result.stdout.strip().splitlines()[0]}
+        return None
 
-            if result.returncode == 0 and result.stdout.strip():
-                time_str = result.stdout.strip().split("\n")[0]
-                return {"time": time_str}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+
+_SECTION_TITLES = (
+    "windows boot manager", "windows boot loader", "firmware boot manager",
+    "windows legacy os loader", "resume from hibernate", "windows memory tester",
+    "real-mode boot sector", "ems settings", "debugger settings",
+)
 
 
 def _parse_bcdedit_enum(output: str) -> dict:
-    """Parse bcdedit /enum output."""
-    entries = []
-    default_entry = None
-    current_entry = None
+    """Parse `bcdedit /enum` into its sections.
 
-    for line in output.split("\n"):
-        line = line.strip()
+    Each section starts with a title ("Windows Boot Loader") over a dashed line,
+    followed by "key<spaces>value" lines. Only "Windows Boot Loader" /
+    "Windows Legacy OS Loader" sections are operating systems you can boot.
+    """
+    sections = []
+    current = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or set(line) == {"-"}:
+            continue
+        if line.lower() in _SECTION_TITLES:
+            current = {"title": line, "props": {}}
+            sections.append(current)
+            continue
+        if current is None:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            current["props"][parts[0].lower()] = parts[1].strip()
 
-        # Look for entry identifiers
-        if line.startswith("identifier"):
-            current_entry = line.split()[-1] if line.split() else None
-
-        # Look for display name
-        if "description" in line.lower():
-            parts = line.split(None, 1)
-            if len(parts) > 1:
-                entry_name = parts[1]
-                entries.append(entry_name)
-
-        # Look for default entry
-        if "default" in line.lower() and "{" in line:
-            default_entry = line.split("{")[-1].split("}")[0]
-            if default_entry:
-                default_entry = "{" + default_entry + "}"
-
+    entries = [
+        sec["props"].get("description", sec["title"])
+        for sec in sections
+        if sec["title"].lower() in ("windows boot loader", "windows legacy os loader")
+    ]
+    manager = next((s for s in sections if s["title"].lower() == "windows boot manager"), None)
+    default_entry = entries[0] if entries else None
+    if manager and manager["props"].get("default") and not entries:
+        default_entry = manager["props"]["default"]
     return {
         "entries": entries,
         "entry_count": len(entries),
-        "default_boot_entry": default_entry or (entries[0] if entries else None),
+        "default_boot_entry": default_entry,
     }
 
 
 def _parse_boot_type(output: str) -> Optional[dict]:
     """Parse boot type from bcdedit /enum {current}."""
-    boot_type = "Unknown"
-    loader = "Unknown"
-
     for line in output.split("\n"):
         line_lower = line.lower()
 
         if "winload.efi" in line_lower:
-            boot_type = "UEFI"
-            loader = "winload.efi"
-            break
+            return {"type": "UEFI", "loader": "winload.efi"}
         elif "winload.exe" in line_lower:
-            boot_type = "Legacy BIOS"
-            loader = "winload.exe"
-            break
-
-    if boot_type != "Unknown":
-        return {"type": boot_type, "loader": loader}
+            return {"type": "Legacy BIOS", "loader": "winload.exe"}
     return None
 
 
 def _parse_boot_timeout(output: str) -> Optional[dict]:
-    """Parse boot timeout from bcdedit /enum {bootmgr}."""
-    for line in output.split("\n"):
-        if "timeout" in line.lower():
-            parts = line.split()
-            for i, part in enumerate(parts):
-                if part.isdigit():
-                    try:
-                        return {"timeout": int(part)}
-                    except ValueError:
-                        pass
+    """Parse the "timeout  30" line from bcdedit /enum {bootmgr}."""
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].lower() == "timeout" and parts[1].isdigit():
+            return {"timeout": int(parts[1])}
     return None
