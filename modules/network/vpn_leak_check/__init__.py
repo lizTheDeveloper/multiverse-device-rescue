@@ -36,6 +36,15 @@ class Module(ModuleBase):
 
         # Get list of all VPN configurations
         vpn_list = self._get_vpn_list()
+        if vpn_list is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's network service list (scutil gave no "
+                    "answer), so VPNs weren't checked."
+                ),
+            )
 
         if not vpn_list:
             # No VPNs configured - this is normal for most users
@@ -55,13 +64,10 @@ class Module(ModuleBase):
         vpn_details = {}
         vpn_connected = None
 
-        for vpn_name in vpn_list:
-            status = self._get_vpn_status(vpn_name)
-            vpn_type = self._get_vpn_type(vpn_name)
-            vpn_details[vpn_name] = {
-                "connected": status,
-                "type": vpn_type
-            }
+        for vpn in vpn_list:
+            vpn_name = vpn["name"]
+            status = self._get_vpn_status(vpn["uuid"])
+            vpn_details[vpn_name] = {"connected": status, "type": vpn["type"]}
 
             if status:
                 vpn_connected = vpn_name
@@ -69,9 +75,11 @@ class Module(ModuleBase):
         # Add INFO finding with VPN configuration summary
         vpn_summary = []
         for vpn_name, details in vpn_details.items():
-            status_str = "Connected" if details["connected"] else "Not connected"
-            vpn_type = details["type"] or "Unknown"
-            vpn_summary.append(f"{vpn_name}: {status_str} ({vpn_type})")
+            if details["connected"] is None:
+                status_str = "Couldn't read its state"
+            else:
+                status_str = "Connected" if details["connected"] else "Not connected"
+            vpn_summary.append(f"{vpn_name}: {status_str} ({details['type']})")
 
         findings.append(
             Finding(
@@ -103,13 +111,13 @@ class Module(ModuleBase):
                         ),
                         description=(
                             f"Your VPN '{vpn_connected}' is connected, but your device "
-                            "is still sending some web lookups (DNS) to servers outside "
+                            "is still sending its main web lookups (DNS) to servers outside "
                             f"the VPN: {', '.join(dns_leak_status['non_vpn_servers'])}. "
                             "This means the websites you visit might be visible to your "
                             "internet provider, even though the rest of your traffic "
                             "is hidden.\n\n"
                             "What to do: Open your VPN app and look for a setting called "
-                            "'DNS Leak Protection' or 'Kill Switch' and turn it on."
+                            "'DNS Leak Protection' (or similar) and turn it on."
                         ),
                         severity=Severity.WARNING,
                         category=self.category,
@@ -128,17 +136,19 @@ class Module(ModuleBase):
             if split_tunnel_status["has_split_tunnel"]:
                 findings.append(
                     Finding(
-                        title=f"Your VPN '{vpn_connected}' is not routing all traffic",
+                        title=f"Your VPN '{vpn_connected}' is not carrying all your traffic",
                         description=(
-                            f"Your VPN '{vpn_connected}' is connected, but your device "
-                            f"has multiple default network routes: {', '.join(split_tunnel_status['default_routes'])}. "
-                            "This suggests 'split tunneling' is active, meaning some "
-                            "of your internet traffic bypasses the VPN and goes out unencrypted.\n\n"
-                            "What to do: Open your VPN app and check for a 'Split Tunneling' "
-                            "or 'Bypass' setting. If you want full privacy, turn this "
-                            "off."
+                            f"Your VPN '{vpn_connected}' is connected, but your Mac's main "
+                            "route to the internet goes through "
+                            f"{', '.join(split_tunnel_status['default_routes'])} instead of "
+                            "the VPN. Some of your traffic may bypass the VPN. Some VPNs "
+                            "(for example work VPNs) are set up this way on purpose.\n\n"
+                            "What to do: If you want everything to go through the VPN, "
+                            "open your VPN app and look for a 'Split Tunneling' or "
+                            "'Bypass' setting. If it was set up this way on purpose, "
+                            "leave it."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="network.vpn_leak_check.split_tunneling",
                         data={
@@ -148,20 +158,19 @@ class Module(ModuleBase):
                         },
                     )
                 )
-        else:
+        elif all(d["connected"] is False for d in vpn_details.values()):
             # VPN is configured but not connected
             findings.append(
                 Finding(
                     title="Your VPN is set up but not currently connected",
                     description=(
-                        "We found a VPN profile on your device, but it is not currently "
-                        "active. This is usually normal if you only use it sometimes. "
-                        "However, if you expected it to be running, your internet traffic "
-                        "is not currently encrypted by the VPN.\n\n"
-                        "What to do: Open your VPN app and check if it is turned on. If "
-                        "you meant for it to be active, connect to it."
+                        "We found a VPN set up on your device, but it is not connected "
+                        "right now. That is normal if you only use it sometimes. If you "
+                        "expected it to be on, your traffic is not going through it.\n\n"
+                        "What to do: If you meant it to be on, open your VPN app and "
+                        "connect. Otherwise there is nothing to do."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="network.vpn_leak_check.vpn_not_connected",
                     data={
@@ -244,226 +253,144 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_vpn_list(self) -> list[str]:
-        """Get list of all VPN configurations via scutil."""
+    _NC_ROW = re.compile(
+        r'^\*?\s*\((?P<state>[^)]*)\)\s+(?P<uuid>[0-9A-Fa-f-]{36})\s+'
+        r'(?P<kind>.*?)\s+"(?P<name>[^"]*)"\s+\[(?P<tag>[^\]]*)\]\s*$'
+    )
+    _VPN_PPP = {"L2TP", "PPTP"}
+    _TUNNEL_PREFIXES = ("utun", "ppp", "ipsec", "tun", "tap", "wg")
+
+    def _get_vpn_list(self) -> list[dict] | None:
+        """VPN services from `scutil --nc list`, or None if it couldn't be read.
+
+        Real rows look like:
+        * (Connected)  <UUID> VPN (com.example.App) "Name"  [VPN:com.example.App]
+        Modem and serial ports (`[PPP:Modem]`) are not VPNs and are skipped.
+        """
         try:
             result = subprocess.run(
                 ["scutil", "--nc", "list"],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return []
-
-            vpn_configs = []
-            # Parse output: each VPN line starts with "  " and contains service name
-            for line in result.stdout.split('\n'):
-                line = line.strip()
-                if line and not line.startswith("*"):
-                    # Skip header and format lines
-                    if ":" in line:
-                        # Extract service name (usually between quotes or before first space)
-                        parts = line.split()
-                        if parts:
-                            service_name = parts[0].strip("'\"()")
-                            if service_name and service_name not in vpn_configs:
-                                vpn_configs.append(service_name)
-
-            return vpn_configs
-        except (subprocess.SubprocessError, Exception):
-            return []
-
-    def _get_vpn_status(self, vpn_name: str) -> bool:
-        """Check if a specific VPN is currently connected."""
-        try:
-            result = subprocess.run(
-                ["scutil", "--nc", "status", vpn_name],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            # Check for connected status - must be exact line match
-            # "Connected" on its own line or "Status : Connected"
-            for line in result.stdout.split('\n'):
-                line = line.strip()
-                if line == "Connected" or "Status : Connected" in line:
-                    return True
-            return False
-        except (subprocess.SubprocessError, Exception):
-            return False
-
-    def _get_vpn_type(self, vpn_name: str) -> str | None:
-        """Identify VPN type from configuration."""
-        try:
-            # Try to get VPN config details
-            result = subprocess.run(
-                ["scutil", "--nc", "status", vpn_name],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-
-            output = result.stdout.lower()
-
-            # Check for common VPN types
-            if "ikev2" in output:
-                return "IKEv2"
-            elif "l2tp" in output:
-                return "L2TP"
-            elif "ipsec" in output:
-                return "IPSec"
-            elif "openvpn" in output or "openvpn" in vpn_name.lower():
-                return "OpenVPN"
-            elif "wireguard" in output or "wireguard" in vpn_name.lower():
-                return "WireGuard"
-            elif "pptp" in output:
-                return "PPTP"
-            else:
-                return "Unknown"
-        except (subprocess.SubprocessError, Exception):
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
             return None
 
+        vpns = []
+        for line in result.stdout.split("\n"):
+            m = self._NC_ROW.match(line.strip())
+            if not m:
+                continue
+            tag = m.group("tag")
+            kind, _, sub = tag.partition(":")
+            if kind == "VPN":
+                vpn_type = f"VPN app, {sub}" if sub else "VPN"
+            elif kind == "IPSec":
+                vpn_type = "IPSec"
+            elif kind == "PPP" and sub in self._VPN_PPP:
+                vpn_type = sub
+            else:
+                continue
+            vpns.append({"name": m.group("name"), "uuid": m.group("uuid"), "type": vpn_type})
+        return vpns
+
+    def _get_vpn_status(self, uuid: str) -> bool | None:
+        """True if connected, False if not, None if it couldn't be read."""
+        try:
+            result = subprocess.run(
+                ["scutil", "--nc", "status", uuid],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        # The first line is the state: Connected, Disconnected, Connecting, ...
+        return result.stdout.strip().split("\n")[0].strip() == "Connected"
+
+    @classmethod
+    def _is_tunnel(cls, iface: str) -> bool:
+        return iface.startswith(cls._TUNNEL_PREFIXES)
+
     def _check_dns_leak(self, vpn_name: str) -> dict:
-        """Check if DNS configuration shows a leak while VPN is connected."""
+        """With a VPN connected, are the Mac's general DNS servers outside the tunnel?
+
+        Only the general (unscoped, no `domain`) resolvers matter. Scoped
+        resolvers are per-interface lists that macOS always keeps, so they are
+        not a leak. If the interface can't be read, nothing is claimed.
+        """
+        empty = {"has_leak": False, "non_vpn_servers": [], "all_servers": []}
         try:
             result = subprocess.run(
                 ["scutil", "--dns"],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
+        except (OSError, subprocess.SubprocessError):
+            return empty
+        if result.returncode != 0:
+            return empty
 
-            dns_servers = []
-            for line in result.stdout.split('\n'):
-                if "nameserver[" in line:
-                    # Extract IP address
-                    match = re.search(r':\s*([\d.]+|[a-f0-9:]+)', line)
-                    if match:
-                        dns_servers.append(match.group(1))
-
-            # Remove duplicates while preserving order
-            seen = set()
-            unique_servers = []
-            for server in dns_servers:
-                if server not in seen:
-                    seen.add(server)
-                    unique_servers.append(server)
-
-            # Common VPN-provided DNS servers and public DNS
-            known_vpn_dns = {
-                # NordVPN
-                "103.86.96.100", "103.86.99.100",
-                # ExpressVPN
-                "35.243.86.165", "35.203.174.191",
-                # SurfShark
-                "89.163.128.29", "89.45.90.27",
-                # ProtonVPN
-                "185.217.116.16", "185.217.117.16",
-                # Mullvad
-                "194.126.29.24", "194.126.29.25",
-                # Windscribe
-                "143.244.33.44", "143.244.34.44",
-                # Cyberghost
-                "89.45.90.27", "89.45.91.27",
-            }
-
-            public_dns = {
-                # Google
-                "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
-                # Cloudflare
-                "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
-                # Quad9
-                "9.9.9.9", "149.112.112.112",
-                # OpenDNS
-                "208.67.222.222", "208.67.220.220",
-            }
-
-            # Local/private DNS
-            private_ranges = [
-                "127.0.0.1", "::1",  # localhost
-                "192.168.",
-                "10.",
-                "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.",
-                "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.",
-                "172.28.", "172.29.", "172.30.", "172.31.",
-                "fd00:", "fc00:",  # IPv6 private
-            ]
-
-            non_vpn_servers = []
-            for server in unique_servers:
-                # Check if it's a known VPN DNS
-                if server in known_vpn_dns:
-                    continue
-
-                # Check if it's a public/well-known DNS
-                if server in public_dns:
-                    non_vpn_servers.append(f"{server} (public DNS)")
-                    continue
-
-                # Check if it's private/local
-                is_private = False
-                for private_range in private_ranges:
-                    if server.startswith(private_range):
-                        is_private = True
-                        break
-
-                if is_private:
-                    non_vpn_servers.append(f"{server} (private)")
-                else:
-                    # Unknown server - potential leak
-                    non_vpn_servers.append(f"{server} (unknown)")
-
-            return {
-                "has_leak": len(non_vpn_servers) > 0,
-                "non_vpn_servers": non_vpn_servers,
-                "all_servers": unique_servers,
-            }
-        except (subprocess.SubprocessError, Exception):
-            return {
-                "has_leak": False,
-                "non_vpn_servers": [],
-                "all_servers": [],
-            }
+        general = result.stdout.split("DNS configuration (for scoped queries)")[0]
+        all_servers: list[str] = []
+        outside: list[str] = []
+        for block in re.split(r"\n\s*resolver #\d+\s*\n", "\n" + general)[1:]:
+            if re.search(r"^\s*domain\s*:", block, re.M):
+                continue
+            servers = re.findall(r"nameserver\[\d+\]\s*:\s*(\S+)", block)
+            iface = re.search(r"if_index\s*:\s*\d+\s*\((\S+)\)", block)
+            for sv in servers:
+                if sv not in all_servers:
+                    all_servers.append(sv)
+            if servers and iface and not self._is_tunnel(iface.group(1)):
+                for sv in servers:
+                    label = f"{sv} (via {iface.group(1)})"
+                    if label not in outside:
+                        outside.append(label)
+        return {
+            "has_leak": bool(outside),
+            "non_vpn_servers": outside,
+            "all_servers": all_servers,
+        }
 
     def _check_split_tunneling(self, vpn_name: str) -> dict:
-        """Check for split tunneling by examining routing table."""
+        """With a VPN connected, does the Mac's main IPv4 default route bypass it?
+
+        Interface-scoped default routes (flag I) always exist alongside a VPN and
+        are ignored; the unscoped default route is the one traffic actually uses.
+        """
+        none = {"has_split_tunnel": False, "default_routes": []}
         try:
             result = subprocess.run(
-                ["netstat", "-rn"],
+                ["netstat", "-rn", "-f", "inet"],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
+        except (OSError, subprocess.SubprocessError):
+            return none
+        if result.returncode != 0:
+            return none
 
-            default_routes = []
-
-            for line in result.stdout.split('\n'):
-                line = line.strip()
-                if not line:
-                    continue
-
-                parts = line.split()
-                # Look for default route (0.0.0.0 or ::/0 as destination)
-                if len(parts) >= 2:
-                    destination = parts[0]
-                    if destination in ("0.0.0.0", "default", "::/0"):
-                        # Extract gateway and interface
-                        if len(parts) >= 3:
-                            gateway = parts[1]
-                            if len(parts) >= 4:
-                                interface = parts[3]
-                                default_routes.append(f"{destination} via {gateway} ({interface})")
-                            else:
-                                default_routes.append(f"{destination} via {gateway}")
-
-            # Multiple default routes indicate split tunneling
-            return {
-                "has_split_tunnel": len(default_routes) > 1,
-                "default_routes": default_routes,
-            }
-        except (subprocess.SubprocessError, Exception):
-            return {
-                "has_split_tunnel": False,
-                "default_routes": [],
-            }
+        main_ifaces = []
+        for line in result.stdout.split("\n"):
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == "default" and "I" not in parts[2]:
+                main_ifaces.append(parts[3])
+        if not main_ifaces:
+            return none
+        bypass = [i for i in main_ifaces if not self._is_tunnel(i)]
+        return {
+            "has_split_tunnel": bool(bypass) and not any(self._is_tunnel(i) for i in main_ifaces),
+            "default_routes": bypass,
+        }
