@@ -23,14 +23,16 @@ class Module(ModuleBase):
     risk_level = RiskLevel.SAFE
     priority = 75
     depends_on = []
+    emits_codes = ["performance.spotlight_rebuild.couldnt_check"]
     estimated_duration = "5s"
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check Spotlight indexing status
-        indexing_stuck = False
-        indexing_enabled = False
+        # Check Spotlight indexing status. Real `mdutil -s /` prints
+        # "/:\n\tIndexing enabled." or "Indexing disabled." (or "Indexing and
+        # searching disabled."); it says nothing about being stuck or waiting.
+        indexing_enabled: bool | None = None
         status_output = ""
 
         try:
@@ -38,19 +40,52 @@ class Module(ModuleBase):
                 ["mdutil", "-s", "/"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            status_output = result.stdout.strip()
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            if result.returncode == 0:
+                status_output = result.stdout.strip()
+        except (subprocess.SubprocessError, OSError):
             status_output = ""
 
-        # Parse mdutil output
-        for line in status_output.split("\n"):
-            if "Indexing enabled" in line:
-                indexing_enabled = True
-                # Spotlight is stuck if enabled but waiting (not actively indexing)
-                if "waiting" in line.lower():
-                    indexing_stuck = True
+        lowered_status = status_output.lower()
+        if "indexing and searching disabled" in lowered_status or "indexing disabled" in lowered_status:
+            indexing_enabled = False
+        elif "indexing enabled" in lowered_status:
+            indexing_enabled = True
+
+        if indexing_enabled is None:
+            findings.append(
+                Finding(
+                    title="Couldn't check whether Spotlight indexing is on",
+                    description=(
+                        "This Mac did not report Spotlight's indexing status, so "
+                        "whether indexing is on was not checked. That is not the "
+                        "same as it working."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.spotlight_rebuild.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+        elif indexing_enabled is False:
+            findings.append(
+                Finding(
+                    title="Spotlight indexing is turned off",
+                    description=(
+                        "Spotlight is not indexing this Mac, so searching for files "
+                        "and apps will find little or nothing.\n\n"
+                        "What to do: If you did not turn it off on purpose, run "
+                        "'sudo mdutil -i on /' in Terminal, or ask someone you trust "
+                        "to help."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"indexing_enabled": False, "indexing_stuck": False,
+                          "issue_type": "indexing_off"},
+                )
+            )
 
         # Check mds/mds_stores CPU usage
         high_cpu_mds = False
@@ -67,8 +102,9 @@ class Module(ModuleBase):
 
             # Look for mds or mds_stores processes
             for line in ps_output.split("\n"):
-                if "mds" in line.lower():
-                    parts = line.split()
+                parts = line.split(None, 2)
+                # comm is a full path; match the program name, not any "mds" text
+                if len(parts) == 3 and parts[2].rsplit("/", 1)[-1] in ("mds", "mds_stores"):
                     if len(parts) >= 2:
                         try:
                             cpu_percent = float(parts[1])
@@ -78,55 +114,39 @@ class Module(ModuleBase):
                                 high_cpu_mds = True
                         except ValueError:
                             pass
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        except (subprocess.SubprocessError, OSError):
             pass
 
-        # Check Spotlight index size
-        spotlight_index_path = Path.home() / ".Spotlight-V100"
+        # Check Spotlight index size. The system index lives in a folder only
+        # administrators can open, so on most Macs the size is not readable.
         index_size_bytes = 0
         index_accessible = False
 
-        if spotlight_index_path.exists():
-            try:
+        for spotlight_index_path in (
+            Path("/System/Volumes/Data/.Spotlight-V100"),
+            Path.home() / ".Spotlight-V100",
+        ):
+            if not spotlight_index_path.exists():
+                continue
+            walk_errors: list = []
+            total = 0
+            walked = False
+            for root, dirs, files in os.walk(spotlight_index_path, onerror=walk_errors.append):
+                walked = True
+                for file in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, file))
+                    except OSError:
+                        pass
+            if walked and not walk_errors:
                 index_accessible = True
-                for root, dirs, files in os.walk(spotlight_index_path):
-                    for file in files:
-                        try:
-                            index_size_bytes += os.path.getsize(
-                                os.path.join(root, file)
-                            )
-                        except OSError:
-                            pass
-            except OSError:
-                index_accessible = False
+                index_size_bytes = total
+                break
 
         # Determine warnings
         very_large_index = index_accessible and index_size_bytes > 5 * 1024**3
 
         # Create findings based on checks
-        if indexing_stuck and indexing_enabled:
-            findings.append(
-                Finding(
-                    title="Spotlight indexing appears to be stuck",
-                    description=(
-                        "Your Mac's Spotlight search is turned on, but the background "
-                        "process that updates the search index seems to be paused or waiting. "
-                        "It can make your Mac feel slower "
-                        "or cause searches to fail.\n\n"
-                        "What to do: To rebuild it, open System Settings > Siri & "
-                        "Spotlight > Spotlight Privacy, add your Macintosh HD, then "
-                        "remove it again. Spotlight starts a fresh index."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "indexing_stuck": True,
-                        "indexing_enabled": True,
-                        "issue_type": "stuck_indexing",
-                    },
-                )
-            )
-
         if high_cpu_mds:
             findings.append(
                 Finding(
@@ -179,16 +199,20 @@ class Module(ModuleBase):
                 )
             )
 
-        # Always include an INFO finding with status
-        if not findings:
-            index_size_str = _fmt_bytes(index_size_bytes) if index_accessible else "unknown"
+        # Always include an INFO finding with status (when the status was read)
+        if not [f for f in findings if f.severity != Severity.INFO] and indexing_enabled is not None:
+            index_size_str = (
+                _fmt_bytes(index_size_bytes)
+                if index_accessible
+                else "not readable without administrator access"
+            )
             findings.append(
                 Finding(
                     title="Spotlight indexing status",
                     description=(
-                        f"Indexing is {'enabled' if indexing_enabled else 'disabled'}. "
+                        f"Indexing is {'on' if indexing_enabled else 'off'}. "
                         f"Index size: {index_size_str}. "
-                        f"mds CPU: {mds_cpu_percent:.1f}%"
+                        f"Spotlight's CPU use: {mds_cpu_percent:.1f}%"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -210,7 +234,7 @@ class Module(ModuleBase):
         # Check if any findings suggest index rebuild
         has_rebuild_issue = any(
             f.data.get("issue_type")
-            in ("stuck_indexing", "high_cpu_usage", "large_index")
+            in ("high_cpu_usage", "large_index")
             for f in findings.findings
         )
 
@@ -236,7 +260,7 @@ class Module(ModuleBase):
             index_size_str = (
                 _fmt_bytes(findings_data.get("index_size_bytes", 0))
                 if findings_data.get("index_accessible")
-                else "unknown"
+                else "not readable without administrator access"
             )
             actions.append(
                 Action(
