@@ -114,7 +114,7 @@ def _fake_run_unusual_boot_args():
                 nvram_dict = {"SystemAudioVolume": "50"}
                 result.stdout = plistlib.dumps(nvram_dict).decode()
             else:
-                result.stdout = "boot-args\t-v debug\n"
+                result.stdout = "boot-args\tamfi_get_out_of_my_way=0x1 -v\n"
 
         return result
 
@@ -206,5 +206,67 @@ def test_pram_nvram_check_fix_unusual_boot_args():
     with patch("subprocess.run", side_effect=_fake_run_unusual_boot_args()):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
-    assert any(a.title == "Reset NVRAM/PRAM" for a in fix.actions)
+    assert any(a.title == "Clear the startup flags" for a in fix.actions)
+    assert not any("Apple Silicon" not in a.description and "Command + Option" in a.description for a in fix.actions)
     assert all(a.success for a in fix.actions)
+
+
+def _nvram_run(boot_rc, boot_out="", boot_err=""):
+    def fake_run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        if cmd[0] == "bless":
+            r.stdout = "/dev/disk3s1\n"
+        elif cmd[0] == "nvram" and "boot-args" in cmd:
+            r.returncode = boot_rc
+            r.stdout = boot_out
+            r.stderr = boot_err
+        return r
+    return fake_run
+
+
+def test_dev_flags_alone_are_info_not_warning():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_nvram_run(0, "boot-args\t-v debug=0x144\n")):
+        result = mod.check(_make_profile())
+    dev = [f for f in result.findings if f.data.get("check") == "dev_boot_args"]
+    assert len(dev) == 1 and dev[0].severity == Severity.INFO
+    assert not [f for f in result.findings if f.severity == Severity.WARNING]
+
+
+def test_boot_args_not_set_is_normal():
+    # Real: `nvram boot-args` when unset exits 1 with this message on stderr.
+    err = "nvram: Error getting variable - 'boot-args': (iokit/common) data was not found\n"
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_nvram_run(1, "", err)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "boot_args_normal" for f in result.findings)
+
+
+def test_boot_args_unreadable_is_not_normal():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_nvram_run(1, "", "nvram: permission denied\n")):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "boot_args_normal" for f in result.findings)
+    assert any(f.data.get("what") == "boot_args" for f in result.findings)
+
+
+def test_no_binary_audio_volume_in_output():
+    # Real NVRAM value: SystemAudioVolume is the raw byte 0x80.
+    mod = _get_module()
+    base = _nvram_run(1, "", "data was not found")
+
+    def fake(cmd, **kw):
+        if cmd[0] == "nvram" and "-xp" in cmd:
+            r = MagicMock(); r.returncode = 0; r.stderr = ""
+            r.stdout = plistlib.dumps({"SystemAudioVolume": b"\x80", "efi-boot-device": b"\x00\x01"}).decode()
+            return r
+        return base(cmd, **kw)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "audio_volume" for f in result.findings)
+    for f in result.findings:
+        assert f.description.isprintable() or "\n" in f.description
+        assert "SystemAudioVolume" not in f.description
