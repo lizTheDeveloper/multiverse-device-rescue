@@ -59,7 +59,7 @@ class Module(ModuleBase):
                         "What to do: Plug in an external drive, open System Settings > "
                         "General > Time Machine, click Add Backup Disk, and choose it."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={"check": "not_configured"},
                 )
@@ -82,7 +82,7 @@ class Module(ModuleBase):
                             "What to do: Connect your backup drive, then click the Time "
                             "Machine icon in the menu bar and choose Back Up Now."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={"check": "stale_backup", "days_ago": days_ago, "last_backup": latest_backup.isoformat()},
                     )
