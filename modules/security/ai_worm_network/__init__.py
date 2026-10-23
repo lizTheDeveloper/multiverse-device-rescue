@@ -139,7 +139,7 @@ class Module(ModuleBase):
             # or download folder. A location that could not be read (for example
             # the program was updated or deleted while it kept running) is not
             # evidence of anything, so it is reported neutrally, never hidden.
-            strong = hit.get("odd_location", False)
+            strong = hit.get("odd_location", True)
             if strong:
                 findings.append(
                     Finding(
