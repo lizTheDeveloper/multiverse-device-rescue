@@ -413,3 +413,25 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.screen_time_parental.") for c in declared)
+
+
+def test_real_mac_without_screentime_keys_says_could_not_check_not_disabled():
+    # Real macOS 26: the ScreenTimeAgent domain exists but has none of the keys
+    # (`defaults read` exits 1: "The domain/default pair ... does not exist").
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_defaults_run({})):
+        result = mod.check(_make_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.screen_time_parental.couldnt_check" in codes
+    assert "security.screen_time_parental.screen_time_disabled" not in codes
+    assert not any("not enabled" in f.title.lower() for f in result.findings)
+    # and it does not invent child accounts from the user list
+    assert not any(f.data.get("check") == "managed_accounts" for f in result.findings)
+
+
+def test_unreadable_passcode_key_is_not_reported_as_no_passcode():
+    mod = _get_module()
+    fake_run = _make_defaults_run({("com.apple.ScreenTimeAgent", "ScreenTimeEnabled"): "1"})
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "screen_time_no_passcode" for f in result.findings)

@@ -37,6 +37,7 @@ class Module(ModuleBase):
         "security.screen_time_parental.screen_time_disabled_with_children",
         "security.screen_time_parental.screen_time_disabled",
         "security.screen_time_parental.managed_accounts",
+        "security.screen_time_parental.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -60,6 +61,9 @@ class Module(ModuleBase):
             "com.apple.ScreenTimeAgent", "ScreenTimeEnabled"
         )
 
+        # Screen Time's real on/off state is kept in a protected database. The
+        # preference key below exists only on some Macs (on macOS 26 it is absent), so
+        # a missing key means "couldn't read it", never "off".
         if screen_time_enabled == "1":
             # Screen Time is enabled
             findings.append(
@@ -78,7 +82,7 @@ class Module(ModuleBase):
 
             # Check if Screen Time passcode is set (CRITICAL for parental controls)
             passcode_set = self._check_screen_time_passcode()
-            if not passcode_set:
+            if passcode_set is False:
                 findings.append(
                     Finding(
                         title="Screen Time is on, but there is no passcode to protect it",
@@ -233,8 +237,25 @@ class Module(ModuleBase):
                     )
                 )
 
+        elif screen_time_enabled != "0":
+            findings.append(
+                Finding(
+                    title="Couldn't check whether Screen Time is on",
+                    description=(
+                        "This Mac doesn't let this check read Screen Time's settings (they "
+                        "are kept in a protected store), so it hasn't checked Screen Time at "
+                        "all. That is not the same as Screen Time being off.\n\n"
+                        "What to do: Open System Settings > Screen Time to see whether it is on "
+                        "and what it limits."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.screen_time_parental.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
         else:
-            # Screen Time is not enabled
+            # Screen Time reads as explicitly off
             managed_accounts = self._check_managed_accounts()
             if managed_accounts:
                 findings.append(
@@ -478,30 +499,35 @@ class Module(ModuleBase):
                 ["defaults", "read", domain, key],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
             return ""
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ""
 
-    def _check_screen_time_passcode(self) -> bool:
+    def _check_screen_time_passcode(self):
         """Check if Screen Time passcode is set.
 
         Returns:
-            True if passcode is set, False otherwise
+            True if the passcode key reads 1, False if it reads anything else that was
+            readable, None if the key couldn't be read (never treated as "no passcode").
         """
         try:
             result = subprocess.run(
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "ScreenTimePasscodeSet"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 return result.stdout.strip() == "1"
-            return False
-        except OSError:
-            return False
+            return None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def _check_app_limits(self) -> bool:
         """Check if any App Limits are configured.
@@ -514,12 +540,14 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "AppLimits"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             # If the key exists and has content, it's configured
             if result.returncode == 0 and result.stdout.strip():
                 return True
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _check_communication_limits(self) -> bool:
@@ -533,12 +561,14 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "CommunicationLimits"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             # If the key exists and has content, it's configured
             if result.returncode == 0 and result.stdout.strip():
                 return True
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _check_adult_content_filtering(self) -> bool:
@@ -553,12 +583,14 @@ class Module(ModuleBase):
                 ["defaults", "read", pref_path],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             # If the file exists and has content, filtering is configured
             if result.returncode == 0 and result.stdout.strip():
                 return True
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _check_ask_to_buy(self) -> bool:
@@ -572,71 +604,21 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "AskToBuyEnabled"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 return result.stdout.strip() == "1"
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _check_managed_accounts(self) -> list[str]:
-        """Check for managed/child accounts on the device via dscl.
+        """Child/managed accounts.
 
-        Returns:
-            List of managed account usernames, or empty list if none found
+        macOS keeps Family and child-account status in iCloud and the protected Screen
+        Time store, not in anything a local read-only tool can query, and a user having
+        Screen Time preferences does not make them a child. So this check does not guess
+        at child accounts; it returns an empty list.
         """
-        managed_accounts = []
-        try:
-            # List all users
-            result = subprocess.run(
-                ["dscl", ".", "-list", "/Users"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return managed_accounts
-
-            users = result.stdout.strip().split("\n")
-            for user in users:
-                user = user.strip()
-                # Skip system accounts
-                if user.startswith("_") or user in ("root", "daemon", "nobody"):
-                    continue
-
-                # Check if account is a managed account by looking for parental controls
-                # or child account markers
-                try:
-                    # Check for managed flag in user record
-                    check_result = subprocess.run(
-                        ["dscl", ".", "-read", f"/Users/{user}", "dsAttrTypeNative:isHiddenUser"],
-                        capture_output=True,
-                        text=True,
-                    )
-                    # Also check for generateduid to identify local user accounts
-                    guid_result = subprocess.run(
-                        ["dscl", ".", "-read", f"/Users/{user}", "GeneratedUID"],
-                        capture_output=True,
-                        text=True,
-                    )
-
-                    if guid_result.returncode == 0:
-                        # Try to detect if it's a child account by checking parental controls
-                        # Child accounts typically have Screen Time restrictions set
-                        pref_path = f"/Users/{user}/Library/Preferences/com.apple.ScreenTimeAgent.plist"
-                        try:
-                            pref_result = subprocess.run(
-                                ["defaults", "read", pref_path],
-                                capture_output=True,
-                                text=True,
-                            )
-                            # If we can read parental control prefs, it likely has Screen Time configured
-                            if pref_result.returncode == 0 and "ScreenTime" in pref_result.stdout:
-                                managed_accounts.append(user)
-                        except OSError:
-                            pass
-                except OSError:
-                    pass
-
-            return managed_accounts
-        except OSError:
-            return managed_accounts
+        return []
