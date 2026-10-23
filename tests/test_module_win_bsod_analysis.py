@@ -232,9 +232,9 @@ def test_win_bsod_analysis_handles_subprocess_error():
 
     with patch("subprocess.run", side_effect=error_run):
         result = mod.check(_make_profile())
-    # Should complete without crashing, return no events found
-    assert isinstance(result.findings, list)
-    assert any(f.data.get("check") == "no_bsod_events" for f in result.findings)
+    # A failed query is "couldn't check", never "no crashes"
+    assert result.supported is False
+    assert not any(f.data.get("check") == "no_bsod_events" for f in result.findings)
 
 
 def test_win_bsod_analysis_empty_json():
@@ -284,3 +284,51 @@ def test_win_bsod_analysis_fix_no_events():
     # Should have action confirming system is stable
     stable_action = [a for a in fix.actions if "stable" in a.title.lower()]
     assert len(stable_action) > 0
+
+
+def _ps51_date(dt):
+    """Windows PowerShell 5.1 ConvertTo-Json form of a DateTime."""
+    return "/Date(%d)/" % int(dt.timestamp() * 1000)
+
+
+def test_ps51_date_format_is_not_dropped():
+    mod = _get_module()
+    when = datetime.now(timezone.utc) - timedelta(hours=2)
+    events = [{"TimeCreated": _ps51_date(when), "StopCode": ["0x000000d1"]}]
+    with patch("subprocess.run", side_effect=_make_run_result(bsod_events=events)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "recent_bsod_24h" for f in result.findings)
+    assert not any(f.data.get("check") == "no_bsod_events" for f in result.findings)
+
+
+def test_lowercase_stop_code_is_named():
+    mod = _get_module()
+    when = datetime.now(timezone.utc) - timedelta(hours=2)
+    # Real event 1001 message: "The bugcheck was: 0x000000d1 (0x..., ...)"
+    events = [{"TimeCreated": when.strftime("%Y-%m-%dT%H:%M:%SZ"), "StopCode": ["0x000000d1"]}]
+    with patch("subprocess.run", side_effect=_make_run_result(bsod_events=events)):
+        result = mod.check(_make_profile())
+    hist = next(f for f in result.findings if f.data.get("check") == "bsod_history")
+    assert "DRIVER_IRQL_NOT_LESS_OR_EQUAL" in hist.description
+    assert "Unknown error" not in hist.description
+
+
+def test_irql_not_less_or_equal_key_is_eight_digits():
+    mod = _get_module()
+    assert mod.STOP_CODES["0x0000000A"] == "IRQL_NOT_LESS_OR_EQUAL"
+
+
+def test_query_failure_is_not_reported_as_stable():
+    mod = _get_module()
+
+    def failing(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "Get-WinEvent : access denied"
+        return r
+
+    with patch("subprocess.run", side_effect=failing):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert not any(f.data.get("check") == "no_bsod_events" for f in result.findings)

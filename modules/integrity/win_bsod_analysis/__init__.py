@@ -1,3 +1,5 @@
+import json
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -31,11 +33,11 @@ class Module(ModuleBase):
         "0x0000007F": "UNEXPECTED_KERNEL_MODE_TRAP",
         "0x0000008E": "KERNEL_MODE_EXCEPTION_NOT_HANDLED",
         "0x0000009F": "DRIVER_POWER_STATE_FAILURE",
-        "0x000000A": "IRQL_NOT_LESS_OR_EQUAL",
+        "0x0000000A": "IRQL_NOT_LESS_OR_EQUAL",
         "0x00000024": "NTFS_FILE_SYSTEM",
         "0x00000050": "PAGE_FAULT_IN_NONPAGED_AREA",
         "0x0000007C": "BUGCODE_USB_DRIVER",
-        "0x00000D1": "DRIVER_IRQL_NOT_LESS_OR_EQUAL",
+        "0x000000D1": "DRIVER_IRQL_NOT_LESS_OR_EQUAL",
         "0x00000109": "CRITICAL_STRUCTURE_CORRUPTION",
     }
 
@@ -45,13 +47,24 @@ class Module(ModuleBase):
         # Get BSOD events from System log
         bsod_events = self._get_bsod_events()
 
+        if bsod_events is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The Windows event log could not be read, so crash (blue screen) "
+                    "history was not checked. That is not the same as no crashes."
+                ),
+            )
+
         if not bsod_events:
             findings.append(
                 Finding(
                     title="No BSOD events detected",
                     description=(
-                        "No recent Blue Screen of Death events were found in the System event log. "
-                        "Your system appears to be stable."
+                        "No Blue Screen of Death events were found among the most "
+                        "recent records in the System event log. This says nothing "
+                        "about crashes that are older or that Windows could not log."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -92,7 +105,7 @@ class Module(ModuleBase):
                     description=(
                         f"Your computer stopped working and restarted {len(recent_24h)} "
                         f"time(s) in the last day. The error code was {recent_24h[0].get('stop_code', 'UNKNOWN')}. "
-                        "This usually means a hardware part or a driver is failing. \n\n"
+                        "This can mean a hardware part or a driver is failing. \n\n"
                         "What to do: Restart your computer. If it crashes again, write "
                         "down the error code and search for it online to find the specific "
                         "fix."
@@ -255,48 +268,37 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_bsod_events(self) -> Optional[list]:
-        """Get BSOD events from Windows System event log."""
-        events = []
-
+        """Recent BugCheck events, [] if there are none, None if the log couldn't be read."""
+        # Windows PowerShell 5.1 writes DateTime values to JSON as "\/Date(ms)\/",
+        # so the time is formatted to an ISO string inside PowerShell.
+        ps_cmd = (
+            "Get-WinEvent -FilterHashtable @{LogName='System'; "
+            "ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; ID=1001} "
+            "-MaxEvents 10 -ErrorAction SilentlyContinue | "
+            "ForEach-Object { [pscustomobject]@{ "
+            "TimeCreated = $_.TimeCreated.ToUniversalTime().ToString('s') + 'Z'; "
+            "StopCode = @($_.Message | Select-String -Pattern '0x[0-9A-Fa-f]{8}' | "
+            "ForEach-Object { $_.Matches.Value } | Select-Object -First 1) } } | "
+            "ConvertTo-Json -Compress"
+        )
         try:
-            # Query for BugCheck events (ID 1001) which contain BSOD information
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; ID=1001} "
-                "-MaxEvents 10 -ErrorAction SilentlyContinue | "
-                "Select-Object TimeCreated, @{Name='StopCode'; Expression={$_.Message | Select-String -Pattern '0x[0-9A-F]{8}' | "
-                "ForEach-Object {$_.Matches.Value}}} | ConvertTo-Json"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-
-            if result.returncode == 0 and result.stdout.strip():
-                events = _parse_bsod_events(result.stdout)
-
-            # Fallback: check WER (Windows Error Reporting) events
-            if not events:
-                ps_cmd_wer = (
-                    "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'} "
-                    "-MaxEvents 10 -ErrorAction SilentlyContinue | "
-                    "Select-Object TimeCreated, @{Name='StopCode'; Expression={$_.Message | Select-String -Pattern '0x[0-9A-F]{8}' | "
-                    "ForEach-Object {$_.Matches.Value}}} | ConvertTo-Json"
-                )
-                result_wer = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_cmd_wer],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if result_wer.returncode == 0 and result_wer.stdout.strip():
-                    events = _parse_bsod_events(result_wer.stdout)
-
         except (OSError, subprocess.SubprocessError, TimeoutError):
-            pass
-
-        return events if events else None
+            return None
+        if result.returncode != 0:
+            return None
+        if not result.stdout.strip():
+            return []  # the query ran and found no events
+        events = _parse_bsod_events(result.stdout)
+        if not events:
+            return None  # output we could not understand
+        return events
 
     def _check_minidump_files(self) -> bool:
         """Check if minidump files exist in the Windows minidump directory."""
@@ -306,17 +308,39 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             return result.returncode == 0 and "True" in result.stdout
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return False
 
 
-def _parse_bsod_events(json_output: str) -> list:
-    """Parse PowerShell JSON output from Get-WinEvent for BSOD events."""
-    import json
+def _normalise_stop_code(raw) -> str:
+    """'0x000000d1' -> '0x000000D1'; anything else is returned as given."""
+    if isinstance(raw, list):
+        raw = raw[0] if raw else "UNKNOWN"
+    raw = str(raw).strip()
+    if raw.lower().startswith("0x"):
+        digits = raw[2:].upper().rjust(8, "0")
+        return "0x" + digits
+    return raw or "UNKNOWN"
 
+
+def _parse_event_time(value) -> datetime:
+    """Parse an ISO time, or the "/Date(ms)/" form old PowerShell uses. UTC if no zone."""
+    text = str(value).strip()
+    m = re.match(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$", text)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)) / 1000, tz=timezone.utc)
+    ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts
+
+
+def _parse_bsod_events(json_output: str) -> list:
+    """Parse the JSON the BugCheck query prints."""
     events = []
     if not json_output.strip():
         return events
@@ -327,30 +351,24 @@ def _parse_bsod_events(json_output: str) -> list:
             data = [data]
 
         for item in data:
-            if item is None or not isinstance(item, dict):
+            if not isinstance(item, dict):
                 continue
-
             time_created = item.get("TimeCreated")
             stop_code = item.get("StopCode")
-
-            if time_created and stop_code:
-                try:
-                    # Parse ISO format timestamp
-                    timestamp = datetime.fromisoformat(time_created.replace("Z", "+00:00"))
-                    events.append(
-                        {
-                            "timestamp": timestamp,
-                            "stop_code": stop_code if isinstance(stop_code, str) else str(
-                                stop_code[0]
-                            ) if isinstance(stop_code, list) else "UNKNOWN",
-                        }
-                    )
-                except (ValueError, IndexError, AttributeError):
-                    continue
-
+            if not time_created or not stop_code:
+                continue
+            try:
+                events.append(
+                    {
+                        "timestamp": _parse_event_time(time_created),
+                        "stop_code": _normalise_stop_code(stop_code),
+                    }
+                )
+            except (ValueError, IndexError, AttributeError, OverflowError, OSError):
+                continue
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         pass
 
-    # Sort by timestamp, most recent first
+    # Most recent first
     events.sort(key=lambda x: x["timestamp"], reverse=True)
     return events
