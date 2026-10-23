@@ -62,10 +62,12 @@ class Module(ModuleBase):
         "security.ai_worm_network.stepsecurity_bypass",
         "security.ai_worm_network.beaconing_detected",
         "security.ai_worm_network.token_harvesting_subprocess",
+        "security.ai_worm_network.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings: list[Finding] = []
+        self._not_read = set()
 
         for hit in self._check_active_connections(profile):
             severity, confidence = self._severity_and_confidence(
@@ -133,21 +135,23 @@ class Module(ModuleBase):
                 continue
             # An identical connection seen in two samples only shows that a
             # connection stayed open, which every API client does. Escalate
-            # only when there is evidence beyond that (binary in a temp or
-            # download folder). Hits without that information are treated as
-            # strong so a signal is never silently downgraded.
-            strong = hit.get("odd_location", True)
+            # only when there is evidence beyond that: the binary is in a temp
+            # or download folder. A location that could not be read (for example
+            # the program was updated or deleted while it kept running) is not
+            # evidence of anything, so it is reported neutrally, never hidden.
+            strong = hit.get("odd_location", False)
             if strong:
                 findings.append(
                     Finding(
                         title=(
-                            f"{hit.get('process')} keeps checking in with an unknown server"
+                            f"{hit.get('process')} is keeping a connection open to a "
+                            "server from an unusual folder"
                         ),
                         description=(
-                            f"The program {hit.get('process')} connects to {hit.get('dest')} "
-                            "again and "
-                            "again at regular intervals, and it runs from an unusual folder "
-                            f"({hit.get('binary') or 'unknown'}). Malware often 'checks "
+                            f"The program {hit.get('process')} kept a connection to "
+                            f"{hit.get('dest')} open across two checks about "
+                            f"{hit.get('interval_seconds')} seconds apart, and it runs from "
+                            f"an unusual folder ({hit.get('binary')}). Malware often 'checks "
                             "in' like this to "
                             "get instructions, but some ordinary apps do too, so this "
                             "needs a look rather "
@@ -177,6 +181,14 @@ class Module(ModuleBase):
                     )
                 )
             else:
+                if hit.get("location_unknown"):
+                    where = (
+                        "This check couldn't read where the program is stored (it may have "
+                        "been updated or removed while it was still running), so it can't "
+                        "say more about it. "
+                    )
+                else:
+                    where = "Nothing else about this program looks unusual. "
                 findings.append(
                     Finding(
                         title=f"Steady connection: {hit.get('process')} to {hit.get('dest')}",
@@ -184,8 +196,10 @@ class Module(ModuleBase):
                             f"Process {hit.get('process')} (pid {hit.get('pid')}) kept a "
                             f"connection to {hit.get('dest')} open between two checks "
                             f"~{hit.get('interval_seconds')}s apart. Developer tools, "
-                            f"AI coding assistants and many apps do this routinely, and "
-                            f"nothing else about this program looks unusual."
+                            f"AI coding assistants and many apps do this routinely. "
+                            f"{where}"
+                            "If you don't recognize the program, look up its name before "
+                            "doing anything else."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -198,6 +212,7 @@ class Module(ModuleBase):
                             "dest": hit.get("dest"),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
+                            "location_unknown": bool(hit.get("location_unknown")),
                         },
                     )
                 )
@@ -248,6 +263,26 @@ class Module(ModuleBase):
                         "process": hit.get("process"),
                         "command": hit.get("command"),
                     },
+                )
+            )
+
+        if self._not_read:
+            parts = []
+            if "connections" in self._not_read:
+                parts.append("the list of programs connected to the internet")
+            if "processes" in self._not_read:
+                parts.append("the list of running programs")
+            findings.append(
+                Finding(
+                    title="Couldn't check part of your computer's network activity",
+                    description=(
+                        "This check couldn't read " + " or ".join(parts) + ", so it "
+                        "hasn't checked that part. That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.ai_worm_network.couldnt_check",
+                    data={"check": "couldnt_check", "not_read": sorted(self._not_read)},
                 )
             )
 
@@ -364,8 +399,11 @@ class Module(ModuleBase):
             cmd = ["lsof", "-i", "-n", "-P"]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
+            )
         except (subprocess.TimeoutExpired, OSError):
+            self.__dict__.setdefault("_not_read", set()).add("connections")
             return records
 
         output = result.stdout or ""
@@ -536,9 +574,9 @@ class Module(ModuleBase):
     )
 
     def _is_odd_location(self, binary: str | None) -> bool:
-        """True when the program is in a temp/download folder, or its location is unknown."""
+        """True when the program is in a temp/download folder (unknown location: False)."""
         if not binary:
-            return True
+            return False
         return any(m in binary for m in self._ODD_LOCATION_MARKERS)
 
     def _is_allowlisted_beacon(self, process_name: str, pid: int, binary: str | None = None) -> bool:
@@ -575,10 +613,11 @@ class Module(ModuleBase):
                     continue  # talking to itself, not the network
                 binary = self._resolve_binary_path(r["pid"])
                 odd = self._is_odd_location(binary)
+                location_unknown = binary is None
                 # A familiar name or install folder is chosen by the program, so
                 # it can lower the concern (info) but never hides the connection,
                 # and never overrides a temp/download location.
-                familiar = (not odd) and self._is_allowlisted_beacon(
+                familiar = (not odd) and (not location_unknown) and self._is_allowlisted_beacon(
                     r["process"], r["pid"], binary
                 )
                 hits.append(
@@ -588,6 +627,7 @@ class Module(ModuleBase):
                         "dest": r["dest"],
                         "binary": binary,
                         "odd_location": odd,
+                        "location_unknown": location_unknown,
                         "familiar": familiar,
                         "interval_seconds": _BEACON_GAP_SECONDS,
                     }
@@ -604,6 +644,7 @@ class Module(ModuleBase):
                 ["ps", "aux"], capture_output=True, text=True, timeout=10
             )
         except (subprocess.TimeoutExpired, OSError):
+            self.__dict__.setdefault("_not_read", set()).add("processes")
             return hits
 
         output = result.stdout or ""

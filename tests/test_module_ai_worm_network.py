@@ -212,7 +212,8 @@ def test_subprocess_timeout_handled():
     with patch("subprocess.run", side_effect=sp.TimeoutExpired("cmd", 5)):
         with patch.object(Path, "exists", return_value=False):
             result = mod.check(_make_profile())
-    assert not result.has_issues
+    # Nothing could be read: only a "couldn't check" note, never a clean bill.
+    assert [f.code for f in result.findings] == ["security.ai_worm_network.couldnt_check"]
 
 
 def test_emitted_codes_are_declared():
@@ -273,10 +274,39 @@ def test_beacon_familiar_name_in_tmp_is_not_hidden_by_allowlist():
     assert f[0].severity == Severity.WARNING
 
 
-def test_beacon_unknown_binary_location_is_not_treated_as_safe():
-    mod, hits = _beacon_hits([_rec("claude", 5, "5.78.101.158")], None)
-    assert hits[0]["odd_location"] is True
-    assert _beacon_findings(hits, mod)[0].severity == Severity.WARNING
+def test_beacon_unknown_binary_location_is_not_called_unusual():
+    # Real case on macOS: Claude Code was updated while an old session ran, so the old
+    # binary (versions/2.1.301) was deleted and proc_pidpath fails (errno 2). lsof names
+    # the process "2.1.301". An unreadable path is not evidence of an odd folder.
+    mod, hits = _beacon_hits([_rec("2.1.301", 3328, "160.79.104.10")], None)
+    assert hits[0]["odd_location"] is False
+    assert hits[0]["location_unknown"] is True
+    f = _beacon_findings(hits, mod)
+    assert len(f) == 1
+    assert f[0].severity == Severity.INFO
+    text = (f[0].title + f[0].description).lower()
+    assert "unusual folder" not in text
+    assert "unknown server" not in text
+    assert "regular intervals" not in text
+    assert "couldn't" in text or "could not" in text  # says the location couldn't be read
+    assert "2.1.301" in f[0].description
+
+
+def test_beacon_warning_does_not_claim_regular_intervals():
+    mod, hits = _beacon_hits([_rec("updater", 3, "5.78.101.158")], "/tmp/x/updater")
+    f = _beacon_findings(hits, mod)
+    assert f[0].severity == Severity.WARNING
+    assert "regular intervals" not in f[0].description
+    assert "again and again" not in f[0].description
+
+
+def test_connection_list_failure_is_reported_not_clean():
+    import subprocess as sp
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=sp.TimeoutExpired("lsof", 10)), \
+         patch.object(Path, "exists", return_value=False):
+        result = mod.check(_make_profile())
+    assert any(f.code.endswith("couldnt_check") for f in result.findings)
 
 
 def test_beacon_familiar_program_in_normal_place_is_listed_as_one_info():
