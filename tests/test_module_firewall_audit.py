@@ -66,7 +66,7 @@ def test_firewall_audit_disabled():
     )):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert result.findings[0].severity == Severity.CRITICAL
+    assert result.findings[0].severity == Severity.WARNING
     assert result.findings[0].data["check"] == "global_state"
 
 
@@ -77,7 +77,7 @@ def test_firewall_audit_stealth_disabled():
     )):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert result.findings[0].severity == Severity.WARNING
+    assert result.findings[0].severity == Severity.INFO
     assert result.findings[0].data["check"] == "stealth_mode"
 
 

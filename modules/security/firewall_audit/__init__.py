@@ -69,7 +69,7 @@ class Module(ModuleBase):
                         "What to do: Open System Settings > Network > Firewall and turn "
                         "it on."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     code="security.firewall_audit.global_state",
                     data={"check": "global_state"},
@@ -103,11 +103,12 @@ class Module(ModuleBase):
                         "Your Mac's 'stealth mode' is off. This means if other devices "
                         "on your network send a basic 'ping' request, your Mac replies, "
                         "letting them know it is online. It simply makes your Mac easier "
-                        "to find on a local network.\n\n"
+                        "to find on a local network. This is how macOS is set up out of the "
+                        "box.\n\n"
                         "What to do: Open System Settings > Network > Firewall, click "
                         "Options, and turn on 'Enable stealth mode'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.firewall_audit.stealth_mode",
                     data={"check": "stealth_mode"},
