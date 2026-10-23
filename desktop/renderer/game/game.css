@@ -148,6 +148,8 @@ button.district { display: grid; width: 100%; }
 .mission-row { display: flex; gap: 10px; align-items: center; width: 100%; padding: 10px 0; }
 /* a reclaimed mission: checked again and gone, nothing left to open */
 .mission-row.lit .mission-text { color: var(--lime); }
+/* No longer seen: neutral, never lit (only a re-check confirms a fix). */
+.mission-row.gone .mission-text { color: inherit; opacity: 0.8; }
 
 /* ---------- names the views use that the mockups spell differently ---------- */
 /* District statuses are hot | warn | clear | partial | fog | none; the mockups
@@ -258,6 +260,8 @@ code { font-family: var(--font-mono); font-size: 0.92em; background: rgba(0,229,
 .sig-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .sig.drill, .sig-panel.drill { border: 2px solid var(--lime); background-image: repeating-linear-gradient(45deg, rgba(198,255,0,0.08) 0 6px, transparent 6px 12px); }
 .badge.drill-stamp { color: var(--midnight); background: var(--lime); border-color: var(--lime); }
+/* Practice drills: their own panel under the real signals, never among them. */
+.panel.drills { margin-top: 12px; border-style: dashed; }
 .threat-board .threat { display: grid; gap: 6px; }
 .district.heat-hot { box-shadow: 0 0 22px rgba(255,45,155,0.35); }
 .district.heat-warn { box-shadow: 0 0 18px rgba(255,159,0,0.3); }

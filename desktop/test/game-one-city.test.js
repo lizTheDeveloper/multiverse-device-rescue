@@ -27,7 +27,8 @@ test('focus follows the worry, like the Reclaim City link', async () => {
 
 test('confirmed and reported are counted apart; yours is never counted', async () => {
   const { countConfirmedAndReported, rc } = await setup();
-  const progress = { version: 1, missions: { a: { status: 'reclaimed' }, b: { status: 'reclaimed' }, c: { status: 'yours' }, d: { status: 'open' } } };
+  // Reclaimed counts only with a re-check behind it (`confirmed`); e is merely gone from a later scan.
+  const progress = { version: 1, missions: { a: { status: 'reclaimed', confirmed: true }, b: { status: 'reclaimed', confirmed: true }, c: { status: 'yours' }, d: { status: 'open' }, e: { status: 'reclaimed' }, f: { status: 'reclaimed', confirmed: false } } };
   const rcState = { missions: { [FC]: { status: 'completed' }, 'gmail-recon-breach': { status: 'completed' }, 'x-later': { status: 'skipped' } } };
   const scanConfirmed = { version: 1, missions: { [FC]: { at: '2026-10-16T00:00:00Z' } } };
   assert.deepStrictEqual(countConfirmedAndReported({ rc, progress, rcState, scanConfirmed, doc: allMac }), { confirmed: 3, reported: 1 });

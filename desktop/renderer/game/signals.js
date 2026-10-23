@@ -7,7 +7,7 @@
 // find something, and nothing about them is scored. The connection watch's
 // per-app summaries are one signal (its clue lists each app: clues.js); its
 // other notes stay their own.
-import { findingIdentity, DISTRICTS, OUTSKIRTS } from './findings-to-city.js';
+import { findingIdentity, findingItems, DISTRICTS, OUTSKIRTS } from './findings-to-city.js';
 import { MONITORING_MODULES, WATCH_MODULE } from './ledger.js';
 
 const ORDER = { critical: 0, warning: 1, couldnt: 2, info: 3 };
@@ -65,12 +65,20 @@ export function buildSignals(city, deck, changedIds = null) {
   const byId = new Map();
   const add = (sig) => {
     const have = byId.get(sig.id);
-    if (have && ORDER[sig.severity] >= ORDER[have.severity]) { have.count += 1; return; }
+    // Every finding a signal stands for is kept (its panel lists each one, and
+    // its clues read them all: clues.js cluesForAll).
+    const merged = have ? [...(have.findings || []), ...(sig.findings || [])] : (sig.findings || []);
+    if (have && ORDER[sig.severity] >= ORDER[have.severity]) {
+      have.count += 1;
+      have.findings = merged;
+      have.items = findingItems(merged);
+      return;
+    }
     const rec = tags[sig.id];
     const fits = !!rec && (sig.kind === 'couldnt' ? rec.tag === 'noted' : REAL_TAGS.has(rec.tag));
     const changed = (!!rec && rec.fp !== sig.fp) || !!(changedIds && changedIds.has(sig.id));
     const tag = sig.marked ? 'mine' : (fits && rec.fp === sig.fp ? rec.tag : null);
-    const full = { ...sig, tag, changed: changed && !sig.marked };
+    const full = { ...sig, tag, changed: changed && !sig.marked, findings: merged, items: findingItems(merged) };
     if (have) {
       // The same identity at a higher severity: the worse one is what shows.
       full.count = have.count + 1;
@@ -89,20 +97,20 @@ export function buildSignals(city, deck, changedIds = null) {
       const f = m.primary || {};
       const stale = !!(f.data && f.data.mark_stale === true);
       add({ id: m.id, kind: 'real', severity: m.severity, title: m.title, description: m.description || '', districtId: d.id,
-        module: m.module, finding: f, missionId: m.id, fixable: !!m.fixable, marked: !!m.marked && !stale, stale, fp: fingerprint(f), count: 1 });
+        module: m.module, finding: f, findings: m.findings || [f], missionId: m.id, fixable: !!m.fixable, marked: !!m.marked && !stale, stale, fp: fingerprint(f), count: 1 });
     }
     for (const n of d.notes || []) {
       if (MONITORING_MODULES.has(n.module)) continue;
       if (n.module === WATCH_MODULE && n.code === WATCH_INCOMPLETE_CODE) watchGaps.push(n);
       if (n.module === WATCH_MODULE && n.code === WATCH_SUMMARY_CODE) { watchApps.push(n); watchDistrict = watchDistrict || d.id; continue; }
       add({ id: findingIdentity(n), kind: 'real', severity: 'info', title: n.title || 'Something the checkup noted',
-        description: n.description || '', districtId: d.id, module: n.module, finding: n, missionId: null, fixable: false,
+        description: n.description || '', districtId: d.id, module: n.module, finding: n, findings: [n], missionId: null, fixable: false,
         marked: false, stale: false, fp: fingerprint(n), count: 1 });
     }
     for (const g of d.fog || []) {
       if (MONITORING_MODULES.has(g.module)) continue;
       add({ id: `couldnt|${g.module}`, kind: 'couldnt', severity: 'couldnt', title: 'A check couldn’t run here',
-        description: String(g.reason == null ? '' : g.reason), districtId: d.id, module: g.module, finding: null,
+        description: String(g.reason == null ? '' : g.reason), districtId: d.id, module: g.module, finding: null, findings: [],
         missionId: null, fixable: false, marked: false, stale: false, fp: 'couldnt', count: 1 });
     }
   }
@@ -157,8 +165,13 @@ function openMonitoring(city) {
 
 // `held`: a city built from only the held monitoring findings (held.js), kept
 // in memory. They're never signals, but they're still open.
+// A district where any check couldn't run (fog, in the city or the held city)
+// is checked but never secured: part of it wasn't looked at.
 export function cityIntegrity(city, signals, held = null) {
   const openIn = new Set([...(signals || []).filter(isOpen), ...openMonitoring(city), ...openMonitoring(held)].map((x) => x.districtId));
+  for (const c of [city, held]) {
+    for (const d of (c && c.districts) || []) if (d.fog && d.fog.length) openIn.add(d.id);
+  }
   const checkedIds = new Set();
   const securedIds = new Set();
   for (const d of (city && city.districts) || []) {
@@ -166,7 +179,14 @@ export function cityIntegrity(city, signals, held = null) {
     checkedIds.add(d.id);
     if (!openIn.has(d.id)) securedIds.add(d.id);
   }
-  const checked = checkedIds.size;
+  // A district where nothing could run still counts against the reading once
+  // anything was checked: fog never reads as 100% or a clean sweep. With
+  // nothing checked at all there is no reading (null), never 0%.
+  const fogIds = new Set();
+  for (const c of [city, held]) {
+    for (const d of (c && c.districts) || []) if (d.fog && d.fog.length && !checkedIds.has(d.id)) fogIds.add(d.id);
+  }
+  const checked = checkedIds.size ? checkedIds.size + fogIds.size : 0;
   const secured = securedIds.size;
   return { percent: checked ? Math.round((secured / checked) * 100) : null, checked, secured, checkedIds, securedIds };
 }

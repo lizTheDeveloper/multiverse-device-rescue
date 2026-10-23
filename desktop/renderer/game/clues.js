@@ -3,6 +3,7 @@
 // made. Every place note and every "how to read this" line names a file in
 // this repo and a phrase from it; desktop/test/game-clues.test.js checks both.
 import { WATCH_GROUP_CODE, WATCH_SUMMARY_CODE } from './signals.js';
+import { MONTHS } from './findings-to-city.js';
 
 const LAUNCH = { source: 'guides/remediation/review_launch_persistence.md', quote: 'starts on every login' };
 const TEMP = { source: 'rescue/attribution.py', quote: 'a temporary folder any program can write to' };
@@ -105,11 +106,21 @@ export function pathOf(finding) {
   return null;
 }
 
+// The calendar date the scan recorded, in words ("1 October 2026"), never a
+// raw timestamp. It reads the date as written, so no time zone shifts it.
+export function plainDate(v) {
+  const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})/.exec(v) : null;
+  if (!m || Number.isNaN(Date.parse(v))) return null;
+  const month = MONTHS[Number(m[2]) - 1];
+  const day = Number(m[3]);
+  return month && day >= 1 && day <= 31 ? `${day} ${month} ${m[1]}` : null;
+}
+
 export function whenOf(finding) {
   const d = dataOf(finding);
   for (const k of DATE_KEYS) {
-    const v = d[k];
-    if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) && !Number.isNaN(Date.parse(v))) return v.slice(0, 10);
+    const v = plainDate(d[k]);
+    if (v) return v;
   }
   return null;
 }
@@ -124,6 +135,8 @@ function makerClue(entries) {
     lines.push(`${sub ? `${sub}: ` : ''}${name}, ${e.verified === true ? 'verified' : 'not verified'}${how}`);
     // The engine only says what a program is for when its signature proved which program it is.
     if (e.verified === true && typeof e.what === 'string' && e.what.trim()) lines.push(e.what.trim());
+    // Where it runs from, as the engine noted it (the list shows it too).
+    if (typeof e.location_note === 'string' && e.location_note.trim()) lines.push(e.location_note.trim());
   }
   const allVerified = entries.every((e) => e.verified === true);
   const reading = allVerified && entries.some((e) => e.how === 'Apple system file') ? READING.apple
@@ -234,6 +247,35 @@ export function cluesFor(finding) {
   return out;
 }
 
+// Clues for a signal that stands for several findings (a merged mission):
+// every finding's evidence, not only the first one's. Makers are read
+// together; other clues keep each distinct line. A place's reading is the
+// warier one when any of them has a note.
+export function cluesForAll(findings) {
+  const list = (Array.isArray(findings) ? findings : []).filter((x) => x && typeof x === 'object');
+  if (list.length <= 1) return cluesFor(list[0]);
+  const seen = new Set();
+  const makers = [];
+  for (const f of list) {
+    for (const e of Array.isArray(f.made_by) ? f.made_by : []) {
+      if (!e || typeof e !== 'object') continue;
+      const key = `${e.subject}|${e.name}|${e.verified}|${e.how}`;
+      if (!seen.has(key)) { seen.add(key); makers.push(e); }
+    }
+  }
+  const out = [];
+  const byKind = new Map();
+  for (const f of list) {
+    for (const c of cluesFor({ ...f, made_by: [] })) {
+      const have = byKind.get(c.kind);
+      if (!have) { const copy = { ...c, lines: [...c.lines] }; byKind.set(c.kind, copy); out.push(copy); continue; }
+      for (const l of c.lines) if (!have.lines.includes(l)) have.lines.push(l);
+      if (c.kind === 'where' && c.reading === READING.place) have.reading = READING.place;
+    }
+  }
+  return makers.length ? [makerClue(makers), ...out] : out;
+}
+
 export function drillClues(drill) {
   const c = (drill && drill.clues) || {};
   return cluesFor({ made_by: c.maker ? [c.maker] : [], data: { path: c.path || undefined, first_seen: c.when || undefined }, description: c.what || '' });
@@ -246,11 +288,11 @@ const VIEW_LINE = { critical: 'The checkup marked this critical', warning: 'The 
 const TAG_WORD = { mine: 'yours', threat: 'a threat', closer: 'worth a closer look' };
 
 function clueReason(sig) {
-  const f = sig.finding || {};
-  const mb = Array.isArray(f.made_by) ? f.made_by.filter((e) => e && typeof e === 'object') : [];
+  const all = Array.isArray(sig.findings) && sig.findings.length ? sig.findings : [sig.finding || {}];
+  const mb = all.flatMap((f) => (f && Array.isArray(f.made_by) ? f.made_by.filter((e) => e && typeof e === 'object') : []));
   if (sig.marked) return 'you told Reclaim City it’s yours';
   if (mb.some((e) => e.verified !== true)) return 'nobody has vouched for who made it';
-  const place = placeFor(pathOf(f));
+  const place = all.map((f) => placeFor(pathOf(f))).find((p) => p && p.risky) || placeFor(pathOf(sig.finding || {}));
   if (place && place.risky) return `it lives in ${place.short}`;
   if (mb.length) return 'its maker’s signature checked out, which says who made it, not that it’s safe';
   return '';

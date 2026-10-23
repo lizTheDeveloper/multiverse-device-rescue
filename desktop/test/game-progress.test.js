@@ -14,11 +14,19 @@ test('a new finding opens a mission', async () => {
   assert.strictEqual(progress.missions.a.module, 'm');
 });
 
-test('gone after a scan where its module ran: reclaimed', async () => {
-  const { reconcile, emptyProgress } = await load();
+test('gone after a full scan where its module ran: no longer seen, never reclaimed', async () => {
+  const { reconcile, emptyProgress, countReclaimed } = await load();
   let { progress } = reconcile(emptyProgress(), cityWith(mission('a')), new Set(['m']), NOW);
   ({ progress } = reconcile(progress, cityWith(), new Set(['m']), NOW));
-  assert.strictEqual(progress.missions.a.status, 'reclaimed');
+  assert.deepStrictEqual([progress.missions.a.status, progress.missions.a.confirmed], ['reclaimed', false]);
+  assert.strictEqual(countReclaimed(progress), 0);
+});
+
+test('gone after a re-check of its own module: reclaimed, confirmed', async () => {
+  const { reconcile, emptyProgress } = await load();
+  let { progress } = reconcile(emptyProgress(), cityWith(mission('a')), new Set(['m']), NOW);
+  ({ progress } = reconcile(progress, cityWith(), new Set(['m']), NOW, new Set(['m'])));
+  assert.deepStrictEqual([progress.missions.a.status, progress.missions.a.confirmed], ['reclaimed', true]);
 });
 
 test('gone because its module could not run: status kept, never credited', async () => {
@@ -30,7 +38,7 @@ test('gone because its module could not run: status kept, never credited', async
 
 test('reclaimed and back again: open, and reported as came back', async () => {
   const { reconcile } = await load();
-  const start = { version: 1, missions: { a: { status: 'reclaimed', module: 'm', updatedAt: NOW } } };
+  const start = { version: 1, missions: { a: { status: 'reclaimed', module: 'm', updatedAt: NOW, confirmed: true } } };
   const { progress, cameBack } = reconcile(start, cityWith(mission('a')), new Set(['m']), NOW);
   assert.strictEqual(progress.missions.a.status, 'open');
   assert.deepStrictEqual(cameBack, ['a']);
@@ -100,7 +108,7 @@ test('records keep the district and title, so a reclaimed mission can still be s
   const { reconcile, emptyProgress } = await load();
   let { progress } = reconcile(emptyProgress(), cityWith(mission('a', 'm', { districtId: 'gatehouse', title: 'A' })), new Set(['m']), NOW);
   assert.deepStrictEqual([progress.missions.a.districtId, progress.missions.a.title], ['gatehouse', 'A']);
-  ({ progress } = reconcile(progress, cityWith(), new Set(['m']), NOW));
+  ({ progress } = reconcile(progress, cityWith(), new Set(['m']), NOW, new Set(['m'])));
   assert.deepStrictEqual([progress.missions.a.status, progress.missions.a.districtId, progress.missions.a.title], ['reclaimed', 'gatehouse', 'A']);
 });
 

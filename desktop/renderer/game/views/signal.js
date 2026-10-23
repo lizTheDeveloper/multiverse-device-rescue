@@ -3,6 +3,7 @@
 // offered at all. Tags are game sorting only; a real change keeps its own OK.
 import { esc } from '../escape.js';
 import { SEV_BADGE, nextMoveHtml } from './deck.js';
+import { foundPanel } from './briefing.js';
 
 export const TAG_NOTE = 'Tags are game sorting only. They change nothing on your computer.';
 const TAG_BUTTONS = [['mine', 'MINE'], ['closer', 'LOOK CLOSER'], ['threat', 'THREAT']];
@@ -58,6 +59,7 @@ export function renderSignalPanel({ signal: sig, districtName = '', clues = [], 
     <div class="sig-head">${SEV_BADGE[sig.severity] || ''} <small>${esc(districtName)}</small></div>
     <h2 class="m-title" id="sig-title" tabindex="-1">${esc(sig.title)}</h2>
     ${notes}
+    ${!drill && Array.isArray(sig.items) && sig.items.length > 1 ? foundPanel(sig.items) : ''}
     <div class="label">CLUES</div>${clueHtml}
     <div class="label">YOUR CALL</div>${call}
     <p class="intel faint">${esc(drill ? 'Practice only. A drill never touches your computer.' : TAG_NOTE)}</p>

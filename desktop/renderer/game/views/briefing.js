@@ -1,5 +1,10 @@
 import { esc } from '../escape.js';
 import { SCOUT } from '../scout-lines.js';
+import { findingItems } from '../findings-to-city.js';
+
+export function foundPanel(items) {
+  return `<div class="panel"><div class="label">${items.length} FOUND</div><ul class="notes">${items.map((it) => `<li>${esc(it.title)}${it.detail ? `<small> ${esc(it.detail)}</small>` : ''}</li>`).join('')}</ul></div>`;
+}
 
 // `note` (held.js briefingNote) is what the list says about removing it:
 // in 'standard' the one line with the full note behind it, which the engine's
@@ -11,8 +16,8 @@ export function renderBriefing({ mission: m, status, controlsHtml, scout, busy, 
   const steps = m.steps.map((s) => `
       <li class="step"><span class="step-n">${esc(s.number)}</span>
         <span class="step-t">${esc(s.title)}${s.body ? `<small>${esc(s.body)}</small>` : ''}</span></li>`).join('');
-  const also = m.findings.length > 1
-    ? `<div class="panel"><div class="label">ALSO REPORTED AS</div><ul class="notes">${m.findings.slice(1).map((f) => `<li>${esc(f.title)}</li>`).join('')}</ul></div>` : '';
+  // Every finding this mission stands for, each with what sets it apart (findings-to-city.js findingItems).
+  const also = m.findings.length > 1 ? foundPanel(m.items || findingItems(m.findings)) : '';
   const safety = note && note.html ? `<div class="panel safety">${note.html}</div>`
     : wantsSafety && m.safetyNote ? `<div class="panel safety" role="note">${esc(m.safetyNote)}</div>` : '';
   const actions = held ? '' : busy
@@ -24,7 +29,7 @@ export function renderBriefing({ mission: m, status, controlsHtml, scout, busy, 
   return `
   <section class="brief">
     <div class="brief-main">
-      <div class="crumbs"><button type="button" data-go="district:${esc(m.districtId)}">Back</button> / <b>${m.severity === 'critical' ? 'CRITICAL' : 'WARNING'}</b>${status === 'later' ? ' · saved for later' : ''}</div>
+      <div class="crumbs"><button type="button" data-go="district:${esc(m.districtId)}">Back</button> / <b>${m.severity === 'critical' ? 'CRITICAL' : m.severity === 'info' ? 'NOTE' : 'WARNING'}</b>${status === 'later' ? ' · saved for later' : ''}</div>
       <h2 class="m-title"><span>${esc(m.title)}</span></h2>
       <div class="panel"><div class="label">WHAT IT IS</div><p class="intel">${esc(held ? note.description : m.description)}</p></div>
       ${learned ? `<p class="from"><button type="button" class="link" data-go="lesson:${esc(learned.id)}">You learned about this in the Training Grounds: ${esc(learned.title)} →</button></p>` : ''}
