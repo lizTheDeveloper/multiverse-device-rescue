@@ -44,7 +44,9 @@ def _fake_run_healthy():
 
         if "pmset" in cmd_str and "therm" in cmd_str:
             return _make_subprocess_result(
-                "Thermal state: Normal\n"
+                "Note: No thermal warning level has been recorded\n"
+                "Note: No performance warning level has been recorded\n"
+                "Note: No CPU power status has been recorded\n"
             )
         elif "hw.cpufrequency" in cmd_str and "max" in cmd_str:
             # 3.2 GHz max
@@ -70,7 +72,7 @@ def _fake_run_throttling():
 
         if "pmset" in cmd_str and "therm" in cmd_str:
             return _make_subprocess_result(
-                "Thermal state: Throttled\n"
+                "CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 8\nCPU_Speed_Limit \t= 70\n"
             )
         elif "hw.cpufrequency" in cmd_str and "max" in cmd_str:
             # 3.2 GHz max
@@ -96,7 +98,7 @@ def _fake_run_critical_throttling():
 
         if "pmset" in cmd_str and "therm" in cmd_str:
             return _make_subprocess_result(
-                "Thermal state: Critical\n"
+                "CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 8\nCPU_Speed_Limit \t= 30\n"
             )
         elif "hw.cpufrequency" in cmd_str and "max" in cmd_str:
             # 3.2 GHz max
@@ -122,7 +124,9 @@ def _fake_run_reduced_frequency():
 
         if "pmset" in cmd_str and "therm" in cmd_str:
             return _make_subprocess_result(
-                "Thermal state: Normal\n"
+                "Note: No thermal warning level has been recorded\n"
+                "Note: No performance warning level has been recorded\n"
+                "Note: No CPU power status has been recorded\n"
             )
         elif "hw.cpufrequency" in cmd_str and "max" in cmd_str:
             # 3.2 GHz max
@@ -249,3 +253,56 @@ def test_thermal_throttle_report():
         check = mod.check(_make_profile())
         report = mod.report(check)
     assert "thermal_throttle" in report
+
+
+def _run_with_therm(text, returncode=0):
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "pmset" in cmd_str and "therm" in cmd_str:
+            return _make_subprocess_result(text, returncode=returncode)
+        # Apple Silicon: sysctl has no hw.cpufrequency
+        return _make_subprocess_result("", returncode=1)
+    return fake_run
+
+
+# Real `pmset -g therm` on macOS 26 when nothing has been recorded.
+_REAL_NORMAL = (
+    "Note: No thermal warning level has been recorded\n"
+    "Note: No performance warning level has been recorded\n"
+    "Note: No CPU power status has been recorded\n"
+)
+
+
+def test_apple_silicon_with_no_thermal_record_reports_a_normal_status():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with_therm(_REAL_NORMAL)):
+        result = mod.check(_make_profile())
+    states = [f for f in result.findings if f.data.get("check") == "thermal_info"]
+    assert len(states) == 1
+    assert states[0].data["thermal_state"] == "Normal"
+    assert states[0].severity == Severity.INFO
+    assert "None" not in states[0].description and "unknown" not in states[0].description.lower()
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_cpu_speed_limit_below_100_is_throttling():
+    mod = _get_module()
+    text = "CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 8\nCPU_Speed_Limit \t= 70\n"
+    with patch("subprocess.run", side_effect=_run_with_therm(text)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "thermal_throttling_active" for f in result.findings)
+
+
+def test_unrecognised_pmset_output_is_not_assumed_normal():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with_therm("something new\n")):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.data.get("check") == "thermal_info"]
+    assert any(f.data.get("check") == "couldnt_check" for f in result.findings)
+
+
+def test_failed_pmset_is_couldnt_check_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with_therm("", returncode=1)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "couldnt_check" for f in result.findings)
