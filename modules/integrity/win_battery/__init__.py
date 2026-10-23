@@ -31,13 +31,23 @@ class Module(ModuleBase):
         # Get battery info from WMI
         battery_info = self._get_battery_info()
 
+        if battery_info is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not answer when asked about the battery, so the "
+                    "battery was not checked."
+                ),
+            )
+
         # Check if battery is installed
         if not battery_info:
             findings.append(
                 Finding(
                     title="No battery detected",
                     description=(
-                        "This device does not have a battery (e.g., a desktop PC). "
+                        "Windows reports no battery in this device (for example a desktop PC). "
                         "Battery health checks do not apply."
                     ),
                     severity=Severity.INFO,
@@ -50,11 +60,12 @@ class Module(ModuleBase):
         # Check battery capacity percentage
         design_capacity = battery_info.get("design_capacity")
         full_charge_capacity = battery_info.get("full_charge_capacity")
+        capacity_percent = None
 
         if design_capacity and full_charge_capacity and design_capacity > 0:
             capacity_percent = (full_charge_capacity / design_capacity) * 100
 
-            # Flag CRITICAL if capacity is below 50%
+            # Flag if capacity is below 50%
             if capacity_percent < 50:
                 findings.append(
                     Finding(
@@ -69,7 +80,7 @@ class Module(ModuleBase):
                             "What to do: Consider having the battery replaced by a professional "
                             "to restore your battery life."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={
                             "check": "capacity_critical",
@@ -79,7 +90,7 @@ class Module(ModuleBase):
                         },
                     )
                 )
-            # Flag WARNING if capacity is below 80%
+            # Report ageing below 80% (batteries wear out; this is normal)
             elif capacity_percent < 80:
                 findings.append(
                     Finding(
@@ -91,7 +102,7 @@ class Module(ModuleBase):
                             "What to do: Nothing right now. Keep an eye on it, but no "
                             "action is needed unless it drops below 50%."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "capacity_warning",
@@ -102,46 +113,35 @@ class Module(ModuleBase):
                     )
                 )
 
-        # Check battery status
+        # Current state (charging, on AC, low...). Every status value is a normal
+        # state of a working battery, so it is reported, not flagged.
         battery_status = battery_info.get("battery_status")
-        if battery_status is not None and battery_status not in (1, 2):
-            # Status 1 = Discharging, 2 = AC power
-            # Other values indicate charging issues
-            findings.append(
-                Finding(
-                    title="Your battery is not charging as expected",
-                    description=(
-                        f"Your battery status is currently {_get_battery_status_text(battery_status)}. "
-                        "This usually means the power adapter is not connected properly "
-                        "or the battery needs attention.\n\n"
-                        "What to do: Unplug and replug your power adapter to ensure it "
-                        "is secure. If it still does not charge, try restarting your "
-                        "computer."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "check": "battery_status",
-                        "battery_status": battery_status,
-                        "status_text": _get_battery_status_text(battery_status),
-                    },
-                )
-            )
+        status_text = (
+            _get_battery_status_text(battery_status) if battery_status is not None else None
+        )
 
-        # Add informational finding if battery is healthy
-        if not findings:
+        if not any(f.severity != Severity.INFO for f in findings) and not findings:
+            if capacity_percent is not None:
+                summary = (
+                    f"Battery can hold {min(capacity_percent, 100):.1f}% of its design capacity."
+                )
+            else:
+                summary = (
+                    "Windows does not report this battery's wear (design vs. current "
+                    "capacity), so how much it has aged was not checked."
+                )
+            if status_text:
+                summary += f" Current state: {status_text}."
             findings.append(
                 Finding(
-                    title="Battery healthy",
-                    description=(
-                        f"Battery is in good condition. "
-                        f"Current capacity: {capacity_percent:.1f}% of design capacity."
-                    ),
+                    title="Battery present, no problems reported",
+                    description=summary,
                     severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "battery_healthy",
                         "capacity_percent": capacity_percent,
+                        "status_text": status_text,
                     },
                 )
             )
@@ -168,7 +168,7 @@ class Module(ModuleBase):
                 )
 
             elif check == "capacity_critical":
-                capacity = finding.data.get("capacity_percent")
+                capacity = finding.data.get("capacity_percent") or 0
                 actions.append(
                     Action(
                         title="Battery replacement recommended",
@@ -184,7 +184,7 @@ class Module(ModuleBase):
                 )
 
             elif check == "capacity_warning":
-                capacity = finding.data.get("capacity_percent")
+                capacity = finding.data.get("capacity_percent") or 0
                 actions.append(
                     Action(
                         title="Battery capacity degradation guidance",
@@ -230,61 +230,102 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_battery_info(self) -> Optional[dict]:
-        """Get battery information from WMI."""
+        """Battery details, {} when there is no battery, None when Windows couldn't be asked.
+
+        Win32_Battery rarely fills DesignCapacity / FullChargeCapacity, so the
+        real figures come from the root\\wmi BatteryStaticData and
+        BatteryFullChargedCapacity classes when they can be read.
+        """
+        status_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Battery | "
+            "ForEach-Object { [pscustomobject]@{ BatteryStatus = $_.BatteryStatus; "
+            "DesignCapacity = $_.DesignCapacity; FullChargeCapacity = $_.FullChargeCapacity; "
+            "EstimatedChargeRemaining = $_.EstimatedChargeRemaining } })"
+        )
         try:
-            # PowerShell command to get battery info in JSON format
-            ps_cmd = (
-                "Get-WmiObject Win32_Battery | Select-Object BatteryStatus, "
-                "DesignCapacity, FullChargeCapacity, EstimatedChargeRemaining | "
-                "ConvertTo-Json"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-Command", status_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_battery_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        info = _parse_battery_info(result.stdout)
+        if not info:
+            return info  # None (unparseable) or {} (no battery)
+
+        if not (info.get("design_capacity") and info.get("full_charge_capacity")):
+            wmi_cmd = (
+                "$ErrorActionPreference = 'Stop'; "
+                "$d = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Select-Object -First 1); "
+                "$f = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity | Select-Object -First 1); "
+                "ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ "
+                "Design = $d[0].DesignedCapacity; Full = $f[0].FullChargedCapacity })"
+            )
+            try:
+                r2 = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", wmi_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                )
+                if r2.returncode == 0 and r2.stdout.strip():
+                    data = json.loads(r2.stdout)
+                    design, full = data.get("Design"), data.get("Full")
+                    if isinstance(design, (int, float)) and isinstance(full, (int, float)) and design > 0 and full > 0:
+                        info["design_capacity"] = design
+                        info["full_charge_capacity"] = full
+            except (OSError, subprocess.SubprocessError, TimeoutError, json.JSONDecodeError, AttributeError):
+                pass
+        return info
 
 
 def _parse_battery_info(json_output: str) -> Optional[dict]:
-    """Parse PowerShell JSON output from Get-WmiObject Win32_Battery."""
+    """Parse the Win32_Battery JSON. {} for "[]" (no battery); None if unreadable."""
     if not json_output.strip():
         return None
 
     try:
         data = json.loads(json_output)
-        # Handle both single object and array
         if isinstance(data, list):
             if not data:
-                return None
+                return {}
             data = data[0]
+        if not isinstance(data, dict):
+            return None
 
-        # Extract battery info
-        info = {
+        def _num(v):
+            return v if isinstance(v, (int, float)) and v > 0 else None
+
+        return {
             "battery_status": data.get("BatteryStatus"),
-            "design_capacity": data.get("DesignCapacity"),
-            "full_charge_capacity": data.get("FullChargeCapacity"),
+            "design_capacity": _num(data.get("DesignCapacity")),
+            "full_charge_capacity": _num(data.get("FullChargeCapacity")),
             "estimated_charge": data.get("EstimatedChargeRemaining"),
         }
-
-        return info if any(info.values()) else None
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         return None
 
 
 def _get_battery_status_text(status_code: int) -> str:
-    """Convert battery status code to human-readable text."""
+    """Convert a Win32_Battery BatteryStatus code to text (values from Microsoft's docs)."""
     status_map = {
-        1: "Discharging",
-        2: "AC Power",
-        3: "Charging",
-        4: "Charging (High)",
-        5: "Charging (Low)",
+        1: "discharging",
+        2: "on AC power",
+        3: "fully charged",
+        4: "low",
+        5: "critically low",
+        6: "charging",
+        7: "charging (high)",
+        8: "charging (low)",
+        9: "charging (critical)",
+        10: "state not reported",
+        11: "partially charged",
     }
-    return status_map.get(status_code, f"Unknown ({status_code})")
+    return status_map.get(status_code, "state not reported")

@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -11,10 +12,10 @@ from rescue.registry import discover_modules
 def _make_profile():
     return SystemProfile(
         platform=Platform.WIN32,
-        os_name="Windows",
-        os_version="11",
-        architecture="x86_64",
-        cpu_model="Intel Core i7",
+        os_name="Windows 11",
+        os_version="10.0.22621",
+        architecture="AMD64",
+        cpu_model="Intel(R) Core(TM) i7-9700K",
         cpu_cores=8,
         ram_bytes=16 * 1024**3,
     )
@@ -26,162 +27,51 @@ def _get_module():
     return next(m for m in modules if m.name == "win_battery")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+def _res(stdout="", returncode=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = ""
+    r.returncode = returncode
+    return r
 
 
-def _powershell_battery_healthy():
-    """Battery at 85% capacity, AC power."""
-    return """[
-  {
-    "BatteryStatus": 2,
-    "DesignCapacity": 52000,
-    "FullChargeCapacity": 44200,
-    "EstimatedChargeRemaining": 44200
-  }
-]"""
+def _win32_battery(status=2, design=None, full=None, charge=80):
+    """What the module's Win32_Battery query prints. Design/Full capacity are normally
+    null on real machines (Microsoft docs: 0 / not supported)."""
+    return json.dumps([{
+        "BatteryStatus": status, "DesignCapacity": design, "FullChargeCapacity": full,
+        "EstimatedChargeRemaining": charge,
+    }])
 
 
-def _powershell_battery_degraded():
-    """Battery at 70% capacity, discharging."""
-    return """[
-  {
-    "BatteryStatus": 1,
-    "DesignCapacity": 52000,
-    "FullChargeCapacity": 36400,
-    "EstimatedChargeRemaining": 18200
-  }
-]"""
+def _wmi_caps(design, full):
+    """root/wmi BatteryStaticData.DesignedCapacity / BatteryFullChargedCapacity (mWh)."""
+    return json.dumps({"Design": design, "Full": full})
 
 
-def _powershell_battery_critical():
-    """Battery at 40% capacity, discharging."""
-    return """[
-  {
-    "BatteryStatus": 1,
-    "DesignCapacity": 52000,
-    "FullChargeCapacity": 20800,
-    "EstimatedChargeRemaining": 10400
-  }
-]"""
+def _fake_run(battery, caps=None, battery_rc=0, caps_rc=0):
+    def fake(cmd, **kwargs):
+        c = cmd[-1]
+        if "Win32_Battery" in c:
+            return _res(battery, battery_rc)
+        if "BatteryStaticData" in c:
+            if caps is None:
+                return _res("", 1)
+            return _res(caps, caps_rc)
+        raise AssertionError(f"unexpected {cmd}")
+    return fake
 
 
-def _powershell_battery_charging():
-    """Battery charging, status = 3."""
-    return """[
-  {
-    "BatteryStatus": 3,
-    "DesignCapacity": 52000,
-    "FullChargeCapacity": 44200,
-    "EstimatedChargeRemaining": 22100
-  }
-]"""
+def _check(*a, **kw):
+    with patch("subprocess.run", side_effect=_fake_run(*a, **kw)):
+        return _get_module().check(_make_profile())
 
 
-def _powershell_battery_charging_low():
-    """Battery charging (low), status = 5."""
-    return """[
-  {
-    "BatteryStatus": 5,
-    "DesignCapacity": 52000,
-    "FullChargeCapacity": 44200,
-    "EstimatedChargeRemaining": 8840
-  }
-]"""
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
 
 
-def _powershell_no_battery():
-    """No battery installed."""
-    return ""
-
-
-def _powershell_single_battery_healthy():
-    """Single battery object (not array)."""
-    return """{
-  "BatteryStatus": 2,
-  "DesignCapacity": 52000,
-  "FullChargeCapacity": 44200,
-  "EstimatedChargeRemaining": 44200
-}"""
-
-
-def _fake_run_healthy():
-    """PowerShell returns healthy battery."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_battery_healthy())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_degraded():
-    """PowerShell returns degraded battery."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_battery_degraded())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_critical():
-    """PowerShell returns battery at critical capacity."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_battery_critical())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_charging():
-    """PowerShell returns battery charging."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_battery_charging())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_charging_low():
-    """PowerShell returns battery charging (low)."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_battery_charging_low())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_no_battery():
-    """PowerShell returns no battery."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_no_battery())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_single_battery_healthy():
-    """PowerShell returns single battery object."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(_powershell_single_battery_healthy())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_powershell_error():
-    """PowerShell command fails."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "powershell" in cmd:
-            return _make_subprocess_result(stderr="Error", returncode=1)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def test_win_battery_discovered():
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_battery"
     assert mod.category == "integrity"
@@ -189,146 +79,87 @@ def test_win_battery_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_battery_healthy():
-    """Battery at 85% capacity - no issues."""
+def test_real_world_null_capacities_do_not_crash_and_are_not_invented():
+    # Status 2 (on AC) with no capacity data: used to raise UnboundLocalError
+    result = _check(_win32_battery(status=2))
+    assert _checks(result) == ["battery_healthy"]
+    f = result.findings[0]
+    assert "does not report" in f.description
+    assert "%" not in f.description
+
+
+def test_fully_charged_and_charging_are_not_problems():
+    for status, word in ((3, "fully charged"), (6, "charging"), (7, "charging (high)"), (11, "partially charged")):
+        result = _check(_win32_battery(status=status))
+        assert [f.severity for f in result.findings] == [Severity.INFO]
+        assert word in result.findings[0].description
+        assert "not charging" not in " ".join(f.title.lower() for f in result.findings)
+
+
+def test_capacity_from_wmi_when_win32_battery_has_none():
+    result = _check(_win32_battery(), caps=_wmi_caps(52000, 44200))
+    f = result.findings[0]
+    assert f.data["check"] == "battery_healthy"
+    assert abs(f.data["capacity_percent"] - 85.0) < 0.2
+
+
+def test_aging_battery_is_informational():
+    result = _check(_win32_battery(), caps=_wmi_caps(52000, 36400))
+    f = next(f for f in result.findings if f.data["check"] == "capacity_warning")
+    assert f.severity == Severity.INFO
+
+
+def test_very_worn_battery_is_warning_not_critical():
+    result = _check(_win32_battery(), caps=_wmi_caps(52000, 20800))
+    f = next(f for f in result.findings if f.data["check"] == "capacity_critical")
+    assert f.severity == Severity.WARNING
+
+
+def test_win32_battery_capacities_used_when_present():
+    result = _check(_win32_battery(design=52000, full=20800))
+    assert "capacity_critical" in _checks(result)
+
+
+def test_new_battery_over_100_percent_is_shown_as_100():
+    result = _check(_win32_battery(), caps=_wmi_caps(50000, 52000))
+    assert "100.0%" in result.findings[0].description
+
+
+def test_no_battery_only_when_windows_says_so():
+    result = _check("[]")
+    assert _checks(result) == ["no_battery"]
+
+
+def test_failed_query_is_not_a_desktop_pc():
+    result = _check("", battery_rc=1)
+    assert result.supported is False
+    assert "no_battery" not in _checks(result)
+
+
+def test_empty_output_is_not_a_desktop_pc():
+    result = _check("")
+    assert result.supported is False
+
+
+def test_subprocess_error_is_unsupported():
+    def boom(cmd, **kw):
+        raise OSError("x")
+
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert result.supported is False
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        result = mod.check(_make_profile())
-    # Should have INFO finding (healthy status)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    assert any("healthy" in f.title.lower() for f in result.findings)
-
-
-def test_win_battery_degraded():
-    """Battery at 70% capacity - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_degraded()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have warning about degraded capacity
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("less charge" in f.title.lower() or "aging" in f.title.lower() for f in warning_findings)
-
-
-def test_win_battery_critical():
-    """Battery at 40% capacity - CRITICAL."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_critical()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have critical finding
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    assert "40" in critical_findings[0].description
-
-
-def test_win_battery_charging():
-    """Battery charging (normal) - no issues."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_charging()):
-        result = mod.check(_make_profile())
-    # Charging status (3) is normal, so should show battery health
-    assert len(result.findings) > 0
-
-
-def test_win_battery_charging_low():
-    """Battery charging (low), status = 5 - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_charging_low()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have warning about charging issue
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-
-
-def test_win_battery_no_battery():
-    """No battery detected (desktop PC) - INFO."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_battery()):
-        result = mod.check(_make_profile())
-    # Should have INFO finding about no battery
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    assert any("no battery" in f.title.lower() for f in result.findings)
-
-
-def test_win_battery_single_battery_object():
-    """Single battery object (not array)."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_single_battery_healthy()):
-        result = mod.check(_make_profile())
-    # Should have INFO finding (healthy status)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-
-
-def test_win_battery_powershell_error():
-    """PowerShell command fails."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
-        result = mod.check(_make_profile())
-    # Should have INFO finding about no battery (when WMI fails)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    assert any("no battery" in f.title.lower() for f in result.findings)
-
-
-def test_win_battery_fix_healthy():
-    """Fix action for healthy battery."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_battery_fix_degraded():
-    """Fix action for degraded battery."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_degraded()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_battery_fix_critical():
-    """Fix action for critical battery."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_critical()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE and mention replacement
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_battery_capacity_parsing():
-    """Battery capacity is correctly parsed and displayed."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_degraded()):
-        result = mod.check(_make_profile())
-    # Should have capacity percentage in findings
-    finding_descriptions = [f.description for f in result.findings]
-    assert any("70" in s for s in finding_descriptions)
-
-
-def test_win_battery_multiple_checks():
-    """Running check multiple times produces consistent results."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        result1 = mod.check(_make_profile())
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        result2 = mod.check(_make_profile())
-    # Results should be the same
-    assert len(result1.findings) == len(result2.findings)
-    if result1.findings and result2.findings:
-        assert result1.findings[0].severity == result2.findings[0].severity
+    for args, kw in (
+        ((_win32_battery(),), {}),
+        ((_win32_battery(),), {"caps": _wmi_caps(52000, 20800)}),
+        ((_win32_battery(),), {"caps": _wmi_caps(52000, 36400)}),
+        (("[]",), {}),
+    ):
+        with patch("subprocess.run", side_effect=_fake_run(*args, **kw)):
+            check = mod.check(_make_profile())
+            fix = mod.fix(check, Mode.AUTO)
+        assert len(fix.actions) > 0
+        assert all(a.risk_level == RiskLevel.SAFE and a.success for a in fix.actions)
