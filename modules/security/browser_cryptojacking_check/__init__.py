@@ -33,6 +33,8 @@ _IOC_LOADER_KEY = "rescue_cryptojacking_iocs_loader"
 
 # Bounds on read-only filesystem work.
 _MAX_EXTENSIONS_PER_BROWSER = 300
+_MAX_VERSION_DIRS_PER_BROWSER = 2000
+_MAX_PROFILES = 100
 _MAX_FILES_PER_EXTENSION = 40
 _MAX_READ_BYTES = 512 * 1024
 # JSON config files are parsed whole rather than sampled, so they get their own
@@ -103,6 +105,7 @@ class Module(ModuleBase):
     category = "security"
     platforms = [Platform.DARWIN, Platform.WIN32, Platform.LINUX]
     risk_level = RiskLevel.SAFE
+    emits_codes = ["security.browser_cryptojacking_check.couldnt_check"]
     priority = 65
     depends_on = []
     estimated_duration = "20s"
@@ -211,8 +214,24 @@ class Module(ModuleBase):
             base = Path(root).expanduser()
             browser = base.name
             scanned = 0
-            for version_dir in _extension_version_dirs(base):
-                if scanned >= _MAX_EXTENSIONS_PER_BROWSER:
+            version_dirs = _extension_version_dirs(base)
+            if len(version_dirs) > _MAX_VERSION_DIRS_PER_BROWSER:
+                findings.append(
+                    Finding(
+                        title=f"Not every {browser} extension was checked",
+                        description=(
+                            f"{browser} has more extensions installed than this "
+                            f"check reads ({_MAX_VERSION_DIRS_PER_BROWSER}), so "
+                            "the rest were not looked at."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="security.browser_cryptojacking_check.couldnt_check",
+                        data={"check": "couldnt_check", "browser": browser},
+                    )
+                )
+            for version_dir in version_dirs:
+                if scanned >= _MAX_VERSION_DIRS_PER_BROWSER:
                     break
                 scanned += 1
                 finding = self._inspect_extension_dir(version_dir, browser)
@@ -324,7 +343,7 @@ class Module(ModuleBase):
             base = Path(root).expanduser()
             if not _is_dir(base):
                 continue
-            for profile_dir in _bounded_dirs(base, 20):
+            for profile_dir in _profile_dirs(base):
                 prefs = _read_json(profile_dir / "Preferences")
                 if not prefs:
                     continue
@@ -490,10 +509,31 @@ def _bounded_dirs(base: Path, limit: int) -> list[Path]:
         return []
 
 
+def _profile_dirs(base: Path) -> list[Path]:
+    """Chromium profile folders under a browser root.
+
+    The root also holds dozens of non-profile folders (BrowserMetrics,
+    Crashpad, caches, ...). A profile is a folder with a Preferences file or
+    an Extensions folder; "Default", "Profile 1", "Profile 2"... all qualify.
+    """
+    profiles: list[Path] = []
+    try:
+        if not base.is_dir():
+            return []
+        for path in sorted(base.iterdir()):
+            if not _is_dir(path):
+                continue
+            if (path / "Preferences").is_file() or (path / "Extensions").is_dir():
+                profiles.append(path)
+    except OSError:
+        return profiles
+    return profiles[:_MAX_PROFILES]
+
+
 def _extension_version_dirs(base: Path) -> list[Path]:
     """Return <profile>/Extensions/<id>/<version> directories under a browser root."""
     version_dirs: list[Path] = []
-    for profile_dir in _bounded_dirs(base, 20):
+    for profile_dir in _profile_dirs(base):
         extensions_dir = profile_dir / "Extensions"
         for extension_dir in _bounded_dirs(extensions_dir, _MAX_EXTENSIONS_PER_BROWSER):
             version_dirs.extend(_bounded_dirs(extension_dir, 5))

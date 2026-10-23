@@ -197,3 +197,28 @@ def test_missing_browser_directories_do_not_raise():
     result = _check(mod, chromium_root=Path("/does/not/exist"))
     assert result.error is None
     assert not result.has_issues
+
+
+def test_every_chrome_profile_is_scanned_not_the_first_twenty_folders(tmp_path):
+    # Real Chrome roots hold 20+ non-profile folders (BrowserMetrics, Crashpad,
+    # GrShaderCache, ...) that sort before "Profile N"; each profile has a
+    # Preferences file. The old code read the first 20 sorted folders only.
+    mod = _get_module()
+    for i in range(30):
+        (tmp_path / f"Cache{i:02d}").mkdir()
+    (tmp_path / "Default").mkdir()
+    (tmp_path / "Default" / "Preferences").write_text("{}")
+    other = tmp_path / "Profile 7"
+    ext = other / "Extensions" / ("c" * 32) / "1.0_0"
+    ext.mkdir(parents=True)
+    (other / "Preferences").write_text(
+        json.dumps({"session": {"startup_urls": ["https://coinhive.com/x"]}})
+    )
+    (ext / "manifest.json").write_text(json.dumps({"name": "Helper", "version": "1"}))
+    (ext / "background.js").write_text("var s='https://coinhive.com/lib/coinhive.min.js';")
+
+    result = _check(mod, chromium_root=tmp_path)
+
+    checks = {f.data["check"] for f in result.findings}
+    assert "mining_extension" in checks
+    assert "mining_startup_page" in checks
