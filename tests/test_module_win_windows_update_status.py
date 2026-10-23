@@ -1,11 +1,11 @@
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-from datetime import datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
+from rescue.models import Mode, Platform, RiskLevel, Severity, SystemProfile
 from rescue.registry import discover_modules
 
 
@@ -27,293 +27,96 @@ def _get_module():
     return next(m for m in modules if m.name == "win_windows_update_status")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+def _res(stdout="", stderr="", returncode=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = stderr
+    r.returncode = returncode
+    return r
 
 
-# ===== Mock data generators =====
+# Real `sc query` / `sc qc` output (Microsoft docs: sc query, sc qc).
+def _sc_query(state):
+    names = {1: "STOPPED", 4: "RUNNING"}
+    return (
+        "\r\nSERVICE_NAME: wuauserv\r\n"
+        "        TYPE               : 20  WIN32_SHARE_PROCESS\r\n"
+        f"        STATE              : {state}  {names[state]}\r\n"
+        "                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)\r\n"
+        "        WIN32_EXIT_CODE    : 0  (0x0)\r\n"
+    )
 
 
-def _sc_query_service_running():
-    """sc query wuauserv output for running service."""
-    return """SERVICE_NAME: wuauserv
-DISPLAY_NAME: Windows Update
-        TYPE               : 20  WIN32_SHARE_PROCESS
-        STATE              : 4  RUNNING
-        WIN32_EXIT_CODE    : 0  (0x0)
-        SERVICE_EXIT_CODE  : 0  (0x0)
-        CHECKPOINT         : 0x0
-        WAIT_HINT          : 0x0"""
+def _sc_qc(start):
+    names = {2: "AUTO_START", 3: "DEMAND_START", 4: "DISABLED"}
+    return (
+        "[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: wuauserv\r\n"
+        "        TYPE               : 20  WIN32_SHARE_PROCESS\r\n"
+        f"        START_TYPE         : {start}   {names[start]}\r\n"
+        "        ERROR_CONTROL      : 1   NORMAL\r\n"
+        "        BINARY_PATH_NAME   : C:\\Windows\\system32\\svchost.exe -k netsvcs -p\r\n"
+        "        DISPLAY_NAME       : Windows Update\r\n"
+    )
 
 
-def _sc_query_service_stopped():
-    """sc query wuauserv output for stopped service."""
-    return """SERVICE_NAME: wuauserv
-DISPLAY_NAME: Windows Update
-        TYPE               : 20  WIN32_SHARE_PROCESS
-        STATE              : 1  STOPPED
-        WIN32_EXIT_CODE    : 0  (0x0)
-        SERVICE_EXIT_CODE  : 0  (0x0)
-        CHECKPOINT         : 0x0
-        WAIT_HINT          : 0x0"""
+def _days_ago(n):
+    return (datetime.now() - timedelta(days=n)).strftime("%Y-%m-%d") + "\r\n"
 
 
-def _sc_query_service_disabled():
-    """sc query wuauserv output for disabled service."""
-    return """SERVICE_NAME: wuauserv
-DISPLAY_NAME: Windows Update
-        TYPE               : 20  WIN32_SHARE_PROCESS
-        STATE              : 1  STOPPED
-        WIN32_EXIT_CODE    : 0  (0x0)
-        SERVICE_EXIT_CODE  : 0  (0x0)
-        CHECKPOINT         : 0x0
-        WAIT_HINT          : 0x0
-        START_TYPE         : 4  DISABLED"""
-
-
-def _ps_last_update_recent():
-    """PowerShell Get-HotFix output: recent update.
-
-    Computed relative to now, like the stale/old fixtures below. This was
-    previously a hardcoded date that was recent when it was written; real time
-    moved past it and the fixture aged into a "no updates in 31 days" warning,
-    failing three tests on nothing but the calendar.
-    """
-    recent_date = datetime.now() - timedelta(days=2)
-    return recent_date.strftime("%m/%d/%Y %I:%M:%S %p")
-
-
-def _ps_last_update_old():
-    """PowerShell Get-HotFix output: old update (100+ days ago)."""
-    days_back = 100
-    old_date = datetime.now() - timedelta(days=days_back)
-    return old_date.strftime("%m/%d/%Y %I:%M:%S %p")
-
-
-def _ps_last_update_stale():
-    """PowerShell Get-HotFix output: stale update (40 days ago)."""
-    days_back = 40
-    old_date = datetime.now() - timedelta(days=days_back)
-    return old_date.strftime("%m/%d/%Y %I:%M:%S %p")
-
-
-def _ps_pending_updates_none():
-    """PowerShell pending updates: none."""
-    return ""
-
-
-def _ps_pending_updates_mandatory():
-    """PowerShell pending updates: 2 mandatory."""
-    return """[
-  {
-    "Title": "2024-06 Cumulative Update for Windows 11 (KB5000123)",
-    "IsMandatory": true
-  },
-  {
-    "Title": "2024-06 Security Update for Microsoft Defender (KB5000124)",
-    "IsMandatory": true
-  }
+PENDING_MANDATORY = """[
+  {"Title": "2024-06 Cumulative Update for Windows 11 (KB5000123)", "IsMandatory": true},
+  {"Title": "2024-06 Security Update for Microsoft Defender (KB5000124)", "IsMandatory": true}
 ]"""
 
-
-def _ps_pending_updates_mixed():
-    """PowerShell pending updates: 1 mandatory, 2 optional."""
-    return """[
-  {
-    "Title": "2024-06 Cumulative Update for Windows 11 (KB5000123)",
-    "IsMandatory": true
-  },
-  {
-    "Title": "Optional Update KB5000125",
-    "IsMandatory": false
-  },
-  {
-    "Title": "Optional Update KB5000126",
-    "IsMandatory": false
-  }
-]"""
+# `reg query ... /v PauseUpdatesExpiryTime` prints a REG_SZ ISO timestamp.
+def _reg_paused(days_ahead):
+    when = (datetime.now(timezone.utc) + timedelta(days=days_ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (
+        "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings\r\n"
+        f"    PauseUpdatesExpiryTime    REG_SZ    {when}\r\n\r\n"
+    )
 
 
-def _ps_failed_updates_count_0():
-    """PowerShell Measure-Object output: 0 failed updates."""
-    return """Count       : 0"""
+REG_ABSENT = "ERROR: The system was unable to find the specified registry key or value.\r\n"
 
 
-def _ps_failed_updates_count_3():
-    """PowerShell Measure-Object output: 3 failed updates."""
-    return """Count       : 3"""
+def _fake(
+    state=4, start=3, hotfix=None, pending="[]", failed="0\r\n", pause=None,
+    fail=(),
+):
+    """Build a fake subprocess.run. ``fail`` names sources that exit non-zero."""
+    hotfix = hotfix if hotfix is not None else _days_ago(2)
+
+    def run(cmd, **kw):
+        c = " ".join(cmd)
+        if cmd[:2] == ["sc", "query"]:
+            return _res(_sc_query(state), returncode=1 if "sc" in fail else 0)
+        if cmd[:2] == ["sc", "qc"]:
+            return _res(_sc_qc(start), returncode=1 if "sc" in fail else 0)
+        if cmd[0] == "reg":
+            if "reg" in fail:
+                return _res("", "ERROR: Access is denied.", 1)
+            if pause is None:
+                return _res("", REG_ABSENT, 1)
+            return _res(pause)
+        if "Get-HotFix" in c:
+            return _res(hotfix, returncode=1 if "hotfix" in fail else 0)
+        if "IsInstalled=0" in c:
+            return _res(pending, returncode=1 if "pending" in fail else 0)
+        if "Get-WinEvent" in c:
+            return _res(failed, returncode=1 if "failed" in fail else 0)
+        return _res()
+
+    return run
 
 
-def _ps_pause_registry_active():
-    """PowerShell registry query: pause is active."""
-    return 'PauseUpdatesExpiryTime    REG_DWORD    0x637a8d00'
-
-
-def _ps_pause_registry_not_found():
-    """PowerShell registry query: pause not set (no updates paused)."""
-    return "ERROR: The system was unable to find the specified registry key or value."
-
-
-# ===== Fake subprocess.run functions =====
-
-
-def _fake_run_service_running_recent_updates():
-    """Service running, recent updates, no pending."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_recent())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_none())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_0())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(
-                        _ps_pause_registry_not_found(), returncode=1
-                    )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_service_disabled():
-    """Service is disabled."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "sc" in cmd and "query" in cmd:
-            return _make_subprocess_result(_sc_query_service_disabled())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_service_stopped():
-    """Service is stopped (not running)."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "sc" in cmd and "query" in cmd:
-            return _make_subprocess_result(_sc_query_service_stopped())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_old_updates():
-    """No updates in 100+ days (CRITICAL)."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_old())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_none())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_0())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(
-                        _ps_pause_registry_not_found(), returncode=1
-                    )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_stale_updates():
-    """No updates in 40 days (WARNING)."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_stale())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_none())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_0())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(
-                        _ps_pause_registry_not_found(), returncode=1
-                    )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_mandatory_updates_pending():
-    """2 mandatory updates pending."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_recent())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_mandatory())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_0())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(
-                        _ps_pause_registry_not_found(), returncode=1
-                    )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_failed_updates():
-    """3 failed updates in event log."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_recent())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_none())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_3())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(
-                        _ps_pause_registry_not_found(), returncode=1
-                    )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_updates_paused():
-    """Updates are paused."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "sc" in cmd and "query" in cmd and "wuauserv" in cmd:
-                return _make_subprocess_result(_sc_query_service_running())
-            elif "powershell" in cmd:
-                if "Get-HotFix" in cmd_str:
-                    return _make_subprocess_result(_ps_last_update_recent())
-                elif "Search" in cmd_str and "IsInstalled=0" in cmd_str:
-                    return _make_subprocess_result(_ps_pending_updates_none())
-                elif "Get-WinEvent" in cmd_str:
-                    return _make_subprocess_result(_ps_failed_updates_count_0())
-                elif "PauseUpdatesExpiryTime" in cmd_str:
-                    return _make_subprocess_result(_ps_pause_registry_active())
-        return _make_subprocess_result()
-    return fake_run
-
-
-# ===== Tests =====
+def _check(**kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake(**kw)):
+        return mod, mod.check(_make_profile())
 
 
 def test_win_windows_update_status_discovered():
-    """Module is discoverable with correct metadata."""
     mod = _get_module()
     assert mod.name == "win_windows_update_status"
     assert mod.category == "integrity"
@@ -321,132 +124,79 @@ def test_win_windows_update_status_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_windows_update_status_healthy():
-    """Service running, recent updates, no pending - healthy status."""
+def test_healthy():
+    _, result = _check()
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    assert any(f.data.get("check") == "updates_current" for f in result.findings)
+    assert not any(f.code for f in result.findings)
+
+
+def test_service_disabled_is_critical():
+    _, result = _check(state=1, start=4)
+    crit = [f for f in result.findings if f.severity == Severity.CRITICAL]
+    assert crit and "turned off" in crit[0].title.lower()
+
+
+def test_stopped_on_demand_service_is_not_a_warning():
+    """wuauserv is normally stopped (demand start); that is not a problem."""
+    _, result = _check(state=1, start=3)
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_old_updates_warns_not_critical():
+    _, result = _check(hotfix=_days_ago(100))
+    f = [x for x in result.findings if x.data.get("check") == "no_recent_updates"]
+    assert f and f[0].severity == Severity.WARNING
+
+
+def test_forty_days_is_not_a_warning():
+    _, result = _check(hotfix=_days_ago(40))
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_mandatory_updates_pending():
+    _, result = _check(pending=PENDING_MANDATORY)
+    w = [f for f in result.findings if f.severity == Severity.WARNING]
+    assert w and "important updates" in w[0].title.lower()
+
+
+def test_failed_updates_bare_count_and_table_count():
+    for out in ("3\r\n", "\r\nCount\r\n-----\r\n    3\r\n\r\n"):
+        _, result = _check(failed=out)
+        w = [f for f in result.findings if f.data.get("check") == "failed_updates"]
+        assert w and w[0].data["failure_count"] == 3
+
+
+def test_active_pause_is_warned():
+    _, result = _check(pause=_reg_paused(5))
+    w = [f for f in result.findings if f.data.get("check") == "updates_paused"]
+    assert w and "None" not in w[0].description and "unknown" not in w[0].description
+
+
+def test_stale_pause_key_is_not_a_pause():
+    """Regression: any PauseUpdatesExpiryTime value counted as paused, even a past one."""
+    _, result = _check(pause=_reg_paused(-30))
+    assert not [f for f in result.findings if f.data.get("check") == "updates_paused"]
+
+
+def test_unreadable_sources_are_not_reported_healthy():
+    _, result = _check(fail=("hotfix", "pending", "failed", "reg", "sc"))
+    assert not any(f.data.get("check") == "status_healthy" for f in result.findings)
+    cc = [f for f in result.findings if f.code == "integrity.win_windows_update_status.couldnt_check"]
+    assert cc and "not the same as a clean result" in cc[0].description
+
+
+def test_all_commands_missing_is_not_clean():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_service_running_recent_updates()):
+    with patch("subprocess.run", side_effect=FileNotFoundError("x")):
         result = mod.check(_make_profile())
-    # Should have INFO finding for healthy status
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    # Should mention "installed" in title or "current"/"healthy" in description
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) > 0
-    # At least one should mention updates/installation
-    all_text = " ".join([f.title + " " + f.description for f in info_findings]).lower()
-    assert "install" in all_text or "update" in all_text
+    assert not any(f.data.get("check") == "status_healthy" for f in result.findings)
+    assert any(f.code and f.code.endswith("couldnt_check") for f in result.findings)
 
 
-def test_win_windows_update_status_service_disabled():
-    """Service is disabled - CRITICAL."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_service_disabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical) > 0
-    assert "turned off" in critical[0].title.lower()
-
-
-def test_win_windows_update_status_service_not_running():
-    """Service is stopped - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_service_stopped()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning) > 0
-    assert "stopped" in warning[0].title.lower()
-
-
-def test_win_windows_update_status_no_recent_updates_critical():
-    """No updates in 100+ days - CRITICAL."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_old_updates()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical) > 0
-    assert "no security updates" in critical[0].title.lower() or "critical" in critical[0].description.lower()
-
-
-def test_win_windows_update_status_stale_updates_warning():
-    """No updates in 40 days - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_stale_updates()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning) > 0
-    # Should mention stale or old updates
-    warning_titles = [f.title.lower() for f in warning]
-    assert any("update" in t and "day" in t for t in warning_titles)
-
-
-def test_win_windows_update_status_mandatory_updates():
-    """Mandatory updates pending - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_mandatory_updates_pending()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning) > 0
-    assert "important updates" in warning[0].title.lower()
-
-
-def test_win_windows_update_status_failed_updates():
-    """Failed updates in event log - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_failed_updates()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning) > 0
-    assert "failed" in warning[0].title.lower()
-
-
-def test_win_windows_update_status_updates_paused():
-    """Updates are paused - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_updates_paused()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning) > 0
-    assert "paused" in warning[0].title.lower()
-
-
-def test_win_windows_update_status_fix_service_disabled():
-    """Fix action for disabled service."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_service_disabled()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_windows_update_status_fix_mandatory_updates():
-    """Fix action for pending mandatory updates."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_mandatory_updates_pending()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_windows_update_status_fix_healthy():
-    """Fix action for healthy status."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_service_running_recent_updates()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
+def test_fix_actions_are_safe():
+    for kw in ({"state": 1, "start": 4}, {"pending": PENDING_MANDATORY}, {}):
+        mod, check = _check(**kw)
+        fix = mod.fix(check, Mode.AUTO)
+        assert fix.actions
+        assert all(a.risk_level == RiskLevel.SAFE and a.success for a in fix.actions)
