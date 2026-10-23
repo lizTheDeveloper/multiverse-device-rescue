@@ -293,7 +293,7 @@ def test_disk_smart_check_low_space_on_real_mac_df():
     low = [f for f in result.findings if f.data.get("check") == "low_disk_space"]
     assert len(low) == 1
     assert 5.0 < low[0].data["free_percent"] < 5.3
-    assert 46 < low[0].data["free_gb"] < 48
+    assert 50 < low[0].data["free_gb"] < 52
 
 
 def test_disk_smart_check_unreadable_space_is_said_not_skipped():

@@ -591,8 +591,8 @@ def _parse_df_output(output: str) -> dict:
                 used_bytes = int(parts[2]) * 1024
                 free_bytes = int(parts[3]) * 1024
 
-                total_gb = total_bytes / (1024**3)
-                free_gb = free_bytes / (1024**3)
+                total_gb = total_bytes / 1e9  # macOS reports decimal GB
+                free_gb = free_bytes / 1e9
                 free_percent = (free_bytes / total_bytes) * 100 if total_bytes > 0 else 0
 
                 info["total_gb"] = total_gb
