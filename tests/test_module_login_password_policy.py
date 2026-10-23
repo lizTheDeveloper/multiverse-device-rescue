@@ -351,7 +351,8 @@ def test_multiple_issues():
         screensaver_timeout="900",
         remote_login="On",
     )
-    with patch("subprocess.run", side_effect=fake_run):
+    with patch("subprocess.run", side_effect=fake_run), \
+            patch("socket.create_connection", return_value=MagicMock()):
         result = mod.check(_make_profile())
     assert result.has_issues
     checks = [f.data.get("check") for f in result.findings]
