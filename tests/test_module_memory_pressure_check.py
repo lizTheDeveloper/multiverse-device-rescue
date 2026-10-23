@@ -26,74 +26,70 @@ def _get_module():
     return next(m for m in modules if m.name == "memory_pressure_check")
 
 
-def _make_run_result(
-    pressure_level="normal",
-    memsize="17179869184",
-    pagesize="4096",
-    vm_stat_output=None,
-    swap_output="vm.swapusage: total = 4096.00M  used = 512.00M  free = 3584.00M  (encrypted)",
-    compressor_mode="4",
-):
-    """Create a fake subprocess.run that returns appropriate results."""
+# Real macOS 26.3.1 output (Apple Silicon, 16 KB pages), numbers rounded.
+def _vm_stat(free=829314, active=861224, inactive=963257, speculative=68108,
+             wired=366482, compressor=1048856, pageouts=1040295, page=16384):
+    return (
+        f"Mach Virtual Memory Statistics: (page size of {page} bytes)\n"
+        f"Pages free:                              {free}.\n"
+        f"Pages active:                            {active}.\n"
+        f"Pages inactive:                          {inactive}.\n"
+        f"Pages speculative:                        {speculative}.\n"
+        "Pages throttled:                              0.\n"
+        f"Pages wired down:                        {wired}.\n"
+        "Pages purgeable:                          34536.\n"
+        '"Translation faults":               10955220573.\n'
+        "Pages copy-on-write:                  607902809.\n"
+        "Pages zero filled:                   5352807484.\n"
+        "Pages reactivated:                    144943924.\n"
+        "Pages purged:                          54440527.\n"
+        "File-backed pages:                       564839.\n"
+        "Anonymous pages:                        1327750.\n"
+        "Pages stored in compressor:             2907814.\n"
+        f"Pages occupied by compressor:           {compressor}.\n"
+        "Decompressions:                       100372153.\n"
+        "Compressions:                         564175134.\n"
+        "Pageins:                             6895874610.\n"
+        f"Pageouts:                               {pageouts}.\n"
+        "Swapins:                                2169258.\n"
+        "Swapouts:                               3432944.\n"
+    )
 
+
+SWAP_HIGH = "vm.swapusage: total = 9216.00M  used = 7843.50M  free = 1372.50M  (encrypted)\n"
+SWAP_LOW = "vm.swapusage: total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)\n"
+
+
+def _make_run_result(level="1", memsize="68719476736", vm_stat_output=None,
+                     swap_output=SWAP_HIGH, fail=()):
     def fake_run(cmd, **kwargs):
         result = MagicMock()
         result.returncode = 0
         result.stderr = ""
         result.stdout = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # memory_pressure command
-        if "memory_pressure" in cmd_str:
-            result.stdout = f"System memory pressure level: {pressure_level}\n"
-
-        # sysctl hw.memsize
+        cmd_str = " ".join(cmd)
+        if cmd[0] in fail:
+            result.returncode = 1
+            return result
+        if "kern.memorystatus_vm_pressure_level" in cmd_str:
+            result.stdout = level + "\n"
         elif "hw.memsize" in cmd_str:
             result.stdout = f"hw.memsize: {memsize}\n"
-
-        # sysctl hw.pagesize
-        elif "hw.pagesize" in cmd_str:
-            result.stdout = f"hw.pagesize: {pagesize}\n"
-
-        # vm_stat command
         elif cmd[0] == "vm_stat":
-            if vm_stat_output is None:
-                result.stdout = (
-                    "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
-                    "Pages free:                        4194304.\n"
-                    "Pages active:                      2097152.\n"
-                    "Pages inactive:                    1048576.\n"
-                    "Pages speculative:                  524288.\n"
-                    "Pages wired:                        262144.\n"
-                    "Pages compressed:                   131072.\n"
-                    "File-backed pages:                 1572864.\n"
-                    "Anonymous pages:                   2621440.\n"
-                    "Pages stored in swap:                49152.\n"
-                    "Swap ins:                               10.\n"
-                    "Swap outs:                             100.\n"
-                    "Pages pageins:                        5000.\n"
-                    "Pages pageouts:                       500.\n"
-                    "Pages reactivated:                    8192.\n"
-                )
-            else:
-                result.stdout = vm_stat_output
-
-        # sysctl vm.swapusage
+            result.stdout = vm_stat_output if vm_stat_output is not None else _vm_stat()
         elif "vm.swapusage" in cmd_str:
             result.stdout = swap_output
-
-        # sysctl vm.compressor_mode
-        elif "vm.compressor_mode" in cmd_str:
-            result.stdout = f"vm.compressor_mode: {compressor_mode}\n"
-
         return result
-
     return fake_run
 
 
+def _check(**kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result(**kw)):
+        return mod, mod.check(_make_profile())
+
+
 def test_memory_pressure_check_discovered():
-    """Test that the module is discovered."""
     mod = _get_module()
     assert mod.name == "memory_pressure_check"
     assert mod.category == "performance"
@@ -101,247 +97,79 @@ def test_memory_pressure_check_discovered():
     assert Platform.DARWIN in mod.platforms
 
 
-def test_memory_pressure_check_healthy():
-    """Test when system has healthy memory."""
+def test_real_output_gives_real_wired_compressed_and_pageouts():
+    _, result = _check()
+    f = next(f for f in result.findings if f.data["check"] == "memory_breakdown")
+    assert f.data["wired_bytes"] == 366482 * 16384
+    assert f.data["compressed_bytes"] == 1048856 * 16384
+    assert f.data["pageouts"] == 1040295
+    assert "Memory pressure: normal" in f.description
+
+
+def test_normal_mac_with_big_swap_and_old_pageouts_has_no_warning():
+    """High swap use with normal pressure, and pageouts accumulated since boot, are normal."""
+    _, result = _check()
+    assert [f.severity for f in result.findings] == [Severity.INFO]
+
+
+def test_pressure_level_is_read_not_defaulted():
+    _, result = _check(level="4")
+    assert any("running out of memory" in f.title.lower() for f in result.findings)
+    _, result = _check(level="2")
+    assert any(f.data["check"] == "critical_pressure" for f in result.findings)
+
+
+def test_unreadable_pressure_is_said_not_called_normal():
     mod = _get_module()
-    # Use low pageouts for healthy state
-    vm_stat_output = (
-        "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
-        "Pages free:                        4194304.\n"
-        "Pages active:                      2097152.\n"
-        "Pages inactive:                    1048576.\n"
-        "Pages speculative:                  524288.\n"
-        "Pages wired down:                   262144.\n"
-        "Pages compressed:                   131072.\n"
-        "File-backed pages:                 1572864.\n"
-        "Anonymous pages:                   2621440.\n"
-        "Pages stored in swap:                49152.\n"
-        "Swap ins:                               10.\n"
-        "Swap outs:                             100.\n"
-        "Pages pageins:                        5000.\n"
-        "Pages pageouts:                        500.\n"
-        "Pages reactivated:                    8192.\n"
-    )
-    with patch("subprocess.run", side_effect=_make_run_result(vm_stat_output=vm_stat_output)):
+
+    def fake(cmd, **kw):
+        if "kern.memorystatus_vm_pressure_level" in " ".join(cmd):
+            r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = ""
+            return r
+        return _make_run_result()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
         result = mod.check(_make_profile())
-
-    # Should have only INFO finding (memory breakdown)
-    assert result.has_issues
-    assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.INFO
-    assert "Memory Breakdown" in result.findings[0].title
+    f = next(f for f in result.findings if f.data["check"] == "memory_breakdown")
+    assert "could not be read" in f.description
+    assert "normal" not in f.description.split("Memory pressure:")[1]
 
 
-def test_memory_pressure_check_critical_pressure():
-    """Test when memory pressure is critical."""
+def test_heavy_swap_with_pressure_warns_and_does_not_say_memory_is_full():
+    _, result = _check(level="2")
+    swap = [f for f in result.findings if f.data["check"] == "high_swap_usage"]
+    assert swap and swap[0].severity == Severity.WARNING
+    assert "main memory is full" not in swap[0].description
+
+
+def test_high_wired_memory_warns():
+    total = 16 * 1024**3
+    wired = int(total * 0.65 / 16384)
+    _, result = _check(memsize=str(total), vm_stat_output=_vm_stat(wired=wired))
+    assert any("system software" in f.title.lower() for f in result.findings)
+
+
+def test_failed_vm_stat_is_not_clean():
+    _, result = _check(fail=("vm_stat",))
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_unparseable_vm_stat_is_not_clean():
+    _, result = _check(vm_stat_output="garbage\n")
+    assert result.supported is False
+
+
+def test_exception_in_every_command_is_not_clean():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_make_run_result(pressure_level="critical")):
+    with patch("subprocess.run", side_effect=OSError("boom")):
         result = mod.check(_make_profile())
-
-    # Should have CRITICAL finding for critical pressure + INFO
-    assert result.has_issues
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) >= 1
-    assert "running out of memory" in critical_findings[0].title.lower()
+    assert result.supported is False
 
 
-def test_memory_pressure_check_high_swap_usage():
-    """Test when swap usage is high (>50%)."""
-    mod = _get_module()
-    # 2500M of 4096M = 61% usage
-    swap_output = "vm.swapusage: total = 4096.00M  used = 2560.00M  free = 1536.00M  (encrypted)"
-    with patch("subprocess.run", side_effect=_make_run_result(swap_output=swap_output)):
-        result = mod.check(_make_profile())
-
-    # Should have WARNING for high swap + INFO
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any("swap" in f.title.lower() for f in warning_findings)
-
-
-def test_memory_pressure_check_high_pageouts():
-    """Test when pageout rate is high (>1000)."""
-    mod = _get_module()
-    vm_stat_output = (
-        "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
-        "Pages free:                        1048576.\n"
-        "Pages active:                      4194304.\n"
-        "Pages inactive:                    2097152.\n"
-        "Pages speculative:                  262144.\n"
-        "Pages wired:                        524288.\n"
-        "Pages compressed:                   262144.\n"
-        "File-backed pages:                 2097152.\n"
-        "Anonymous pages:                   4194304.\n"
-        "Pages stored in swap:                98304.\n"
-        "Swap ins:                              100.\n"
-        "Swap outs:                            500.\n"
-        "Pages pageins:                       50000.\n"
-        "Pages pageouts:                      5000.\n"
-        "Pages reactivated:                   16384.\n"
-    )
-    with patch("subprocess.run", side_effect=_make_run_result(vm_stat_output=vm_stat_output)):
-        result = mod.check(_make_profile())
-
-    # Should have WARNING for high pageouts + INFO
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any("to disk" in f.title.lower() for f in warning_findings)
-
-
-def test_memory_pressure_check_high_wired_memory():
-    """Test when wired memory is >60% of total RAM."""
-    mod = _get_module()
-    # With 16GB RAM, >60% = need wired to be > 9.6GB
-    # wired_bytes > 10.3GB worth of pages
-    total_gb = 16
-    total_bytes = total_gb * 1024**3
-    page_size = 4096
-    # 65% of total RAM
-    wired_pages = int((total_bytes * 0.65) / page_size)
-
-    vm_stat_output = (
-        "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
-        "Pages free:                        1048576.\n"
-        "Pages active:                      1048576.\n"
-        "Pages inactive:                     524288.\n"
-        "Pages speculative:                  262144.\n"
-        f"Pages wired:                        {wired_pages}.\n"
-        "Pages compressed:                    65536.\n"
-        "File-backed pages:                  786432.\n"
-        "Anonymous pages:                   2097152.\n"
-        "Pages stored in swap:                24576.\n"
-        "Swap ins:                               10.\n"
-        "Swap outs:                             20.\n"
-        "Pages pageins:                        2000.\n"
-        "Pages pageouts:                        500.\n"
-        "Pages reactivated:                    4096.\n"
-    )
-    with patch(
-        "subprocess.run",
-        side_effect=_make_run_result(
-            memsize=str(total_bytes),
-            vm_stat_output=vm_stat_output,
-        ),
-    ):
-        result = mod.check(_make_profile())
-
-    # Should have WARNING for high wired memory + INFO
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any("system software" in f.title.lower() for f in warning_findings)
-
-
-def test_memory_pressure_check_fix_is_informational():
-    """Test that fix() actions are informational and always succeed."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_make_run_result(pressure_level="critical")):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    # All actions should succeed (informational)
+def test_fix_is_informational():
+    mod, check = _check(level="4")
+    fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded
-    assert len(fix.actions) > 0
-    # All actions should be SAFE (informational)
-    for action in fix.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_memory_pressure_check_fix_high_swap():
-    """Test fix actions for high swap usage."""
-    mod = _get_module()
-    swap_output = "vm.swapusage: total = 4096.00M  used = 3000.00M  free = 1096.00M  (encrypted)"
-    with patch("subprocess.run", side_effect=_make_run_result(swap_output=swap_output)):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    assert fix.all_succeeded
-    # Should have action about reducing swap
-    assert any("Activity Monitor" in a.description for a in fix.actions)
-
-
-def test_memory_pressure_check_fix_memory_breakdown():
-    """Test that info finding gets appropriate action."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_make_run_result()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    assert fix.all_succeeded
-    # Should have action for memory monitoring
-    assert any("Monitor" in a.title or "monitor" in a.title.lower() for a in fix.actions)
-
-
-def test_memory_pressure_check_multiple_issues():
-    """Test when multiple memory issues are present."""
-    mod = _get_module()
-    vm_stat_output = (
-        "Mach Virtual Memory Statistics: (page size of 4096 bytes)\n"
-        "Pages free:                         262144.\n"
-        "Pages active:                      8388608.\n"
-        "Pages inactive:                     524288.\n"
-        "Pages speculative:                   65536.\n"
-        "Pages wired:                        3145728.\n"
-        "Pages compressed:                   524288.\n"
-        "File-backed pages:                 4194304.\n"
-        "Anonymous pages:                   8388608.\n"
-        "Pages stored in swap:               196608.\n"
-        "Swap ins:                              200.\n"
-        "Swap outs:                           1000.\n"
-        "Pages pageins:                      100000.\n"
-        "Pages pageouts:                     2500.\n"
-        "Pages reactivated:                   32768.\n"
-    )
-    swap_output = "vm.swapusage: total = 4096.00M  used = 2560.00M  free = 1536.00M  (encrypted)"
-    with patch(
-        "subprocess.run",
-        side_effect=_make_run_result(
-            vm_stat_output=vm_stat_output,
-            swap_output=swap_output,
-        ),
-    ):
-        result = mod.check(_make_profile())
-
-    # Should have multiple warning findings
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should detect high swap and high pageouts
-    assert len(warning_findings) >= 2
-
-
-def test_memory_pressure_check_parse_pressure_normal():
-    """Test parsing normal pressure level."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_make_run_result(pressure_level="normal")):
-        result = mod.check(_make_profile())
-    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
-
-
-def test_memory_pressure_check_parse_pressure_warning():
-    """Test parsing warning pressure level."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_make_run_result(pressure_level="warning")):
-        result = mod.check(_make_profile())
-    # Should not have critical, but should still have findings (INFO)
-    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
-
-
-def test_memory_pressure_check_subprocess_timeout():
-    """Test graceful handling of subprocess timeouts."""
-    mod = _get_module()
-
-    def fake_run_timeout(cmd, **kwargs):
-        raise Exception("Timeout")
-
-    with patch("subprocess.run", side_effect=fake_run_timeout):
-        result = mod.check(_make_profile())
-
-    # Should still report memory breakdown with default/empty values (graceful degradation)
-    # but no critical/warning findings
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(critical_findings) == 0
-    assert len(warning_findings) == 0
-    # Should have INFO breakdown
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) == 1
+    assert fix.actions
+    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
