@@ -41,10 +41,24 @@ devfs                399       399         0   100%    /dev
 /dev/disk3s5   460857696   262144 121579504     1%    /System/Volumes/VM
 """
     disks = _parse_df_output(df_output)
-    assert len(disks) == 2  # /dev/ entries only, devfs excluded
+    assert len(disks) == 1  # /dev/ entries only, devfs excluded; one per APFS container
     assert disks[0].mount_point == "/"
     assert disks[0].total_bytes == 460857696 * 1024
-    assert disks[0].used_bytes == 316498192 * 1024
+    # APFS volumes share one container, so a volume's own "Used" leaves out
+    # what its siblings hold; used is what the container no longer has free.
+    assert disks[0].used_bytes == (460857696 - 121579504) * 1024
+
+
+def test_parse_df_output_data_volume_matches_finder():
+    # Real `df -k` from a Mac whose disk Finder shows as ~95% full.
+    df_output = """Filesystem     1024-blocks      Used Available Capacity  iused     ifree %iused  Mounted on
+/dev/disk3s1s1   971350180  12168176  49955392    20%   455008 499553920    0%   /
+/dev/disk3s5     971350180 886689960  49955392    95% 13097697 499553920    3%   /System/Volumes/Data
+"""
+    disks = _parse_df_output(df_output)
+    # Both volumes live on one APFS container (disk3): one disk, one row.
+    assert [d.mount_point for d in disks] == ["/"]
+    assert round(100 * disks[0].used_bytes / disks[0].total_bytes) == 95
 
 
 def test_parse_ps_output():

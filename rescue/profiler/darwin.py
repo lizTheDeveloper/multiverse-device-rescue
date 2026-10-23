@@ -1,5 +1,6 @@
 import logging
 import platform
+import re
 import subprocess
 
 from rescue.models import DiskInfo, Platform, ProcessInfo, SystemProfile
@@ -50,13 +51,25 @@ def _run(*cmd: str) -> str:
 
 def _parse_df_output(output: str) -> list[DiskInfo]:
     disks = []
+    seen_containers: set[str] = set()
     for line in output.strip().split("\n")[1:]:
         parts = line.split()
         if len(parts) >= 6 and parts[0].startswith("/dev/"):
             total = int(parts[1]) * 1024
-            used = int(parts[2]) * 1024
             free = int(parts[3]) * 1024
+            # APFS volumes share their container's space, so a volume's own
+            # "Used" column leaves out its siblings (the system volume reads
+            # 1% used on a full disk). What's used is what's no longer free.
+            used = max(total - free, 0)
             mount = parts[-1]
+            # Every volume of one APFS container (disk3s1, disk3s5, ...) shows
+            # the same space; report the container once, under the first
+            # mount df lists ("/" for the startup disk).
+            container = re.match(r"/dev/(disk\d+)", parts[0])
+            if container:
+                if container.group(1) in seen_containers:
+                    continue
+                seen_containers.add(container.group(1))
             disks.append(
                 DiskInfo(
                     device=parts[0],
