@@ -150,7 +150,7 @@ def _fake_subprocess_run(
                     result.stdout = ""
 
             # Handle WMI domain check
-            elif "Get-WmiObject" in cmd_str and "PartOfDomain" in cmd_str:
+            elif "PartOfDomain" in cmd_str:
                 result.stdout = "true" if is_domain_joined else "false"
 
             # Handle registry policy checks
