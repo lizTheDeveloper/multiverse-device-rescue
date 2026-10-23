@@ -195,3 +195,19 @@ def test_per_instance_findings_name_their_target():
     assert spoof.findings[0].data["target"] == "de:ad:be:ef:00:01"
     _, local = _check(LOCAL_MAC_ARP)
     assert local.findings[0].data["target"] == "192.168.1.1"
+
+
+def test_unknown_router_is_said_not_silently_skipped():
+    # With a VPN as the default route, `route -n get default` names no gateway, so no
+    # router address is known and the two router checks cannot run.
+    _, result = _check(HEALTHY_ARP, route="")
+    note = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(note) == 1
+    assert note[0].severity == Severity.INFO
+    assert "router checks were skipped" in note[0].title
+    assert note[0].code in _get_module().emits_codes
+
+
+def test_known_router_has_no_skipped_note():
+    _, result = _check(HEALTHY_ARP)
+    assert not any(f.data.get("check") == "couldnt_check" for f in result.findings)

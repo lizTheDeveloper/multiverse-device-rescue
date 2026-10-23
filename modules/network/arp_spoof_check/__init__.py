@@ -61,6 +61,7 @@ class Module(ModuleBase):
         "network.arp_spoof_check.duplicate_mac",
         "network.arp_spoof_check.locally_administered_gateway",
         "network.arp_spoof_check.multiple_gateways",
+        "network.arp_spoof_check.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -95,6 +96,25 @@ class Module(ModuleBase):
         findings.extend(self._check_duplicate_macs(by_mac, gateway_ips))
         findings.extend(self._check_gateway_mac(entries, gateway_ips, neighbors))
         findings.extend(self._check_multiple_gateways(gateways))
+        if not gateway_ips:
+            # Without the router's address the two router checks cannot run. Say so
+            # rather than letting an empty result read as "your router looks fine".
+            findings.append(
+                Finding(
+                    title="Couldn't identify your router, so router checks were skipped",
+                    description=(
+                        "This check looks for another device pretending to be your "
+                        "router, but it could not work out which address is your router "
+                        "(this can happen when a VPN is active). Only the check for one "
+                        "device answering for several addresses was done. Turning the VPN "
+                        "off and re-running this check lets the router checks run."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="network.arp_spoof_check.couldnt_check",
+                    data={"check": "couldnt_check", "skipped": ["gateway_impersonation", "locally_administered_gateway"]},
+                )
+            )
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
