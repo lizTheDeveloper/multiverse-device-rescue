@@ -478,3 +478,52 @@ class TestLargeFilesFinderFindCommand:
 
         files = mod._find_large_files(home)
         assert len(files) == 0
+
+
+class TestLargeFilesFinderIncompleteSearch:
+    def test_find_exit_1_keeps_results_and_says_some_folders_skipped(self, tmp_path):
+        # Real: find exits 1 with "Operation not permitted"/"Permission denied" on
+        # protected folders but still prints the matches it found.
+        mod = _get_module()
+        home = tmp_path / "home"
+        home.mkdir()
+        big = home / "big.bin"
+        big.write_text("x")
+        with patch("subprocess.run") as run:
+            run.return_value = MagicMock(
+                returncode=1, stdout=f"{big}\n",
+                stderr="find: /x/Library/Mail: Operation not permitted\n",
+            )
+            with patch.object(Path, "home", return_value=home):
+                result = mod.check(_make_profile())
+        top = next(f for f in result.findings if f.data.get("type") == "top_large_files")
+        assert top.data["file_count"] == 1
+        note = next(f for f in result.findings if f.data.get("type") == "couldnt_check")
+        assert note.severity == Severity.INFO
+        assert "skipped" in note.description
+
+    def test_find_timeout_is_not_reported_as_no_big_files(self, tmp_path):
+        import subprocess as sp
+        mod = _get_module()
+        home = tmp_path / "home"
+        home.mkdir()
+        with patch("subprocess.run", side_effect=sp.TimeoutExpired("find", 60)):
+            with patch.object(Path, "home", return_value=home):
+                result = mod.check(_make_profile())
+        assert result.supported is False
+        assert "too long" in result.unsupported_reason
+
+    def test_find_timeout_keeps_partial_output(self, tmp_path):
+        import subprocess as sp
+        mod = _get_module()
+        home = tmp_path / "home"
+        home.mkdir()
+        big = home / "big.bin"
+        big.write_text("x")
+        err = sp.TimeoutExpired("find", 60, output=f"{big}\n".encode())
+        with patch("subprocess.run", side_effect=err):
+            with patch.object(Path, "home", return_value=home):
+                result = mod.check(_make_profile())
+        assert result.supported is True
+        assert any(f.data.get("type") == "couldnt_check" for f in result.findings)
+        assert any(f.data.get("type") == "top_large_files" for f in result.findings)

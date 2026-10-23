@@ -44,7 +44,19 @@ class Module(ModuleBase):
         home = Path.home()
 
         # Find all large files
+        self.__dict__["_scan_note"] = None
+        self.__dict__["_scan_failed"] = False
         large_files = self._find_large_files(home)
+        scan_note = self.__dict__.get("_scan_note")
+        if self.__dict__.get("_scan_failed") and not large_files:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The search for big files couldn't run, so nothing was checked. "
+                    + (scan_note or "")
+                ).strip(),
+            )
         old_downloads = self._find_old_large_downloads(home / "Downloads")
         desktop_files = self._find_large_desktop_files(home / "Desktop")
 
@@ -158,6 +170,21 @@ class Module(ModuleBase):
                         "file_count": len(old_downloads),
                         "files": old_downloads,
                     },
+                )
+            )
+
+        if scan_note:
+            findings.append(
+                Finding(
+                    title="The search for big files didn't cover everything",
+                    description=(
+                        scan_note + " The files listed here may not be all of the big "
+                        "files on this Mac, and the total may be too low."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.large_files_finder.couldnt_check",
+                    data={"type": "couldnt_check", "reason": scan_note},
                 )
             )
 
@@ -282,28 +309,50 @@ class Module(ModuleBase):
                 "-size", "+1G",
             ]
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+            stdout = ""
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                )
+                stdout = result.stdout or ""
+                if result.returncode == 1:
+                    # find exits 1 when it could not open some folders but searched the rest
+                    self.__dict__["_scan_note"] = (
+                        "Some folders couldn't be opened (macOS privacy protection), so "
+                        "they were skipped."
+                    )
+                elif result.returncode != 0:
+                    self.__dict__["_scan_note"] = "The search stopped early with an error."
+                    self.__dict__["_scan_failed"] = True
+            except subprocess.TimeoutExpired as e:
+                partial = e.stdout or ""
+                if isinstance(partial, bytes):
+                    partial = partial.decode("utf-8", "replace")
+                stdout = partial
+                self.__dict__["_scan_note"] = (
+                    "The search took too long and was stopped before it finished."
+                )
+                self.__dict__["_scan_failed"] = True
 
-            if result.returncode == 0 and result.stdout:
-                for line in result.stdout.strip().split("\n"):
-                    if line.strip():
-                        try:
-                            path = Path(line.strip())
-                            if path.exists():
-                                size = path.stat().st_size
-                                files.append({
-                                    "path": str(path),
-                                    "size": size,
-                                })
-                        except (OSError, PermissionError):
-                            continue
-        except (subprocess.TimeoutExpired, Exception):
-            pass
+            for line in stdout.strip().split("\n"):
+                if line.strip():
+                    try:
+                        path = Path(line.strip())
+                        if path.exists():
+                            size = path.stat().st_size
+                            files.append({
+                                "path": str(path),
+                                "size": size,
+                            })
+                    except (OSError, PermissionError):
+                        continue
+        except OSError as e:
+            self.__dict__["_scan_note"] = "The 'find' tool couldn't be started."
+            self.__dict__["_scan_failed"] = True
 
         return files
 
