@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 from rescue.models import (
@@ -27,28 +28,65 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "3s"
 
+    emits_codes = ["performance.thermal_throttle_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        apple_silicon = str(getattr(profile, "architecture", "")).lower() in ("arm64", "aarch64")
 
-        # Get CPU temperature
         temp_data = self._get_cpu_temperature()
-        if temp_data:
-            findings.extend(self._check_temperature(temp_data))
+        temp_findings = self._check_temperature(temp_data) if temp_data else []
+        findings.extend(temp_findings)
 
-        # Get CPU frequency info
         freq_data = self._get_cpu_frequency()
-        if freq_data:
-            findings.extend(self._check_cpu_frequency(freq_data))
+        freq_findings = self._check_cpu_frequency(freq_data) if freq_data else []
+        findings.extend(freq_findings)
 
-        # Check thermal throttling state
         throttle_data = self._get_thermal_throttle_state()
-        if throttle_data:
-            findings.extend(self._check_throttle_state(throttle_data))
+        throttle_findings = self._check_throttle_state(throttle_data) if throttle_data else []
+        findings.extend(throttle_findings)
 
-        # Check fan speeds
         fan_data = self._get_fan_speeds()
-        if fan_data:
-            findings.extend(self._check_fan_speeds(fan_data))
+        fan_findings = self._check_fan_speeds(fan_data) if fan_data else []
+        findings.extend(fan_findings)
+
+        if not (temp_findings or freq_findings or throttle_findings or fan_findings):
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac does not report temperature, fan speed or throttling "
+                    "to a normal (non-administrator) checkup, so nothing was checked."
+                ),
+            )
+
+        not_checked = []
+        if not temp_findings:
+            not_checked.append("the processor temperature")
+        if not fan_findings:
+            not_checked.append("fan speed")
+        if not_checked:
+            why = (
+                "Apple silicon Macs only share these with programs run as an "
+                "administrator, and this checkup does not ask for your password."
+                if apple_silicon
+                else "this Mac did not report them to a normal checkup."
+            )
+            findings.append(
+                Finding(
+                    title="Couldn't check temperature or fan speed",
+                    description=(
+                        "Not checked: " + " and ".join(not_checked) + ". " + why
+                        + " What was checked is shown above; that is not the same "
+                        "as the Mac being cool."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.thermal_throttle_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -72,7 +110,7 @@ class Module(ModuleBase):
                             "2. Shut down and let the Mac cool for 30+ minutes\n"
                             "3. Check for dust in fan vents - gently clean with compressed air\n"
                             "4. Ensure the Mac is on a hard, flat surface for proper ventilation\n"
-                            "5. If problem persists, the thermal paste may need replacement - visit Apple Service or qualified technician\n"
+                            "5. If it keeps happening, have Apple or an authorized service provider look at it\n"
                             "6. Consider an external cooling pad (USB-powered fan mat)\n"
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -91,7 +129,7 @@ class Module(ModuleBase):
                             "3. Close unnecessary applications consuming CPU\n"
                             "4. Reduce screen brightness slightly (saves power and heat)\n"
                             "5. Consider a cooling pad for extended heavy workloads\n"
-                            "6. If older Mac, thermal paste may be degraded - consult an Apple Service Provider\n"
+                            "6. If it keeps happening, have Apple or an authorized service provider look at it\n"
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -112,29 +150,35 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_cpu_temperature(self) -> dict | None:
-        """Get CPU temperature using powermetrics (primary) or ioreg (fallback)."""
-        # Try powermetrics first
-        try:
-            result = subprocess.run(
-                ["sudo", "-n", "powermetrics", "--samplers", "smc", "-n", "1", "-i", "100"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                return {"source": "powermetrics", "output": result.stdout}
-        except Exception:
-            pass
+        """Read CPU temperature without asking for a password.
 
-        # Fallback to ioreg
+        powermetrics only works as root, so it is used only when this process
+        already is root. Otherwise ioreg is tried (Intel Macs; Apple silicon
+        has no AppleSMC entry, so nothing comes back).
+        """
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                result = subprocess.run(
+                    ["powermetrics", "--samplers", "smc", "-n", "1", "-i", "100"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    stdin=subprocess.DEVNULL,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    return {"source": "powermetrics", "output": result.stdout}
+            except Exception:
+                pass
+
         try:
             result = subprocess.run(
                 ["ioreg", "-r", "-n", "AppleSMC"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout.strip():
                 return {"source": "ioreg", "output": result.stdout}
         except Exception:
             pass
@@ -149,6 +193,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
             max_result = subprocess.run(
                 ["sysctl", "hw.cpufrequency_max"],
@@ -156,7 +201,12 @@ class Module(ModuleBase):
                 text=True,
                 timeout=5,
             )
-            if current_result.returncode == 0 and max_result.returncode == 0:
+            if (
+                current_result.returncode == 0
+                and max_result.returncode == 0
+                and re.search(r":\s*\d+", current_result.stdout or "")
+                and re.search(r":\s*\d+", max_result.stdout or "")
+            ):
                 return {
                     "current": current_result.stdout.strip(),
                     "max": max_result.stdout.strip(),
@@ -167,15 +217,19 @@ class Module(ModuleBase):
         return None
 
     def _get_thermal_throttle_state(self) -> dict | None:
-        """Check thermal throttle state via pmset."""
+        """Read the recorded thermal limits with `pmset -g therm` (a one-shot snapshot).
+
+        (`pmset -g thermlog` streams forever and never returns, so it must not be used.)
+        """
         try:
             result = subprocess.run(
-                ["pmset", "-g", "thermlog"],
+                ["pmset", "-g", "therm"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout.strip():
                 return {"output": result.stdout}
         except Exception:
             pass
@@ -190,8 +244,9 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            if result.returncode == 0 and result.stdout.strip():
                 return {"output": result.stdout}
         except Exception:
             pass
@@ -339,10 +394,21 @@ class Module(ModuleBase):
         """Check if thermal throttling is active from pmset output."""
         findings = []
 
-        output = throttle_data["output"].lower()
+        output = throttle_data["output"]
+
+        # `pmset -g therm` prints CPU_Speed_Limit / CPU_Scheduler_Limit (percent)
+        # when macOS is limiting the processor, and "Note: No ... has been recorded"
+        # lines when it is not.
+        limits = [
+            int(m)
+            for m in re.findall(r"CPU_(?:Speed|Scheduler)_Limit\s*=\s*(\d+)", output)
+        ]
+        recorded_none = "has been recorded" in output
+        if not limits and not recorded_none:
+            return findings  # not something we understand: treat as not read
 
         # Look for indicators of active throttling
-        if "throttled" in output or "true" in output:
+        if any(v < 100 for v in limits):
             findings.append(
                 Finding(
                     title="Your Mac is slowing itself down to stay cool",
@@ -364,8 +430,11 @@ class Module(ModuleBase):
         else:
             findings.append(
                 Finding(
-                    title="No active thermal throttling",
-                    description="System is not currently thermal throttling",
+                    title="No thermal throttling recorded",
+                    description=(
+                        "macOS reports no thermal or performance warning level, so it "
+                        "is not holding the processor back to cool down right now."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "thermal_throttle_state"},
