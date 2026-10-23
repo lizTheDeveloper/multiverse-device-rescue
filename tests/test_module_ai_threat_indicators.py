@@ -73,48 +73,46 @@ def test_ai_threat_indicators_no_threats():
             with patch.dict(os.environ, {}, clear=False):
                 result = mod.check(_make_profile())
 
-    assert not result.has_issues
+    assert not [f for f in result.findings if f.code != 'security.ai_threat_indicators.couldnt_check']
 
 
-def test_ai_threat_indicators_ai_api_connection():
-    """Detect processes connecting to AI API endpoints."""
+def test_live_connections_are_reported_as_not_checked():
+    """`lsof -i -n -P` prints numeric addresses only, so a hostname match never fired.
+    The check is gone and the module says so instead of implying it looked."""
     mod = _get_module()
+    # Real lsof -n -P line: the remote end is an IP, not api.openai.com
+    lsof_output = (
+        "COMMAND     PID      USER   FD   TYPE             DEVICE SIZE/OFF   NODE NAME\n"
+        "Claude    12345 user   10u  IPv4 0x1234567890123456      0t0    TCP 192.168.0.5:50000->160.79.104.10:443 (ESTABLISHED)\n"
+    )
 
-    lsof_output = """COMMAND     PID     USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
-Safari    12345     user   10u  IPv4 0x1234567890123456      0t0  TCP 192.168.1.1:50000->api.openai.com:443 (ESTABLISHED)"""
+    def side_effect(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stdout = lsof_output if cmd[0] == "lsof" else ""
+        return r
 
-    with patch("subprocess.run") as mock_run:
-        mock_lsof = MagicMock()
-        mock_lsof.stdout = lsof_output
-        mock_lsof.returncode = 0
+    with patch("subprocess.run", side_effect=side_effect):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "ai_api_connection" for f in result.findings)
+    assert any(f.code == "security.ai_threat_indicators.couldnt_check" for f in result.findings)
 
-        mock_crontab = MagicMock()
-        mock_crontab.returncode = 1  # No crontab
-        mock_crontab.stdout = ""
 
-        mock_ps = MagicMock()
-        mock_ps.stdout = ""
-        mock_ps.returncode = 0
+def test_duplicate_ai_processes_are_one_finding():
+    mod = _get_module()
+    line = "user 1 0.0 0.0 1 1 ?? S 1:00 0:00 /usr/bin/python3 /x/langchain_server.py"
+    ps_out = "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND\n" + "\n".join([line] * 5)
 
-        def side_effect(cmd, **kwargs):
-            if cmd[0] == "lsof":
-                return mock_lsof
-            elif cmd[0] == "crontab":
-                return mock_crontab
-            elif cmd[0] == "ps":
-                return mock_ps
-            return MagicMock(stdout="", returncode=0)
+    def side_effect(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stdout = ps_out if cmd[0] == "ps" else ""
+        return r
 
-        mock_run.side_effect = side_effect
-
-        with patch.dict(os.environ, {}, clear=False):
-            result = mod.check(_make_profile())
-
-    assert result.has_issues
-    api_findings = [f for f in result.findings if f.data.get("check") == "ai_api_connection"]
-    assert len(api_findings) > 0
-    assert api_findings[0].severity == Severity.CRITICAL
-    assert "api.openai.com" in api_findings[0].data.get("endpoint", "")
+    with patch("subprocess.run", side_effect=side_effect):
+        result = mod.check(_make_profile())
+    procs = [f for f in result.findings if f.data.get("check") == "python_node_ai_process"]
+    assert len(procs) == 1
 
 
 def test_ai_threat_indicators_env_api_key():
@@ -285,7 +283,7 @@ def test_ai_threat_indicators_empty_subprocess_output():
                 result = mod.check(_make_profile())
 
     # Empty output should result in no findings
-    assert not result.has_issues
+    assert not [f for f in result.findings if f.code != 'security.ai_threat_indicators.couldnt_check']
 
 
 def test_ai_threat_indicators_subprocess_timeout():
@@ -301,7 +299,7 @@ def test_ai_threat_indicators_subprocess_timeout():
                 result = mod.check(_make_profile())
 
     # Timeout should not crash, just return no findings
-    assert not result.has_issues
+    assert not [f for f in result.findings if f.code != 'security.ai_threat_indicators.couldnt_check']
 
 
 def test_ai_threat_indicators_subprocess_error():
@@ -317,7 +315,7 @@ def test_ai_threat_indicators_subprocess_error():
                 result = mod.check(_make_profile())
 
     # OSError should not crash, just return no findings
-    assert not result.has_issues
+    assert not [f for f in result.findings if f.code != 'security.ai_threat_indicators.couldnt_check']
 
 
 def test_emitted_codes_are_declared():

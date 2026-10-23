@@ -79,13 +79,31 @@ class Module(ModuleBase):
         "security.ai_threat_indicators.launchagent_ai",
         "security.ai_threat_indicators.python_node_ai_process",
         "security.ai_threat_indicators.ai_config_file",
+        "security.ai_threat_indicators.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check for processes connecting to AI API endpoints
-        findings.extend(self._check_ai_api_connections())
+        # Live connections to AI services are NOT checked: `lsof -n` shows only
+        # numeric addresses (never api.openai.com), and those addresses change, so a
+        # name match could never fire. Say so rather than imply it was looked at.
+        findings.append(
+            Finding(
+                title="Live connections to AI services were not checked",
+                description=(
+                    "This checkup does not look at which programs are connected to "
+                    "AI services right now, because the connection list only shows "
+                    "numeric addresses that can't be matched to a service reliably. "
+                    "It does check keys, scheduled tasks, startup items, running AI "
+                    "tools and config files."
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                code="security.ai_threat_indicators.couldnt_check",
+                data={"check": "couldnt_check", "what": "live_ai_connections"},
+            )
+        )
 
         # Check for AI API keys in environment
         findings.extend(self._check_ai_env_keys())
@@ -443,6 +461,7 @@ class Module(ModuleBase):
         except (subprocess.TimeoutExpired, OSError):
             return findings
 
+        seen_cmds = set()
         for line in ps_output.split("\n"):
             if not line.strip():
                 continue
@@ -457,6 +476,9 @@ class Module(ModuleBase):
                         parts = line.split()
                         if len(parts) >= 11:
                             process_cmd = " ".join(parts[10:])[:100]
+                            if process_cmd in seen_cmds:
+                                break  # one finding per distinct command, not per process
+                            seen_cmds.add(process_cmd)
                             findings.append(
                                 Finding(
                                     title=f"AI-related program running: {process_cmd}",
