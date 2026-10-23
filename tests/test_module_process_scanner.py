@@ -101,3 +101,37 @@ def test_process_scanner_fix_informational():
     assert "MacKeeper" in action.title or "MacKeeper" in action.description
     assert action.success is True
     assert action.error is None
+
+
+def test_minecraft_spigot_server_is_not_spigot_adware():
+    """A Minecraft server run as `java -jar spigot.jar` matched the 'Spigot' adware pattern."""
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=9, name="java", cpu_percent=5.0, memory_bytes=2 * 1024**3,
+                    command="/usr/bin/java -Xmx2G -jar /Users/example/server/spigot-1.20.jar nogui"),
+        ProcessInfo(pid=10, name="python3", cpu_percent=1.0, memory_bytes=10 * 1024**2,
+                    command="python3 /Users/example/notes/xmrig_notes.py"),
+        ProcessInfo(pid=11, name="vim", cpu_percent=0.0, memory_bytes=10 * 1024**2,
+                    command="vim /Users/example/docs/MacKeeper review.txt"),
+    ])
+    assert not mod.check(profile).has_issues
+
+
+def test_real_program_path_with_spaces_still_matches():
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=7, name="Advanced Mac Cleaner", cpu_percent=1.0, memory_bytes=1,
+                    command="/Applications/Advanced Mac Cleaner.app/Contents/MacOS/Advanced Mac Cleaner -psn_0_1"),
+    ])
+    assert len(mod.check(profile).findings) == 1
+
+
+def test_critical_finding_does_not_say_you_can_ignore_it():
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=5, name="xmrig", cpu_percent=300.0, memory_bytes=1,
+                    command="/tmp/xmrig --donate-level 1"),
+    ])
+    f = mod.check(profile).findings[0]
+    assert f.severity == Severity.CRITICAL
+    assert "usually ignore" not in f.description
