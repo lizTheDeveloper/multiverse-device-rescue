@@ -44,7 +44,7 @@ def _fake_run_no_mdm():
 
         if "profiles status -type enrollment" in cmd_str:
             return _make_subprocess_result(
-                "Enrolled: No\nDEP Capable: No\n"
+                "Enrolled via DEP: No\nMDM enrollment: No\n"
             )
         elif "profiles status" in cmd_str:
             return _make_subprocess_result(
@@ -66,7 +66,7 @@ def _fake_run_mdm_enrolled():
 
         if "profiles status -type enrollment" in cmd_str:
             return _make_subprocess_result(
-                "Enrolled: Yes\nDEP Capable: Yes\n"
+                "Enrolled via DEP: Yes\nMDM enrollment: Yes (User Approved)\n"
             )
         elif "profiles status" in cmd_str:
             return _make_subprocess_result(
@@ -93,7 +93,7 @@ def _fake_run_supervised():
 
         if "profiles status -type enrollment" in cmd_str:
             return _make_subprocess_result(
-                "Enrolled: Yes\nDEP Capable: Yes\nSupervised: Yes\n"
+                "Enrolled via DEP: Yes\nMDM enrollment: Yes\n"
             )
         elif "profiles status" in cmd_str:
             return _make_subprocess_result(
@@ -125,7 +125,7 @@ def _fake_run_multiple_profiles():
 
         if "profiles status -type enrollment" in cmd_str:
             return _make_subprocess_result(
-                "Enrolled: No\nDEP Capable: No\n"
+                "Enrolled via DEP: No\nMDM enrollment: No\n"
             )
         elif "profiles status" in cmd_str:
             return _make_subprocess_result(
@@ -162,7 +162,7 @@ def _fake_run_profiles_list_fails():
 
         if "profiles status -type enrollment" in cmd_str:
             return _make_subprocess_result(
-                "Enrolled: No\nDEP Capable: No\n"
+                "Enrolled via DEP: No\nMDM enrollment: No\n"
             )
         elif "profiles status" in cmd_str:
             return _make_subprocess_result(
@@ -232,9 +232,37 @@ def test_mdm_enrollment_profiles_list_fails():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_profiles_list_fails()):
         result = mod.check(_make_profile())
-    # Should still report no_mdm info, just without profiles list
-    assert result.has_issues
+    # Still reports no_mdm, and says the profile list could not be read
     assert any(f.data.get("check") == "no_mdm" for f in result.findings)
+    assert any(f.data.get("check") == "couldnt_check" for f in result.findings)
+
+
+def test_mdm_enrollment_unreadable_status_is_not_reported_as_unmanaged():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result("", "profiles: error", returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+    assert not result.findings
+
+
+def test_mdm_enrollment_real_macos_output_is_read():
+    # Captured from `profiles status -type enrollment` on macOS 26.
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "enrollment" in cmd:
+            return _make_subprocess_result("Enrolled via DEP: No\nMDM enrollment: Yes (User Approved)\n")
+        return _make_subprocess_result("There are no configuration profiles installed on this system\n")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "mdm_enrolled" for f in result.findings)
+    assert not any(f.data.get("check") == "no_mdm" for f in result.findings)
 
 
 def test_mdm_enrollment_fix_is_informational():
