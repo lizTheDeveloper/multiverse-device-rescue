@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -26,44 +27,62 @@ def _get_module():
     return next(m for m in modules if m.name == "win_sfc_check")
 
 
-def _make_run_result(
-    cbs_log_output=None,
-    pending_ops=None,
-    cbs_log_error=False,
-    pending_ops_error=False,
-):
-    """Create a fake subprocess.run that returns appropriate results."""
-
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # CBS.log query via PowerShell
-        if "powershell" in cmd_str and "CBS.log" in cmd_str:
-            if cbs_log_error:
-                result.returncode = 1
-                result.stderr = "Access denied"
-            else:
-                result.stdout = cbs_log_output or ""
-
-        # Registry query for PendingFileRenameOperations
-        elif cmd[0] == "reg" and "PendingFileRenameOperations" in cmd_str:
-            if pending_ops_error:
-                result.returncode = 1
-            else:
-                result.stdout = pending_ops or ""
-                result.stderr = ""
-
-        return result
-
-    return fake_run
+def _ts(days_ago):
+    return (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def test_win_sfc_check_discovered():
+# Real CBS.log [SR] lines: "<time>, Info  CSI  <id> [SR] <message>". The module's PowerShell
+# prints just these lines, as plain text.
+def _run_lines(days_ago, cannot=(), repaired=()):
+    t = _ts(days_ago)
+    lines = [f"{t}, Info                  CSI    00000001 [SR] Beginning Verify and Repair transaction"]
+    for f in cannot:
+        lines.append(
+            f"{t}, Info                  CSI    00000002 [SR] Cannot repair member file "
+            f"[l:{len(f)}]'{f}' of Microsoft-Windows-Foo, Version = 10.0.22621.1, Pkt = {{l:8 b:31bf3856ad364e35}}"
+        )
+    for f in repaired:
+        lines.append(
+            f"{t}, Info                  CSI    00000003 [SR] Repairing corrupted file "
+            f"\\\\?\\C:\\Windows\\System32\\{f} from store"
+        )
+    lines.append(f"{t}, Info                  CSI    00000004 [SR] Verify complete")
+    return "\n".join(lines) + "\n"
+
+
+REG_PENDING = (
+    "\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\n"
+    "    PendingFileRenameOperations    REG_MULTI_SZ    \\??\\C:\\Temp\\a.tmp\\0\\0\\??\\C:\\Temp\\b.tmp\\0\\0\n\n"
+)
+
+
+def _fake_run(cbs="", cbs_rc=0, reg=None, reg_rc=1):
+    def fake(cmd, **kwargs):
+        r = MagicMock()
+        r.stderr = ""
+        r.returncode = 0
+        r.stdout = ""
+        if cmd[0] == "powershell":
+            r.stdout, r.returncode = cbs, cbs_rc
+        elif cmd[0] == "reg":
+            r.returncode = reg_rc
+            r.stdout = reg or ""
+        else:
+            raise AssertionError(f"unexpected {cmd}")
+        return r
+    return fake
+
+
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_sfc_check"
     assert mod.category == "integrity"
@@ -71,205 +90,113 @@ def test_win_sfc_check_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_sfc_check_cbs_log_failed():
-    """Test when CBS.log cannot be read."""
+def test_clean_run_is_not_reported_as_broken_files():
+    result = _check(cbs=_run_lines(5))
+    assert _checks(result) == ["no_violations"]
+    assert result.findings[0].severity == Severity.INFO
+
+
+def test_cannot_repair_counts_distinct_files_once():
+    cbs = _run_lines(5, cannot=["a.dll", "b.dll", "a.dll"])
+    result = _check(cbs=cbs)
+    f = next(f for f in result.findings if f.data["check"] == "cannot_repair")
+    assert f.data["count"] == 2
+    assert f.data["files"] == ["a.dll", "b.dll"]
+    assert f.severity == Severity.WARNING
+    assert "(on " in f.description
+
+
+def test_repaired_files_are_counted_and_informational():
+    result = _check(cbs=_run_lines(5, repaired=["x.dll", "y.dll"]))
+    f = next(f for f in result.findings if f.data["check"] == "repaired")
+    assert f.data["count"] == 2
+    assert f.severity == Severity.INFO
+    assert not any(c == "cannot_repair" for c in _checks(result))
+
+
+def test_only_the_latest_run_counts():
+    old = _run_lines(80, cannot=["old.dll"])
+    new = _run_lines(2)
+    result = _check(cbs=old + new)
+    assert "cannot_repair" not in _checks(result)
+    assert "no_violations" in _checks(result)
+
+
+def test_old_scan_is_informational_not_a_nag_warning():
+    result = _check(cbs=_run_lines(120))
+    f = next(f for f in result.findings if f.data["check"] == "stale_scan")
+    assert f.severity == Severity.INFO
+
+
+def test_output_contains_no_json_pattern_text():
+    """The regex in the PowerShell command must never be mistaken for a log finding."""
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1] if cmd[0] == "powershell" else "")
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = ""
+        return r
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    cmd = next(c for c in seen if c)
+    assert "ConvertTo-Json" not in cmd and "ForEach-Object { $_.Line }" in cmd
+
+
+def test_pattern_text_alone_is_not_a_finding():
+    # What the old JSON of MatchInfo objects contained on every match
+    junk = '"Pattern": "Cannot repair|successfully repaired|no integrity violations",\n'
+    result = _check(cbs=junk * 5)
+    assert not any(c in ("cannot_repair", "repaired") for c in _checks(result))
+
+
+def test_unreadable_log_is_couldnt_check_not_fine():
+    result = _check(cbs="", cbs_rc=1, reg_rc=1)
+    f = next(f for f in result.findings if f.data["check"] == "cbs_log_failed")
+    assert f.severity == Severity.INFO
+    assert f.code == "integrity.win_sfc_check.couldnt_check"
+    assert "no_violations" not in _checks(result)
+
+
+def test_empty_log_says_nothing_not_all_clear():
+    result = _check(cbs="")
+    assert "no_violations" not in _checks(result)
+    assert "cannot_repair" not in _checks(result)
+
+
+def test_pending_file_operations_counted_from_real_multi_sz():
+    result = _check(cbs=_run_lines(3), reg=REG_PENDING, reg_rc=0)
+    f = next(f for f in result.findings if f.data["check"] == "pending_operations")
+    assert f.data["count"] == 2
+    assert f.severity == Severity.INFO
+
+
+def test_no_pending_operations_when_value_missing():
+    result = _check(cbs=_run_lines(3), reg_rc=1)
+    assert "pending_operations" not in _checks(result)
+
+
+def test_subprocess_error_is_unsupported():
+    def boom(cmd, **kw):
+        raise OSError("x")
+
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert result.supported is False
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    fake_run = _make_run_result(cbs_log_error=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "cbs_log_failed" for f in result.findings)
-    assert result.findings[0].severity == Severity.WARNING
-
-
-def test_win_sfc_check_no_violations():
-    """Test when SFC finds no integrity violations."""
-    mod = _get_module()
-    cbs_log = (
-        "2026-07-08 10:15:30.123+00:00 No integrity violations detected\n"
-        "2026-07-08 10:16:00.456+00:00 SFC scan completed successfully"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "no_violations" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-
-
-def test_win_sfc_check_cannot_repair():
-    """Test when SFC finds corrupted files it cannot repair."""
-    mod = _get_module()
-    cbs_log = (
-        "2026-07-08 10:15:30.123+00:00 Cannot repair file C:\\Windows\\System32\\kernel32.dll\n"
-        "2026-07-08 10:15:31.456+00:00 Cannot repair file C:\\Windows\\System32\\ntdll.dll\n"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "cannot_repair" for f in result.findings)
-    critical = [f for f in result.findings if f.data.get("check") == "cannot_repair"]
-    assert critical[0].severity == Severity.CRITICAL
-    assert critical[0].data.get("count") == 2
-
-
-def test_win_sfc_check_successfully_repaired():
-    """Test when SFC finds and repairs corrupted files."""
-    mod = _get_module()
-    cbs_log = (
-        "2026-07-08 10:15:30.123+00:00 CBS successfully repaired file C:\\Windows\\System32\\hal.dll\n"
-        "2026-07-08 10:15:31.456+00:00 CBS successfully repaired file C:\\Windows\\System32\\boot.ini\n"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "repaired" for f in result.findings)
-    repaired = [f for f in result.findings if f.data.get("check") == "repaired"]
-    assert repaired[0].severity == Severity.WARNING
-    assert repaired[0].data.get("count") == 2
-
-
-def test_win_sfc_check_pending_operations():
-    """Test detection of pending file rename operations."""
-    mod = _get_module()
-    cbs_log = "2026-07-08 10:15:30.123+00:00 No issues found"
-    pending_ops_output = (
-        "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\n"
-        "    PendingFileRenameOperations    REG_MULTI_SZ    \\??\\C:\\temp\\file1.txt\\0\\??\\C:\\backup\\file1.txt\\0"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log, pending_ops=pending_ops_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "pending_operations" for f in result.findings)
-    pending = [f for f in result.findings if f.data.get("check") == "pending_operations"]
-    assert pending[0].severity == Severity.WARNING
-
-
-def test_win_sfc_check_stale_scan():
-    """Test warning when SFC hasn't been run recently."""
-    mod = _get_module()
-    # Date that's 100+ days ago
-    old_date = "2026-03-20 14:30:45.123+00:00"
-    cbs_log = f"{old_date} SFC scan completed. No integrity violations"
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    stale = [f for f in result.findings if f.data.get("check") == "stale_scan"]
-    # Should have stale_scan if date is old enough
-    if stale:
-        assert stale[0].severity == Severity.WARNING
-        assert stale[0].data.get("days_ago", 0) > 0
-
-
-def test_win_sfc_check_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-    cbs_log = (
-        "2026-03-15 10:15:30.123+00:00 Cannot repair file system.dll\n"
-        "2026-03-15 10:15:31.456+00:00 CBS successfully repaired ntdll.dll\n"
-    )
-    pending_ops_output = (
-        "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\n"
-        "    PendingFileRenameOperations    REG_MULTI_SZ    \\??\\C:\\temp\\file1.txt\\0"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log, pending_ops=pending_ops_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    checks = [f.data.get("check") for f in result.findings]
-    # Should detect multiple issues
-    assert "cannot_repair" in checks or "repaired" in checks
-
-
-def test_win_sfc_check_fix_cannot_repair():
-    """Test fix action for unrepairable files."""
-    mod = _get_module()
-    cbs_log = "2026-07-08 10:15:30.123+00:00 Cannot repair kernel.dll"
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("unrepairable" in a.title.lower() for a in fix.actions)
-
-
-def test_win_sfc_check_fix_repaired():
-    """Test fix action for repaired files."""
-    mod = _get_module()
-    cbs_log = "2026-07-08 10:15:30.123+00:00 CBS successfully repaired hal.dll"
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    repaired_action = [a for a in fix.actions if "repaired" in a.title.lower()]
-    assert len(repaired_action) > 0
-    assert repaired_action[0].success
-
-
-def test_win_sfc_check_fix_pending_operations():
-    """Test fix action for pending operations."""
-    mod = _get_module()
-    cbs_log = "2026-07-08 10:15:30.123+00:00 No issues"
-    pending_ops_output = (
-        "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\n"
-        "    PendingFileRenameOperations    REG_MULTI_SZ    \\??\\C:\\temp\\file\\0"
-    )
-    fake_run = _make_run_result(cbs_log_output=cbs_log, pending_ops=pending_ops_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    pending_action = [a for a in fix.actions if "pending" in a.title.lower()]
-    assert len(pending_action) > 0
-
-
-def test_win_sfc_check_fix_stale_scan():
-    """Test fix action for stale SFC scan."""
-    mod = _get_module()
-    old_date = "2026-02-15 10:15:30.123+00:00"
-    cbs_log = f"{old_date} SFC check complete"
-    fake_run = _make_run_result(cbs_log_output=cbs_log)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # Should have actions if stale scan detected
-    if any(f.data.get("check") == "stale_scan" for f in check.findings):
+    for kw in (
+        {"cbs": _run_lines(5, cannot=["a.dll"])},
+        {"cbs": _run_lines(5, repaired=["a.dll"]), "reg": REG_PENDING, "reg_rc": 0},
+        {"cbs": _run_lines(120)},
+    ):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check = mod.check(_make_profile())
+            fix = mod.fix(check, Mode.AUTO)
         assert len(fix.actions) > 0
-
-
-def test_win_sfc_check_handles_empty_cbs_log():
-    """Test graceful handling of empty CBS log."""
-    mod = _get_module()
-    fake_run = _make_run_result(cbs_log_output="")
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should handle gracefully without crashing
-    assert isinstance(result.findings, list)
-
-
-def test_win_sfc_check_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
-
-    def error_run(cmd, **kwargs):
-        raise OSError("Command failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    assert isinstance(result.findings, list)
-
-
-def test_win_sfc_check_no_pending_operations():
-    """Test when there are no pending file operations."""
-    mod = _get_module()
-    cbs_log = "2026-07-08 10:15:30.123+00:00 No integrity violations"
-    fake_run = _make_run_result(cbs_log_output=cbs_log, pending_ops_error=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should not have pending_operations finding if registry query fails
-    assert not any(f.data.get("check") == "pending_operations" for f in result.findings)
+        assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
