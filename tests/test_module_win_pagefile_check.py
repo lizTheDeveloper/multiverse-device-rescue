@@ -51,8 +51,8 @@ def test_no_pagefile_exists():
 
     assert result.has_issues
     assert any(f.data.get("type") == "no_pagefile" for f in result.findings)
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert critical_findings
+    assert not [f for f in result.findings if f.severity == Severity.CRITICAL]
+    assert [f for f in result.findings if f.severity == Severity.WARNING]
 
 
 def test_pagefile_too_small():
@@ -404,3 +404,26 @@ def test_multiple_issues_in_findings():
     assert "pagefile_too_small" in types
     assert "pagefile_high_usage" in types
     assert "pagefile_drive_nearly_full" in types
+
+
+def test_failed_queries_are_not_reported_as_no_pagefile():
+    """Regression: a failed query became CRITICAL 'no pagefile'."""
+    mod = _get_module()
+    with patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="", stderr="x")):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert not any(f.data.get("type") == "no_pagefile" for f in result.findings)
+
+
+def test_one_query_failing_does_not_claim_no_pagefile():
+    mod = _get_module()
+
+    def run(cmd, **kw):
+        if "Win32_PageFileUsage" in " ".join(cmd):
+            return MagicMock(returncode=1, stdout="", stderr="x")
+        return MagicMock(returncode=0, stdout="")
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("type") == "no_pagefile" for f in result.findings)
+    assert any(f.data.get("type") == "couldnt_check" for f in result.findings)

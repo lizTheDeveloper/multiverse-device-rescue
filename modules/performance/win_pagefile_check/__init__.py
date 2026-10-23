@@ -33,12 +33,37 @@ class Module(ModuleBase):
         findings = []
 
         # Get pagefile configuration and usage
+        self._queries_ok = {"settings": False, "usage": False}
         pagefile_settings = self._get_pagefile_settings()
         pagefile_usage = self._get_pagefile_usage()
+        if not any(self._queries_ok.values()):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not report its pagefile settings, so they were not "
+                    "checked. That is not the same as the pagefile being fine."
+                ),
+            )
         total_ram_bytes = profile.ram_bytes
         total_ram_mb = total_ram_bytes // (1024 * 1024)
 
         # Check if no pagefile exists at all
+        if not pagefile_settings and not pagefile_usage and not all(self._queries_ok.values()):
+            # One of the two reads failed, so "no pagefile" cannot be claimed.
+            findings.append(
+                Finding(
+                    title="Could not fully check your pagefile",
+                    description=(
+                        "Part of the pagefile information could not be read, so the "
+                        "pagefile was not checked. That is not the same as it being fine."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"type": "couldnt_check"},
+                )
+            )
+            return CheckResult(module_name=self.name, findings=findings)
         if not pagefile_settings and not pagefile_usage:
             findings.append(
                 Finding(
@@ -53,7 +78,7 @@ class Module(ModuleBase):
                         "Change, and tick 'Automatically manage paging file size for all "
                         "drives'."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={"type": "no_pagefile"},
                 )
@@ -307,10 +332,13 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-Command", script],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                return self._parse_pagefile_settings(result.stdout)
+            if result.returncode == 0:
+                self._queries_ok["settings"] = True
+                if result.stdout.strip():
+                    return self._parse_pagefile_settings(result.stdout)
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             pass
         return None
@@ -326,10 +354,13 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-Command", script],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                return self._parse_pagefile_usage(result.stdout)
+            if result.returncode == 0:
+                self._queries_ok["usage"] = True
+                if result.stdout.strip():
+                    return self._parse_pagefile_usage(result.stdout)
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             pass
         return None
