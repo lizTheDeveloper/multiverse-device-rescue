@@ -59,7 +59,7 @@ def _fake_run_intel_password_set():
         if "uname" in cmd_str and "-m" in cmd_str:
             return _make_subprocess_result(stdout="x86_64\n")
         elif "firmwarepasswd" in cmd_str and "-check" in cmd_str:
-            return _make_subprocess_result(stdout="Yes\n")
+            return _make_subprocess_result(stdout="Password Enabled: Yes\n")  # documented firmwarepasswd -check output
         return _make_subprocess_result()
     return fake_run
 
@@ -75,7 +75,7 @@ def _fake_run_intel_password_not_set():
         if "uname" in cmd_str and "-m" in cmd_str:
             return _make_subprocess_result(stdout="x86_64\n")
         elif "firmwarepasswd" in cmd_str and "-check" in cmd_str:
-            return _make_subprocess_result(stdout="No\n")
+            return _make_subprocess_result(stdout="Password Enabled: No\n")
         return _make_subprocess_result()
     return fake_run
 
@@ -188,3 +188,46 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.firmware_password.") for c in declared)
+
+
+def test_apple_silicon_under_rosetta_is_not_called_intel():
+    """A program translated by Rosetta sees `uname -m` = x86_64 on an Apple Silicon Mac,
+    but `sysctl -n hw.optional.arm64` still says 1."""
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "sysctl" in cmd[0]:
+            return _make_subprocess_result(stdout="1\n")
+        if "uname" in cmd[0]:
+            return _make_subprocess_result(stdout="x86_64\n")
+        raise AssertionError("firmwarepasswd must not run on Apple Silicon")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("chip_type") == "Apple Silicon" for f in result.findings)
+
+
+def test_apple_silicon_finding_says_nothing_was_checked():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_apple_silicon()):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "startup_security_info")
+    assert "nothing about it was checked" in f.description
+    assert "organization" not in f.description
+
+
+def test_unrecognised_firmwarepasswd_error_is_not_read_as_not_set():
+    """An error text that merely contains 'no' ('not permitted') must not become a WARNING."""
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "uname" in cmd[0]:
+            return _make_subprocess_result(stdout="x86_64\n")
+        if "firmwarepasswd" in cmd[0]:
+            return _make_subprocess_result(stderr="Operation not permitted\n", returncode=1)
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.data.get("check") == "firmware_password_unknown" for f in result.findings)
