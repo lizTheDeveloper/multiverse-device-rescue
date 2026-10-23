@@ -27,36 +27,48 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "15s"
 
+    emits_codes = ["performance.win_temp_files.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check Windows Update cache via PowerShell
-        wu_cache_size = self._get_directory_size_powershell(
-            r"$env:windir\SoftwareDistribution\Download"
-        )
 
-        # Check Windows Installer cache
-        installer_cache_size = self._get_directory_size_powershell(
-            r"$env:windir\Installer"
-        )
+        # Measure each location (None = could not be measured)
+        sizes = {
+            "windows_update": self._get_directory_size_powershell(
+                r"%windir%\SoftwareDistribution\Download"
+            ),
+            "installer_cache": self._get_directory_size_powershell(r"%windir%\Installer"),
+            "prefetch": self._get_directory_size_powershell(r"%windir%\Prefetch"),
+            "user_temp": self._get_directory_size_powershell(r"%LOCALAPPDATA%\Temp"),
+            "recycle_bin": self._get_recycle_bin_size(),
+        }
+        labels = {
+            "windows_update": "the Windows Update download folder",
+            "installer_cache": "the Windows Installer folder",
+            "prefetch": "the Prefetch folder",
+            "user_temp": "your temporary files folder",
+            "recycle_bin": "the Recycle Bin",
+        }
+        not_measured = [labels[k] for k, v in sizes.items() if v is None]
+        if all(v is None for v in sizes.values()):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "None of the temporary-file folders could be measured, so they were "
+                    "not checked. That is not the same as a clean result."
+                ),
+            )
+        wu_cache_size = sizes["windows_update"] or 0
+        installer_cache_size = sizes["installer_cache"] or 0
+        prefetch_size = sizes["prefetch"] or 0
+        user_temp_size = sizes["user_temp"] or 0
+        recycle_bin_size = sizes["recycle_bin"] or 0
 
-        # Check Prefetch folder
-        prefetch_size = self._get_directory_size_powershell(
-            r"$env:windir\Prefetch"
-        )
-
-        # Check user's AppData\Local\Temp
-        user_temp_size = self._get_directory_size_powershell(
-            r"$env:APPDATA\..\Local\Temp"
-        )
-
-        # Check Recycle Bin
-        recycle_bin_size = self._get_recycle_bin_size()
-
-        total_reclaimable = (
-            wu_cache_size + installer_cache_size + prefetch_size +
-            user_temp_size + recycle_bin_size
-        )
+        # The Installer folder and Prefetch are not clutter to clear (see below),
+        # so they are listed but not counted as space you can free up.
+        total_reclaimable = wu_cache_size + user_temp_size + recycle_bin_size
 
         # Report each location's size
         if wu_cache_size > 0:
@@ -65,7 +77,7 @@ class Module(ModuleBase):
                     title=f"Windows Update files are taking up {_fmt_bytes(wu_cache_size)}",
                     description=(
                         "Your computer keeps a copy of Windows Update files in the folder "
-                        "$env:windir\\SoftwareDistribution\\Download. Right now, these "
+                        "C:\\Windows\\SoftwareDistribution\\Download. Right now, these "
                         f"files take up {_fmt_bytes(wu_cache_size)}. This is normal, but "
                         "if the number is large, it can slow down your disk.\n\n"
                         "What to do: You can safely remove these files. Open Settings, "
@@ -85,11 +97,13 @@ class Module(ModuleBase):
         if installer_cache_size > 0:
             findings.append(
                 Finding(
-                    title=f"Old installer files: {_fmt_bytes(installer_cache_size)}",
+                    title=f"Windows Installer folder: {_fmt_bytes(installer_cache_size)}",
                     description=(
-                        f"Windows Installer cache ($env:windir\\Installer) contains "
-                        f"{_fmt_bytes(installer_cache_size)} of orphaned or old .msp/.msi files "
-                        f"that may be safely removed after confirming installed software still works."
+                        f"The Windows Installer folder (C:\\Windows\\Installer) holds "
+                        f"{_fmt_bytes(installer_cache_size)}. Windows needs these files to "
+                        "repair, update or uninstall the programs you have installed, so "
+                        "do not delete them by hand. It is not counted in the space you "
+                        "can free up."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -106,9 +120,10 @@ class Module(ModuleBase):
                 Finding(
                     title=f"App startup data: {_fmt_bytes(prefetch_size)}",
                     description=(
-                        f"Prefetch directory ($env:windir\\Prefetch) contains "
-                        f"{_fmt_bytes(prefetch_size)} of application prefetch data. "
-                        f"This will be regenerated as applications are run."
+                        f"The Prefetch folder (C:\\Windows\\Prefetch) holds "
+                        f"{_fmt_bytes(prefetch_size)} of data that helps apps start faster. "
+                        "Windows manages it itself and rebuilds it as you use apps, so "
+                        "there is no need to clear it."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -125,7 +140,7 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Your temporary files: {_fmt_bytes(user_temp_size)}",
                     description=(
-                        f"User temporary files ($env:APPDATA\\..\\Local\\Temp) contain "
+                        f"User temporary files (%LOCALAPPDATA%\\Temp) contain "
                         f"{_fmt_bytes(user_temp_size)} of files that can typically be safely removed."
                     ),
                     severity=Severity.INFO,
@@ -181,6 +196,22 @@ class Module(ModuleBase):
                 )
             )
 
+        if not_measured:
+            findings.append(
+                Finding(
+                    title="Some folders could not be measured",
+                    description=(
+                        "These could not be measured, so they are not included above: "
+                        + ", ".join(not_measured)
+                        + ". That is not the same as them being empty."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.win_temp_files.couldnt_check",
+                    data={"type": "couldnt_check", "not_measured": not_measured},
+                )
+            )
+
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -188,7 +219,7 @@ class Module(ModuleBase):
 
         for finding in findings.findings:
             finding_type = finding.data.get("type", "unknown")
-            size_str = finding.data.get("size_formatted", "unknown")
+            size_str = finding.data.get("size_formatted", "0 B")
 
             if finding_type == "total_reclaimable":
                 actions.append(
@@ -219,12 +250,11 @@ class Module(ModuleBase):
             elif finding_type == "installer_cache":
                 actions.append(
                     Action(
-                        title=f"Windows Installer cache: {size_str}",
+                        title=f"Windows Installer folder: {size_str}",
                         description=(
-                            f"Windows Installer cache ({size_str}) can be removed after confirming "
-                            f"installed software still works. Backup $env:windir\\Installer before "
-                            f"deleting. Use: Disk Cleanup (cleanmgr.exe) or carefully delete old "
-                            f".msp/.msi files with admin rights."
+                            f"The Windows Installer folder ({size_str}) is needed to repair, "
+                            f"update and uninstall installed programs. Do not delete files "
+                            f"from it by hand. Nothing to do."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -235,9 +265,8 @@ class Module(ModuleBase):
                     Action(
                         title=f"Prefetch directory: {size_str}",
                         description=(
-                            f"Prefetch data ({size_str}) can typically be removed safely. "
-                            f"It will be regenerated as applications are run. "
-                            f"Use: del /q $env:windir\\Prefetch\\* (run as Administrator)"
+                            f"Windows manages the Prefetch folder ({size_str}) itself and "
+                            f"rebuilds it as you use apps. There is no need to clear it."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -271,57 +300,67 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_directory_size_powershell(self, path: str) -> int:
-        """Get directory size using PowerShell."""
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                f"(Get-ChildItem '{path}' -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum",
-            ]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                try:
-                    return int(result.stdout.strip())
-                except ValueError:
-                    return 0
-            return 0
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return 0
+    def _get_directory_size_powershell(self, path: str) -> int | None:
+        """Size in bytes of the files under a folder, or None if it could not be measured.
 
-    def _get_recycle_bin_size(self) -> int:
-        """Get Recycle Bin size using PowerShell."""
+        ``path`` may hold %ENV% variables; they are expanded by PowerShell. (A
+        single-quoted ``'$env:TEMP'`` is never expanded, so that always measured
+        a folder that does not exist and read 0.) A folder that does not exist
+        is 0; a folder that exists but could not be read is None.
+        """
+        template = path.replace("'", "''")
+        script = (
+            f"$p = [Environment]::ExpandEnvironmentVariables('{template}'); "
+            "if (-not (Test-Path -LiteralPath $p)) { 0 } else { "
+            "$e = $null; "
+            "$s = (Get-ChildItem -LiteralPath $p -Recurse -Force -File "
+            "-ErrorAction SilentlyContinue -ErrorVariable e | "
+            "Measure-Object Length -Sum).Sum; "
+            "if ($e -and -not $s) { exit 3 } elseif ($s) { [int64]$s } else { 0 } }"
+        )
         try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "$shell = New-Object -ComObject Shell.Application; "
-                "$recycleBin = $shell.Namespace(10); "
-                "if ($recycleBin) { "
-                "($recycleBin.Items() | Measure-Object -Property Size -Sum).Sum "
-                "} else { 0 }",
-            ]
             result = subprocess.run(
-                cmd,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                try:
-                    return int(result.stdout.strip())
-                except ValueError:
-                    return 0
-            return 0
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return 0
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return int(float(result.stdout.strip() or "0"))
+        except ValueError:
+            return None
+
+    def _get_recycle_bin_size(self) -> int | None:
+        """Recycle Bin size in bytes, or None if it could not be measured."""
+        script = (
+            "$shell = New-Object -ComObject Shell.Application; "
+            "$recycleBin = $shell.Namespace(10); "
+            "if ($recycleBin) { "
+            "$s = ($recycleBin.Items() | Measure-Object -Property Size -Sum).Sum; "
+            "if ($s) { [int64]$s } else { 0 } "
+            "} else { exit 3 }"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return int(float(result.stdout.strip() or "0"))
+        except ValueError:
+            return None
 
 
 def _fmt_bytes(n: int) -> str:

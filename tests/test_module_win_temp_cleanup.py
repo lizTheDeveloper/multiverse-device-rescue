@@ -44,9 +44,9 @@ def _fake_run_clean():
             cmd_str = cmd
 
         # Small sizes for all locations
-        if "$env:TEMP" in cmd_str:
+        if "%TEMP%" in cmd_str:
             return _make_subprocess_result("52428800")  # 50 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
+        elif "%windir%\\Temp" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
         elif "SoftwareDistribution" in cmd_str:
             return _make_subprocess_result("5242880")  # 5 MB
@@ -67,9 +67,9 @@ def _fake_run_large_temp():
             cmd_str = cmd
 
         # 2 GB in temp, rest normal
-        if "$env:TEMP" in cmd_str:
+        if "%TEMP%" in cmd_str:
             return _make_subprocess_result("2147483648")  # 2 GB
-        elif "C:\\Windows\\Temp" in cmd_str:
+        elif "%windir%\\Temp" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
         elif "SoftwareDistribution" in cmd_str:
             return _make_subprocess_result("5242880")  # 5 MB
@@ -89,9 +89,9 @@ def _fake_run_large_windows_update():
         else:
             cmd_str = cmd
 
-        if "$env:TEMP" in cmd_str:
+        if "%TEMP%" in cmd_str:
             return _make_subprocess_result("52428800")  # 50 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
+        elif "%windir%\\Temp" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
         elif "SoftwareDistribution" in cmd_str:
             return _make_subprocess_result("3221225472")  # 3 GB
@@ -111,9 +111,9 @@ def _fake_run_full_recycle_bin():
         else:
             cmd_str = cmd
 
-        if "$env:TEMP" in cmd_str:
+        if "%TEMP%" in cmd_str:
             return _make_subprocess_result("52428800")  # 50 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
+        elif "%windir%\\Temp" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
         elif "SoftwareDistribution" in cmd_str:
             return _make_subprocess_result("5242880")  # 5 MB
@@ -205,5 +205,47 @@ def test_win_temp_cleanup_total_reclaimable():
     assert any(f.data.get("type") == "total_reclaimable" for f in result.findings)
     # Total should be sum of all locations
     total_finding = next(f for f in result.findings if f.data.get("type") == "total_reclaimable")
-    # 50 + 10 + 5 + 20 + 30 = 115 MB
-    assert total_finding.data["size_bytes"] == 115 * 1024 * 1024
+    # 50 + 10 + 5 + 20 = 85 MB (Prefetch is listed but Windows manages it, so it is not counted)
+    assert total_finding.data["size_bytes"] == 85 * 1024 * 1024
+
+
+def test_environment_variables_are_expanded_by_powershell_not_left_literal():
+    """Regression: '$env:TEMP' inside single quotes is never expanded, so the folder measured
+    did not exist and always read 0 B."""
+    mod = _get_module()
+    seen = []
+    base = _fake_run_clean()
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    sized = [c for c in seen if "Get-ChildItem" in c]
+    assert sized and all("ExpandEnvironmentVariables" in c for c in sized)
+    assert not any("'$env:" in c for c in sized)
+
+
+def test_unreadable_folder_is_not_zero_and_is_reported():
+    mod = _get_module()
+    base = _fake_run_clean()
+
+    def run(cmd, **kw):
+        c = " ".join(cmd)
+        if "Prefetch" in c:  # access denied without administrator: script exits 3
+            return _make_subprocess_result("", "Access denied", 3)
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.code == "performance.win_temp_cleanup.couldnt_check"]
+    assert cc and "Prefetch" in cc[0].description
+    assert not any(f.data.get("type") == "prefetch" for f in result.findings)
+
+
+def test_nothing_measurable_is_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=OSError("powershell missing")):
+        result = mod.check(_make_profile())
+    assert result.supported is False

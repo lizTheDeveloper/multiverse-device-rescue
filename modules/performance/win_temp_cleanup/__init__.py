@@ -25,29 +25,48 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["performance.win_temp_cleanup.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check %TEMP% directory
-        temp_size = self._get_directory_size_powershell(r"$env:TEMP")
 
-        # Check C:\Windows\Temp
-        windows_temp_size = self._get_directory_size_powershell(r"C:\Windows\Temp")
+        # Measure each location (None = could not be measured)
+        sizes = {
+            "user_temp": self._get_directory_size_powershell(r"%TEMP%"),
+            "windows_temp": self._get_directory_size_powershell(r"%windir%\Temp"),
+            "windows_update": self._get_directory_size_powershell(
+                r"%windir%\SoftwareDistribution\Download"
+            ),
+            "recycle_bin": self._get_recycle_bin_size(),
+            "prefetch": self._get_directory_size_powershell(r"%windir%\Prefetch"),
+        }
+        labels = {
+            "user_temp": "your temporary files folder",
+            "windows_temp": "the system temporary folder",
+            "windows_update": "the Windows Update download folder",
+            "recycle_bin": "the Recycle Bin",
+            "prefetch": "the Prefetch folder",
+        }
+        not_measured = [labels[k] for k, v in sizes.items() if v is None]
+        if all(v is None for v in sizes.values()):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "None of the temporary-file folders could be measured, so they were "
+                    "not checked. That is not the same as a clean result."
+                ),
+            )
+        temp_size = sizes["user_temp"] or 0
+        windows_temp_size = sizes["windows_temp"] or 0
+        windows_update_size = sizes["windows_update"] or 0
+        recycle_bin_size = sizes["recycle_bin"] or 0
+        prefetch_size = sizes["prefetch"] or 0
 
-        # Check Windows Update cache
-        windows_update_size = self._get_directory_size_powershell(
-            r"C:\Windows\SoftwareDistribution\Download"
-        )
-
-        # Check Recycle Bin
-        recycle_bin_size = self._get_recycle_bin_size()
-
-        # Check Prefetch
-        prefetch_size = self._get_directory_size_powershell(r"C:\Windows\Prefetch")
-
+        # Prefetch is listed but not counted: Windows manages it and rebuilds it.
         total_reclaimable = (
-            temp_size + windows_temp_size + windows_update_size +
-            recycle_bin_size + prefetch_size
+            temp_size + windows_temp_size + windows_update_size + recycle_bin_size
         )
 
         # Create findings for each location
@@ -181,6 +200,22 @@ class Module(ModuleBase):
                 )
             )
 
+        if not_measured:
+            findings.append(
+                Finding(
+                    title="Some folders could not be measured",
+                    description=(
+                        "These could not be measured, so they are not included above: "
+                        + ", ".join(not_measured)
+                        + ". That is not the same as them being empty."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.win_temp_cleanup.couldnt_check",
+                    data={"type": "couldnt_check", "not_measured": not_measured},
+                )
+            )
+
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -188,7 +223,7 @@ class Module(ModuleBase):
 
         for finding in findings.findings:
             finding_type = finding.data.get("type", "unknown")
-            size_str = finding.data.get("size_formatted", "unknown")
+            size_str = finding.data.get("size_formatted", "0 B")
 
             if finding_type == "total_reclaimable":
                 actions.append(
@@ -258,9 +293,9 @@ class Module(ModuleBase):
                     Action(
                         title=f"Prefetch directory: {size_str}",
                         description=(
-                            f"Prefetch data ({size_str}) can typically be removed safely. "
-                            f"It will be regenerated as applications are run. "
-                            f"Use: del /q C:\\Windows\\Prefetch\\*"
+                            f"Prefetch data ({size_str}) is managed by Windows. "
+                            f"Windows rebuilds it as applications are run, so there is "
+                            f"no need to clear it."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -269,57 +304,67 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_directory_size_powershell(self, path: str) -> int:
-        """Get directory size using PowerShell."""
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                f"(Get-ChildItem '{path}' -Recurse -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum",
-            ]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                try:
-                    return int(result.stdout.strip())
-                except ValueError:
-                    return 0
-            return 0
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return 0
+    def _get_directory_size_powershell(self, path: str) -> int | None:
+        """Size in bytes of the files under a folder, or None if it could not be measured.
 
-    def _get_recycle_bin_size(self) -> int:
-        """Get Recycle Bin size using PowerShell."""
+        ``path`` may hold %ENV% variables; they are expanded by PowerShell. (A
+        single-quoted ``'$env:TEMP'`` is never expanded, so that always measured
+        a folder that does not exist and read 0.) A folder that does not exist
+        is 0; a folder that exists but could not be read is None.
+        """
+        template = path.replace("'", "''")
+        script = (
+            f"$p = [Environment]::ExpandEnvironmentVariables('{template}'); "
+            "if (-not (Test-Path -LiteralPath $p)) { 0 } else { "
+            "$e = $null; "
+            "$s = (Get-ChildItem -LiteralPath $p -Recurse -Force -File "
+            "-ErrorAction SilentlyContinue -ErrorVariable e | "
+            "Measure-Object Length -Sum).Sum; "
+            "if ($e -and -not $s) { exit 3 } elseif ($s) { [int64]$s } else { 0 } }"
+        )
         try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "$shell = New-Object -ComObject Shell.Application; "
-                "$recycleBin = $shell.Namespace(10); "
-                "if ($recycleBin) { "
-                "($recycleBin.Items() | Measure-Object -Property Size -Sum).Sum "
-                "} else { 0 }",
-            ]
             result = subprocess.run(
-                cmd,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                try:
-                    return int(result.stdout.strip())
-                except ValueError:
-                    return 0
-            return 0
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return 0
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return int(float(result.stdout.strip() or "0"))
+        except ValueError:
+            return None
+
+    def _get_recycle_bin_size(self) -> int | None:
+        """Recycle Bin size in bytes, or None if it could not be measured."""
+        script = (
+            "$shell = New-Object -ComObject Shell.Application; "
+            "$recycleBin = $shell.Namespace(10); "
+            "if ($recycleBin) { "
+            "$s = ($recycleBin.Items() | Measure-Object -Property Size -Sum).Sum; "
+            "if ($s) { [int64]$s } else { 0 } "
+            "} else { exit 3 }"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return int(float(result.stdout.strip() or "0"))
+        except ValueError:
+            return None
 
 
 def _fmt_bytes(n: int) -> str:
