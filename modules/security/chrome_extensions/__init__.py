@@ -28,52 +28,47 @@ class Module(ModuleBase):
         "security.chrome_extensions.broad_permissions",
         "security.chrome_extensions.extension_bloat",
         "security.chrome_extensions.installed_extensions",
+        "security.chrome_extensions.couldnt_check",
     ]
 
-    # Permissions that are considered broad/dangerous
-    BROAD_PERMISSIONS = {
-        "all_urls",
-        "<all_urls>",
-        "tabs",
-        "webRequest",
-        "webRequestBlocking",
-        "activeTab",
-        "scripting",
-    }
+    # Host patterns that mean "every website".
+    ALL_SITE_PATTERNS = {"<all_urls>", "*://*/*", "http://*/*", "https://*/*"}
+    # Powers that let an extension control or intercept your browsing, on top of
+    # being able to read every site. (activeTab is narrow - only the tab you click
+    # on - and is NOT broad. "tabs" only exposes page addresses and titles.)
+    RISKY_PERMISSIONS = {"webRequestBlocking", "debugger", "proxy"}
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Scan Chrome extensions directory
-        extensions = self._scan_chrome_extensions()
+        all_found, unreadable = self._scan_chrome_extensions_with_errors()
+        extensions = {k: v for k, v in all_found.items() if not v.get("disabled")}
+        switched_off = sorted(v["name"] for v in all_found.values() if v.get("disabled"))
         total_count = len(extensions)
 
-        # Build extension info with permissions
         extension_info = {}
-        extensions_with_broad_perms = []
-
+        warn_list = []   # (name, all_sites, risky)
+        all_site_names = []
         for ext_id, ext_data in extensions.items():
             name = ext_data.get("name", ext_id)
-            permissions = ext_data.get("permissions", [])
-            extension_info[name] = permissions
+            perms = ext_data.get("permissions", [])
+            extension_info[name] = perms
+            if ext_data.get("all_sites"):
+                all_site_names.append(name)
+                risky = sorted(p for p in perms if p in self.RISKY_PERMISSIONS)
+                if risky:
+                    warn_list.append((name, risky))
 
-            # Check for broad permissions
-            broad_perms = [p for p in permissions if p in self.BROAD_PERMISSIONS]
-            if broad_perms:
-                extensions_with_broad_perms.append((name, broad_perms))
-
-        # Flag WARNING for extensions with broad permissions
-        for ext_name, broad_perms in extensions_with_broad_perms:
+        for ext_name, risky in warn_list:
             findings.append(
                 Finding(
                     title=f"Extension with broad permissions: {ext_name}",
                     description=(
-                        f"The extension '{ext_name}' asks for wide access to your browsing "
-                        f"data. Specifically, it requests: {', '.join(sorted(broad_perms))}. "
-                        "In plain terms, this allows the extension to see what you do "
-                        "on almost any website, not just the one it was designed for. "
-                        "This is a common feature for useful tools, but it also means "
-                        "a compromised or malicious extension could track your activity. "
+                        f"The extension '{ext_name}' can read and change what you see on "
+                        f"every website, and it also asks for: {', '.join(risky)}. "
+                        "That combination lets an extension watch or alter almost "
+                        "everything you do in the browser. Many useful tools ask for "
+                        "this, but a compromised or malicious extension could abuse it. "
                         "If you do not recognize this extension or no longer use it, "
                         "it is a good idea to remove it.\n\n"
                         "What to do: Go to chrome://extensions in your browser, find "
@@ -86,42 +81,51 @@ class Module(ModuleBase):
                     data={
                         "check": "broad_permissions",
                         "extension": ext_name,
-                        "permissions": broad_perms,
+                        "permissions": risky + ["all websites"],
                     },
                 )
             )
 
-        # Flag WARNING if too many extensions (>10)
-        if total_count > 10:
+        # Too many extensions in a single Chrome profile
+        per_profile_max = max((len(v) for v in self._profile_counts.values()), default=0)
+        if per_profile_max > 10:
             findings.append(
                 Finding(
-                    title=f"High number of Chrome extensions: {total_count}",
+                    title=f"High number of Chrome extensions: {per_profile_max}",
                     description=(
-                        f"You have {total_count} extensions installed in Chrome. Having "
-                        "many extensions can slow down your browser and use more memory. "
-                        "It also increases the chance that one of them is outdated or "
-                        "unsafe. Keeping only the extensions you actually use helps your "
-                        "browser run smoothly and securely.\n\n"
+                        f"One of your Chrome profiles has {per_profile_max} extensions "
+                        "installed. Having many extensions can slow down your browser "
+                        "and use more memory. It also increases the chance that one of "
+                        "them is outdated or unsafe. Keeping only the extensions you "
+                        "actually use helps your browser run smoothly and securely.\n\n"
                         "What to do: Go to chrome://extensions and remove any you don't "
                         "use or don't recognize."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
                     code="security.chrome_extensions.extension_bloat",
-                    data={"check": "extension_bloat", "count": total_count},
+                    data={"check": "extension_bloat", "count": per_profile_max},
                 )
             )
 
-        # Flag INFO listing all installed extensions with their permissions
-        if extensions:
-            ext_list_str = self._format_extensions_list(extension_info)
+        if extensions or switched_off:
+            ext_list_str = self._format_extensions_list(extension_info, set(all_site_names))
             findings.append(
                 Finding(
                     title=f"Chrome extensions installed: {total_count}",
                     description=(
-                        f"Found {total_count} Chrome extension(s) installed:\n"
+                        f"Found {total_count} Chrome extension(s) across "
+                        f"{len(self._profile_counts)} profile(s); "
+                        f"{len(all_site_names)} of them can read and change every website "
+                        "(marked below):\n"
                         f"{ext_list_str}\n"
-                        "Review these extensions regularly to ensure they are trusted and necessary. "
+                        + (
+                            f"{len(switched_off)} more are installed but switched off "
+                            "(not running, so not counted or checked): "
+                            + ", ".join(switched_off) + ".\n"
+                            if switched_off else ""
+                        )
+                        + "Review these extensions regularly to ensure they are trusted and necessary. "
                         "Malicious extensions can steal data, track browsing, and inject unwanted content."
                     ),
                     severity=Severity.INFO,
@@ -131,7 +135,24 @@ class Module(ModuleBase):
                         "check": "installed_extensions",
                         "extensions": extension_info,
                         "count": total_count,
+                        "all_sites": sorted(all_site_names),
+                        "switched_off": switched_off,
                     },
+                )
+            )
+
+        if unreadable:
+            findings.append(
+                Finding(
+                    title="Couldn't check some Chrome extensions",
+                    description=(
+                        "These could not be read, so they were not checked (that is not "
+                        "the same as being fine): " + "; ".join(unreadable) + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.chrome_extensions.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": unreadable},
                 )
             )
 
@@ -209,81 +230,129 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
+    _profile_counts: dict = {}
+
     def _scan_chrome_extensions(self) -> dict:
-        """Scan Chrome extensions directory and return extension data.
+        return self._scan_chrome_extensions_with_errors()[0]
 
-        Returns dict mapping extension_id -> {name, permissions}.
-        Returns {} if directory doesn't exist or on any error.
+    def _scan_chrome_extensions_with_errors(self) -> tuple[dict, list[str]]:
+        """Read every Chrome profile's extensions.
+
+        Returns ({extension_id: {name, permissions, all_sites, profiles}}, unreadable)
+        where unreadable lists what could not be read.
         """
+        self._profile_counts = {}
+        unreadable: list[str] = []
+        merged: dict = {}
+        base = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
         try:
-            extensions_dir = (
-                Path.home()
-                / "Library"
-                / "Application Support"
-                / "Google"
-                / "Chrome"
-                / "Default"
-                / "Extensions"
+            if not base.exists():
+                return {}, []
+            profiles = sorted(
+                d for d in base.iterdir()
+                if d.is_dir() and (d.name == "Default" or d.name.startswith("Profile "))
+                and (d / "Extensions").is_dir()
             )
-            if not extensions_dir.exists():
-                return {}
+        except OSError:
+            return {}, ["Chrome's folder could not be listed"]
 
-            extensions = {}
-            for ext_dir in extensions_dir.iterdir():
-                if not ext_dir.is_dir():
-                    continue
-
+        for prof in profiles:
+            disabled = self._disabled_ids(prof)
+            ids = set()
+            try:
+                ext_dirs = [d for d in (prof / "Extensions").iterdir() if d.is_dir()]
+            except OSError:
+                unreadable.append(f"the extensions of Chrome profile '{prof.name}'")
+                continue
+            for ext_dir in ext_dirs:
                 ext_id = ext_dir.name
-                # Chrome extension directories can have version subdirectories
-                # Find the highest version directory
-                version_dirs = [d for d in ext_dir.iterdir() if d.is_dir()]
+                is_off = ext_id in disabled
+                try:
+                    version_dirs = sorted(d for d in ext_dir.iterdir() if d.is_dir())
+                except OSError:
+                    unreadable.append(f"extension {ext_id}")
+                    continue
                 if not version_dirs:
                     continue
-
-                # Use the first (usually only) version directory
-                version_dir = version_dirs[0]
+                version_dir = version_dirs[-1]
                 manifest_path = version_dir / "manifest.json"
+                if not manifest_path.exists():
+                    continue
+                try:
+                    with open(manifest_path, "r") as f:
+                        manifest = json.load(f)
+                except (ValueError, OSError):
+                    unreadable.append(f"extension {ext_id} (its manifest could not be read)")
+                    ids.add(ext_id)
+                    continue
+                if not is_off:
+                    ids.add(ext_id)
+                if ext_id in merged:
+                    merged[ext_id]["profiles"].append(prof.name)
+                    if not is_off:
+                        merged[ext_id]["disabled"] = False
+                    continue
+                perms = [p for p in manifest.get("permissions", []) if isinstance(p, str)]
+                hosts = [p for p in manifest.get("host_permissions", []) if isinstance(p, str)]
+                scripts = [
+                    m
+                    for c in manifest.get("content_scripts", []) if isinstance(c, dict)
+                    for m in c.get("matches", []) if isinstance(m, str)
+                ]
+                all_sites = any(
+                    x in self.ALL_SITE_PATTERNS or x == "all_urls"
+                    for x in perms + hosts + scripts
+                )
+                merged[ext_id] = {
+                    "name": self._extension_name(manifest, version_dir, ext_id),
+                    "permissions": perms + hosts,
+                    "all_sites": all_sites,
+                    "disabled": is_off,
+                    "profiles": [prof.name],
+                }
+            self._profile_counts[prof.name] = ids
+        return merged, unreadable
 
-                if manifest_path.exists():
-                    try:
-                        with open(manifest_path, "r") as f:
-                            manifest = json.load(f)
-                        name = manifest.get("name", ext_id)
-                        permissions = manifest.get("permissions", [])
-                        extensions[ext_id] = {
-                            "name": name,
-                            "permissions": permissions,
-                        }
-                    except (json.JSONDecodeError, IOError):
-                        # If manifest parsing fails, still record the extension
-                        extensions[ext_id] = {
-                            "name": ext_id,
-                            "permissions": [],
-                        }
+    @staticmethod
+    def _disabled_ids(profile_dir: Path) -> set:
+        """Extensions the person has switched off (Chrome records disable_reasons)."""
+        out = set()
+        for fname in ("Secure Preferences", "Preferences"):
+            try:
+                with open(profile_dir / fname, "r") as f:
+                    settings = json.load(f).get("extensions", {}).get("settings", {})
+            except (OSError, ValueError, AttributeError):
+                continue
+            for ext_id, st in settings.items():
+                if isinstance(st, dict) and (st.get("disable_reasons") or st.get("state") == 0):
+                    out.add(ext_id)
+        return out
 
-            return extensions
-        except OSError:
-            return {}
-        except Exception:
-            return {}
+    @staticmethod
+    def _extension_name(manifest: dict, version_dir: Path, ext_id: str) -> str:
+        """The extension's name, looking up __MSG_key__ in its _locales."""
+        name = manifest.get("name") or ext_id
+        if isinstance(name, str) and name.startswith("__MSG_") and name.endswith("__"):
+            key = name[6:-2].lower()
+            locales = [manifest.get("default_locale"), "en", "en_US"]
+            for loc in [l for l in locales if l]:
+                try:
+                    with open(version_dir / "_locales" / loc / "messages.json", "r") as f:
+                        msgs = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                for k, v in msgs.items():
+                    if k.lower() == key and isinstance(v, dict) and v.get("message"):
+                        return v["message"]
+            return f"an extension without a readable name ({ext_id[:12]}...)"
+        return name if isinstance(name, str) else ext_id
 
-    def _format_extensions_list(self, extension_info: dict) -> str:
-        """Format extension info for display.
-
-        Args:
-            extension_info: dict mapping extension name -> permissions list
-
-        Returns:
-            Formatted string with extension names and permissions.
-        """
+    def _format_extensions_list(self, extension_info: dict, all_sites: set | None = None) -> str:
+        """Format extension info for display."""
+        all_sites = all_sites or set()
         lines = []
         for name in sorted(extension_info.keys()):
             perms = extension_info[name]
-            if perms:
-                perm_str = ", ".join(perms[:3])  # Show first 3 permissions
-                if len(perms) > 3:
-                    perm_str += f", +{len(perms) - 3} more"
-                lines.append(f"  • {name} [{perm_str}]")
-            else:
-                lines.append(f"  • {name}")
+            mark = " (reads all sites)" if name in all_sites else ""
+            lines.append(f"  - {name}{mark}")
         return "\n".join(lines)
