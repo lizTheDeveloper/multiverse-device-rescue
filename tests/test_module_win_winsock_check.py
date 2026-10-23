@@ -24,6 +24,48 @@ def sample_profile():
     )
 
 
+# Real `netsh winsock show catalog` layout: one block per entry, with
+# "Entry Type:", "Description:" and "Catalog Entry ID:" lines.
+def _block(desc, entry_id, kind="Base Service Provider"):
+    return (
+        "Winsock Catalog Provider Entry\n"
+        "------------------------------------------------------\n"
+        f"Entry Type:                         {kind}\n"
+        f"Description:                        {desc}\n"
+        "Provider ID:                        {E70F1AA0-AB8B-11CF-8CA3-00805F48A192}\n"
+        "Provider Path:                      %SystemRoot%\\system32\\mswsock.dll\n"
+        f"Catalog Entry ID:                   {entry_id}\n"
+        "Version:                            2\n"
+        "Address Family:                     2\n"
+        "Max Address Length:                 16\n\n"
+    )
+
+
+def _catalog(n, lsps=()):
+    out = "\n".join(_block(f"MSAFD Provider {i} [TCP/IP]", 1000 + i) for i in range(n))
+    for j, name in enumerate(lsps):
+        out += _block(name, 2000 + j, kind="Layered Service Provider")
+    return out
+
+
+TCPIP_DEFAULT = (
+    "\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\n"
+    "    ICSDomain    REG_SZ    mshome.net\n"
+    "    DhcpNameServer    REG_SZ    192.168.1.1 8.8.8.8\n"
+    "    UseDomainNameDevolution    REG_DWORD    0x1\n"
+)
+
+
+def _run(winsock, tcpip, winsock_rc=0, tcpip_rc=0):
+    return mock.patch(
+        "subprocess.run",
+        side_effect=[
+            mock.Mock(returncode=winsock_rc, stdout=winsock),
+            mock.Mock(returncode=tcpip_rc, stdout=tcpip),
+        ],
+    )
+
+
 class TestWinsockCheck:
     def test_module_metadata(self, module):
         assert module.name == "win_winsock_check"
@@ -31,209 +73,87 @@ class TestWinsockCheck:
         assert module.platforms == [Platform.WIN32]
         assert module.risk_level.value == "safe"
 
-    def test_healthy_winsock_and_tcpip(self, module, sample_profile):
-        """Test when Winsock and TCP/IP are healthy."""
-        winsock_output = """
-Catalog Entries:
-  Entry 1:  Transport: TCP
-  Entry 2:  Transport: UDP
-  Entry 3:  Transport: DCCP
-  Entry 4:  Transport: PGM
-  Entry 5:  Transport: SCTP
-        """
-
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DefaultTTL    REG_DWORD    0x40
-    KeepAliveTime REG_DWORD    0x6ddd0
-    SynAttackProtect REG_DWORD 0x1
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
+    def test_normal_machine_has_only_information(self, module, sample_profile):
+        with _run(_catalog(24), TCPIP_DEFAULT):
             result = module.check(sample_profile)
+        assert all(f.severity == Severity.INFO for f in result.findings)
+        assert {f.data["check"] for f in result.findings} == {"winsock_healthy", "tcpip_normal"}
 
-            assert len(result.findings) >= 1
-            # Should have at least one informational finding
-            info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-            assert len(info_findings) >= 1
-
-    def test_excessive_winsock_entries(self, module, sample_profile):
-        """Test detection of excessive Winsock catalog entries."""
-        winsock_output = "\n".join([f"  Entry {i}:  Transport: TEST" for i in range(1, 36)])
-
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DefaultTTL    REG_DWORD    0x40
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
+    def test_entries_are_counted_once_each(self, module, sample_profile):
+        """Regression: 'Entry Type:' and 'Catalog Entry ID:' both matched, so the count doubled
+        and every PC passed the '>30' threshold."""
+        with _run(_catalog(24), TCPIP_DEFAULT):
             result = module.check(sample_profile)
+        healthy = [f for f in result.findings if f.data["check"] == "winsock_healthy"][0]
+        assert healthy.data["entry_count"] == 24
 
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert any("unusually long" in f.title.lower() for f in warning_findings)
-
-    def test_suspicious_lsps_detected(self, module, sample_profile):
-        """Test detection of suspicious Layered Service Providers."""
-        winsock_output = """
-Catalog Entries:
-  Entry 1:  Transport: TCP
-  Layered Service Provider = Symantec LSP
-  Entry 2:  Transport: UDP
-  Layered Service Provider = Norton Internet Security LSP
-        """
-
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DefaultTTL    REG_DWORD    0x40
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
+    def test_long_catalog_is_information(self, module, sample_profile):
+        with _run(_catalog(60), TCPIP_DEFAULT):
             result = module.check(sample_profile)
+        f = [f for f in result.findings if f.data["check"] == "excessive_winsock_entries"]
+        assert f and f[0].severity == Severity.INFO and f[0].data["entry_count"] == 60
 
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert any("leftover software" in f.title.lower() for f in warning_findings)
-
-    def test_unusual_ttl(self, module, sample_profile):
-        """Test detection of unusual TTL values."""
-        winsock_output = """
-Catalog Entries:
-  Entry 1:  Transport: TCP
-  Entry 2:  Transport: UDP
-        """
-
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DefaultTTL    REG_DWORD    0x8
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
+    def test_layered_service_providers_are_named_from_description(self, module, sample_profile):
+        with _run(_catalog(10, lsps=("Acme VPN Filter",)), TCPIP_DEFAULT):
             result = module.check(sample_profile)
+        f = [f for f in result.findings if f.data["check"] == "suspicious_lsps"]
+        assert f and f[0].data["lsps"] == ["Acme VPN Filter"]
+        assert f[0].severity == Severity.INFO
+        assert "leftover" not in f[0].title.lower()
 
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert any("look unusual" in f.title.lower() for f in warning_findings)
-
-    def test_winsock_query_failed(self, module, sample_profile):
-        """Test handling of failed Winsock query."""
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(returncode=1, stdout="")
-
+    def test_unusual_ttl_is_information(self, module, sample_profile):
+        tcpip = TCPIP_DEFAULT + "    DefaultTTL    REG_DWORD    0x8\n"
+        with _run(_catalog(5), tcpip):
             result = module.check(sample_profile)
+        f = [f for f in result.findings if f.data["check"] == "unusual_tcpip_params"]
+        assert f and "DefaultTTL=8" in f[0].data["parameters"]
 
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert any("could not check" in f.title.lower() for f in warning_findings)
+    def test_disabled_components_does_not_mean_ipv4_is_off(self, module, sample_profile):
+        """Regression: DisabledComponents 0x20/0xFF is an IPv6 setting; it never switches IPv4 off."""
+        for value in ("0x20", "0xff"):
+            tcpip = TCPIP_DEFAULT + f"    DisabledComponents    REG_DWORD    {value}\n"
+            with _run(_catalog(5), tcpip):
+                result = module.check(sample_profile)
+            assert not any("ipv4" in f.title.lower() for f in result.findings)
+            assert not [f for f in result.findings if f.severity != Severity.INFO]
 
-    def test_fix_winsock_catalog_failed(self, module, sample_profile):
-        """Test fix action for failed Winsock catalog query."""
-        check_result = module.check(sample_profile)
+    def test_registry_strings_with_spaces_are_kept_whole(self):
+        from modules.integrity.win_winsock_check import _parse_tcpip_parameters
+        params = _parse_tcpip_parameters(TCPIP_DEFAULT)
+        assert params["DhcpNameServer"] == "192.168.1.1 8.8.8.8"
 
-        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")):
-            fix_result = module.fix(check_result, Mode.AUTO)
+    def test_winsock_query_failed_is_not_clean(self, module, sample_profile):
+        with _run("", TCPIP_DEFAULT, winsock_rc=1):
+            result = module.check(sample_profile)
+        cc = [f for f in result.findings if f.code == "integrity.win_winsock_check.couldnt_check"]
+        assert cc and cc[0].severity == Severity.INFO
+        assert not any(f.data["check"] == "winsock_healthy" for f in result.findings)
 
-            assert len(fix_result.actions) > 0
-            assert all(a.success for a in fix_result.actions)
+    def test_untranslatable_catalog_output_is_not_clean(self, module, sample_profile):
+        german = "Winsock-Katalogbereitstellungseintrag\n-----\nEintragstyp: Basisdienstanbieter\n"
+        with _run(german, TCPIP_DEFAULT):
+            result = module.check(sample_profile)
+        assert not any(f.data["check"] == "winsock_healthy" for f in result.findings)
+        assert any(f.data["check"] == "winsock_catalog_failed" for f in result.findings)
 
-    def test_fix_excessive_entries(self, module, sample_profile):
-        """Test fix action for excessive Winsock entries."""
-        winsock_output = "\n".join([f"  Entry {i}:  Transport: TEST" for i in range(1, 36)])
-        tcpip_output = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters" + "\n    DefaultTTL    REG_DWORD    0x40"
+    def test_tcpip_query_failed_is_not_clean(self, module, sample_profile):
+        with _run(_catalog(5), "", tcpip_rc=1):
+            result = module.check(sample_profile)
+        assert any(f.data["check"] == "tcpip_query_failed" for f in result.findings)
+        assert not any(f.data["check"] == "tcpip_normal" for f in result.findings)
 
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
+    @pytest.mark.parametrize("exc", [TimeoutError(), OSError("Command not found")])
+    def test_subprocess_errors_are_not_clean(self, module, sample_profile, exc):
+        with mock.patch("subprocess.run", side_effect=exc):
+            result = module.check(sample_profile)
+        codes = [f.code for f in result.findings]
+        assert codes.count("integrity.win_winsock_check.couldnt_check") == 2
 
+    def test_fix_actions_succeed(self, module, sample_profile):
+        with _run(_catalog(60, lsps=("Acme VPN Filter",)), TCPIP_DEFAULT + "    DefaultTTL    REG_DWORD    0x8\n"):
             check_result = module.check(sample_profile)
-            fix_result = module.fix(check_result, Mode.AUTO)
-
-            assert len(fix_result.actions) > 0
-            assert any("reset" in a.title.lower() for a in fix_result.actions)
-
-    def test_ipv4_disabled(self, module, sample_profile):
-        """Test detection of disabled IPv4."""
-        winsock_output = """
-Catalog Entries:
-  Entry 1:  Transport: TCP
-        """
-
-        # DisabledComponents with bit 5 set (0x20) = IPv4 disabled
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DisabledComponents    REG_DWORD    0x20
-    DefaultTTL    REG_DWORD    0x40
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
-            result = module.check(sample_profile)
-
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert any("ipv4" in f.title.lower() for f in warning_findings)
-
-    def test_subprocess_timeout(self, module, sample_profile):
-        """Test handling of subprocess timeout."""
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = TimeoutError()
-
-            result = module.check(sample_profile)
-
-            # Should have warning about failed query
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert len(warning_findings) > 0
-
-    def test_subprocess_oserror(self, module, sample_profile):
-        """Test handling of OS errors during subprocess call."""
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = OSError("Command not found")
-
-            result = module.check(sample_profile)
-
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert len(warning_findings) > 0
-
-    def test_multiple_warnings(self, module, sample_profile):
-        """Test case with multiple issues."""
-        winsock_output = "\n".join([f"  Entry {i}:  Transport: TEST" for i in range(1, 36)])
-        winsock_output += "\n  Layered Service Provider = Norton Internet Security"
-
-        tcpip_output = r"""
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters
-    DefaultTTL    REG_DWORD    0x8
-    KeepAliveTime REG_DWORD    0x3a98
-        """
-
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                mock.Mock(returncode=0, stdout=winsock_output),
-                mock.Mock(returncode=0, stdout=tcpip_output),
-            ]
-
-            result = module.check(sample_profile)
-
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            # Should have warnings for excessive entries, LSPs, and unusual TTL
-            assert len(warning_findings) >= 2
+        fix_result = module.fix(check_result, Mode.AUTO)
+        assert len(fix_result.actions) > 0
+        assert all(a.success for a in fix_result.actions)
+        assert any("reset" in a.title.lower() for a in fix_result.actions)
+        assert not any("netsh winsock remove provider" in a.description for a in fix_result.actions)
