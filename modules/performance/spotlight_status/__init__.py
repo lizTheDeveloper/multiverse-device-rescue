@@ -43,15 +43,30 @@ class Module(ModuleBase):
         # Parse mdutil output to determine if indexing is enabled
         # Note: "Indexing enabled" vs "Indexing disabled" indicates the state
         # To detect if it's actively indexing, we check for absence of "(Spotlight is waiting)"
+        # `mdutil -s /` prints "Indexing enabled." or "Indexing disabled." (also
+        # "Error: ..." / "Indexing and searching disabled."). It does NOT say whether
+        # Spotlight is busy right now, so we never claim it is scanning.
         indexing_enabled = False
         indexing_active = False
+        recognised = False
 
         for line in status_output.split("\n"):
-            if "Indexing enabled" in line:
+            low = line.lower()
+            if "indexing enabled" in low:
                 indexing_enabled = True
-                # If it says "Indexing enabled" but doesn't mention waiting, it's likely active
-                if "waiting" not in line.lower():
-                    indexing_active = True
+                recognised = True
+            elif "disabled" in low and "indexing" in low:
+                recognised = True
+
+        if not recognised:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Spotlight's status could not be read, so nothing was checked."
+                ),
+            )
 
         # Check Spotlight index size
         spotlight_index_path = Path.home() / ".Spotlight-V100"
@@ -97,13 +112,15 @@ class Module(ModuleBase):
             )
         else:
             # Info finding about current status
-            index_size_str = _fmt_bytes(index_size_bytes) if index_accessible else "unknown"
+            index_size_part = (
+                f"Index size: {_fmt_bytes(index_size_bytes)}. " if index_accessible else ""
+            )
             findings.append(
                 Finding(
                     title="Spotlight indexing status",
                     description=(
                         f"Indexing is {'enabled' if indexing_enabled else 'disabled'}. "
-                        f"Index size: {index_size_str}. "
+                        f"{index_size_part}"
                         f"Excluded paths: {len(excluded_paths)}"
                     ),
                     severity=Severity.INFO,

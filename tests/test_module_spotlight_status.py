@@ -44,7 +44,7 @@ def _fake_run_indexing_active():
 
         if "mdutil -s" in cmd_str:
             return _make_subprocess_result(
-                stdout="/: Indexing enabled.\n"
+                stdout="/:\n\tIndexing enabled. \n"
             )
         elif "defaults read" in cmd_str and "Spotlight" in cmd_str:
             return _make_subprocess_result(stderr="", returncode=1)
@@ -62,7 +62,7 @@ def _fake_run_indexing_disabled():
 
         if "mdutil -s" in cmd_str:
             return _make_subprocess_result(
-                stdout="/: Indexing disabled.\n"
+                stdout="/:\n\tIndexing disabled.\n"
             )
         elif "defaults read" in cmd_str and "Spotlight" in cmd_str:
             return _make_subprocess_result(stderr="", returncode=1)
@@ -80,7 +80,7 @@ def _fake_run_indexing_enabled():
 
         if "mdutil -s" in cmd_str:
             return _make_subprocess_result(
-                stdout="/: Indexing enabled. (Indexing enabled, Spotlight is waiting to be used)\n"
+                stdout="/:\n\tIndexing enabled. \n"
             )
         elif "defaults read" in cmd_str and "Spotlight" in cmd_str:
             return _make_subprocess_result(
@@ -107,8 +107,9 @@ def _fake_run_mdutil_timeout():
     return fake_run
 
 
-def test_spotlight_active():
-    """Test detection of active Spotlight indexing (WARNING)"""
+def test_idle_indexing_enabled_is_not_reported_as_scanning():
+    """Real `mdutil -s /` on an idle Mac prints "/:\n\tIndexing enabled. " --
+    that is the normal state, not "currently scanning"."""
     module = _get_module()
     profile = _make_profile()
 
@@ -118,9 +119,10 @@ def test_spotlight_active():
 
     assert len(result.findings) == 1
     finding = result.findings[0]
-    assert finding.severity == Severity.WARNING
-    assert "currently scanning" in finding.title
-    assert finding.data["indexing_active"] is True
+    assert finding.severity == Severity.INFO
+    assert finding.data["indexing_active"] is False
+    assert finding.data["indexing_enabled"] is True
+    assert "scanning" not in finding.title.lower()
 
 
 def test_spotlight_disabled():
@@ -182,11 +184,10 @@ def test_mdutil_timeout():
         with patch("os.walk", return_value=[]):
             result = module.check(profile)
 
-    # Should still return a finding with INFO severity and default values
-    assert len(result.findings) == 1
-    finding = result.findings[0]
-    assert finding.severity == Severity.INFO
-    assert finding.data["indexing_enabled"] is False
+    # Couldn't read the status: that is "not checked", never "disabled".
+    assert result.supported is False
+    assert result.unsupported_reason
+    assert not result.findings
 
 
 def test_index_size_calculation():
@@ -216,24 +217,6 @@ def test_index_size_calculation():
     # Total size: 1024 + 2048 + 4096 = 7168 bytes
     assert finding.data["index_size_bytes"] == 7168
     assert finding.data["index_accessible"] is True
-
-
-def test_fix_with_active_indexing():
-    """Test fix recommendation when indexing is active"""
-    module = _get_module()
-    profile = _make_profile()
-
-    with patch("subprocess.run", side_effect=_fake_run_indexing_active()):
-        with patch("os.walk", return_value=[]):
-            check_result = module.check(profile)
-
-    fix_result = module.fix(check_result, Mode.AUTO)
-
-    assert len(fix_result.actions) == 1
-    action = fix_result.actions[0]
-    assert "Wait for Spotlight indexing" in action.title
-    assert action.success is True
-    assert action.risk_level == RiskLevel.SAFE
 
 
 def test_fix_with_disabled_indexing():
