@@ -39,7 +39,22 @@ class Module(ModuleBase):
 
         # Query antivirus products from Security Center 2
         av_products = self._get_antivirus_products()
+        if av_products is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows Security Center did not answer (it is missing on Windows "
+                    "Server and can fail to respond), so installed antivirus programs "
+                    "were not checked. That is not the same as having none."
+                ),
+            )
         defender_status = self._get_defender_status()
+        for av in av_products:
+            if "defender" in av["name"].lower() and defender_status:
+                age = defender_status.get("AntivirusSignatureAge")
+                if isinstance(age, (int, float)):
+                    av["definition_age_days"] = int(age)
 
         # Check if any AV products are registered
         if not av_products:
@@ -89,9 +104,10 @@ class Module(ModuleBase):
                     )
                 )
 
-            # Check for stale definitions
+            # Check for stale definitions, but only for products that are scanning
+            active = [av for av in av_products if av.get("real_time_enabled")]
             oldest_definition_age = None
-            for av in av_products:
+            for av in active:
                 if av.get("definition_age_days") is not None:
                     if oldest_definition_age is None:
                         oldest_definition_age = av["definition_age_days"]
@@ -99,12 +115,19 @@ class Module(ModuleBase):
                         oldest_definition_age = max(
                             oldest_definition_age, av["definition_age_days"]
                         )
+            flagged_out_of_date = [
+                av["name"] for av in active if av.get("definitions_out_of_date")
+            ]
 
-            if oldest_definition_age is not None and oldest_definition_age > 7:
+            if (oldest_definition_age is not None and oldest_definition_age > 7) or (
+                oldest_definition_age is None and flagged_out_of_date
+            ):
                 findings.append(
                     Finding(
                         title=(
                             f"Your antivirus definitions are {int(oldest_definition_age)} days old"
+                            if oldest_definition_age is not None
+                            else "Your antivirus definitions are out of date"
                         ),
                         description=(
                             "Your antivirus software has not updated its list of known "
@@ -118,17 +141,24 @@ class Module(ModuleBase):
                         severity=Severity.WARNING,
                         category=self.category,
                         code="security.win_antivirus_status.stale_definitions",
-                        data={"check": "stale_definitions"},
+                        data={
+                            "check": "stale_definitions",
+                            "age_days": oldest_definition_age,
+                            "products": flagged_out_of_date,
+                        },
                     )
                 )
 
             # Check for multiple AV products (potential conflicts)
-            if len(av_products) > 1:
+            # Windows Defender steps aside (passive / off) when another antivirus is
+            # installed, so only several products scanning at once is a conflict.
+            if len(active) > 1:
                 findings.append(
                     Finding(
-                        title=f"You have {len(av_products)} antivirus programs installed",
+                        title=f"{len(active)} antivirus programs are scanning at once",
                         description=(
-                            "Windows sees multiple antivirus programs installed at once. "
+                            "Windows sees multiple antivirus programs actively scanning: "
+                            + ", ".join(av["name"] for av in active) + ". "
                             "This can cause them to fight each other, slowing down your "
                             "computer and potentially creating gaps in protection. This "
                             "is usually the result of installing new software without "
@@ -141,23 +171,29 @@ class Module(ModuleBase):
                         severity=Severity.WARNING,
                         category=self.category,
                         code="security.win_antivirus_status.multiple_av_products",
-                        data={"check": "multiple_av_products", "count": len(av_products)},
+                        data={"check": "multiple_av_products", "count": len(active)},
                     )
                 )
 
             # Report all registered AV products
             product_list = ", ".join(av["name"] for av in av_products)
+
+            def _describe(av):
+                parts = [f"scanning: {'yes' if av['real_time_enabled'] else 'no'}"]
+                if av.get("definition_age_days") is not None:
+                    parts.append(f"definitions {av['definition_age_days']} days old")
+                elif av.get("definitions_out_of_date") is True:
+                    parts.append("definitions out of date")
+                elif av.get("definitions_out_of_date") is False:
+                    parts.append("definitions up to date")
+                return f"{av['name']} ({', '.join(parts)})"
+
             findings.append(
                 Finding(
                     title=f"Antivirus programs on your computer: {product_list}",
                     description=(
                         "The following antivirus products are registered in Windows Security Center: "
-                        + ", ".join(
-                            f"{av['name']} (enabled: {av['enabled']}, "
-                            f"real-time: {av['real_time_enabled']}, "
-                            f"definitions: {av.get('definition_age_days', 'unknown')} days old)"
-                            for av in av_products
-                        )
+                        + ", ".join(_describe(av) for av in av_products)
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -213,13 +249,15 @@ class Module(ModuleBase):
                     ["powershell", "-NoProfile", "-Command", ps_command],
                     capture_output=True,
                     text=True,
+                    timeout=120,
+                    stdin=subprocess.DEVNULL,
                 )
                 success = result.returncode == 0
                 error = None if success else (
                     result.stderr.strip()
                     or "PowerShell command failed (may require Administrator privileges)"
                 )
-            except OSError as e:
+            except (OSError, subprocess.SubprocessError) as e:
                 success = False
                 error = str(e)
 
@@ -237,82 +275,91 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_antivirus_products(self) -> list[dict]:
-        """Query Windows Security Center 2 for registered antivirus products."""
+    def _get_antivirus_products(self) -> list[dict] | None:
+        """Antivirus products registered in Security Center 2.
+
+        Returns [] when Security Center answered with no products, and None when
+        it could not be queried at all (missing on Windows Server, errors).
+        """
+        ps_command = (
+            "$ErrorActionPreference = 'Stop'; "
+            "ConvertTo-Json -Compress -InputObject @(Get-CimInstance -Namespace root/SecurityCenter2 "
+            "-ClassName AntiVirusProduct | ForEach-Object { [pscustomobject]@{ "
+            "displayName = [string]$_.displayName; productState = [int64]$_.productState } })"
+        )
         try:
-            ps_command = (
-                "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | "
-                "Select-Object displayName, productState, pathToSignedReportingExe | ConvertTo-Json"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_command],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-
             if result.returncode != 0 or not result.stdout.strip():
-                return []
+                return None
 
             data = json.loads(result.stdout)
-            if not data:
-                return []
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+            return None
 
-            # Normalize to list
-            products = data if isinstance(data, list) else [data]
-
-            av_list = []
-            for product in products:
-                av_info = {
-                    "name": product.get("displayName", "Unknown"),
-                    "enabled": self._is_product_enabled(product.get("productState", 0)),
-                    "real_time_enabled": self._is_realtime_protection_enabled(
-                        product.get("productState", 0)
-                    ),
+        products = data if isinstance(data, list) else [data]
+        av_list = []
+        for product in products:
+            if not isinstance(product, dict):
+                continue
+            state = product.get("productState", 0)
+            state = state if isinstance(state, int) else 0
+            scanner_on = self._is_realtime_protection_enabled(state)
+            av_list.append(
+                {
+                    "name": product.get("displayName") or "Unknown",
+                    "enabled": scanner_on,
+                    "real_time_enabled": scanner_on,
+                    "definitions_out_of_date": self._definitions_out_of_date(state),
                     "definition_age_days": None,
                 }
-                av_list.append(av_info)
-
-            return av_list
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-            return []
+            )
+        return av_list
 
     def _get_defender_status(self) -> dict | None:
-        """Query Windows Defender specific status including definition age."""
+        """Windows Defender's signature age in days (AntivirusSignatureAge)."""
         try:
             result = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-MpComputerStatus | Select-Object AntivirusSignatureLastUpdated | ConvertTo-Json",
+                    "Get-MpComputerStatus | Select-Object AntivirusSignatureAge | ConvertTo-Json -Compress",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
 
             if result.returncode != 0 or not result.stdout.strip():
                 return None
 
-            return json.loads(result.stdout)
+            data = json.loads(result.stdout)
+            return data if isinstance(data, dict) else None
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
             return None
 
     @staticmethod
     def _is_product_enabled(product_state: int) -> bool:
-        """Decode productState bitmask to check if product is enabled.
-
-        Bit 4 (value 16) indicates enabled/disabled state.
-        """
-        # Bit 4 set = disabled, Bit 4 clear = enabled
-        return (product_state & 0x10) == 0
+        """Same as the real-time state: whether the scanner is on."""
+        return Module._is_realtime_protection_enabled(product_state)
 
     @staticmethod
     def _is_realtime_protection_enabled(product_state: int) -> bool:
-        """Decode productState bitmask to check if real-time protection is enabled.
+        """Decode Security Center's productState: bits 12-15 are the scanner state.
 
-        Bit 8 (value 256) indicates real-time protection status.
+        0 = off, 1 = on, 2 = snoozed, 3 = expired. For example 0x41000 (Avast,
+        on) and 0x61100 (Defender, on) are on; 0x40000 and 0x60100 are off.
         """
-        # Bit 8 set = real-time protection enabled
-        return (product_state & 0x100) != 0
+        return ((product_state >> 12) & 0xF) == 1
+
+    @staticmethod
+    def _definitions_out_of_date(product_state: int) -> bool:
+        """Bits 4-7 of productState: 0 = definitions up to date, 1 = out of date."""
+        return ((product_state >> 4) & 0xF) == 1
