@@ -47,7 +47,7 @@ def _fake_run_no_proxies():
         if "getwebproxy" in cmd_str or "getsecurewebproxy" in cmd_str or "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -65,7 +65,7 @@ def _fake_run_env_proxy_set():
         if "getwebproxy" in cmd_str or "getsecurewebproxy" in cmd_str or "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -83,7 +83,7 @@ def _fake_run_https_proxy_set():
         if "getwebproxy" in cmd_str or "getsecurewebproxy" in cmd_str or "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -101,7 +101,7 @@ def _fake_run_multiple_env_proxies():
         if "getwebproxy" in cmd_str or "getsecurewebproxy" in cmd_str or "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -123,7 +123,7 @@ def _fake_run_networksetup_proxy_enabled():
         elif "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -145,7 +145,7 @@ def _fake_run_pac_url_configured():
         elif "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: No\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: http://malware.local/proxy.pac\n")
+            return _make_subprocess_result("URL: http://malware.local/proxy.pac\nEnabled: Yes\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -167,7 +167,7 @@ def _fake_run_socks_proxy_enabled():
         elif "getsocksfirewallproxy" in cmd_str:
             return _make_subprocess_result("Enabled: Yes\nServer: socks-proxy.example.com\nPort: 1080\n")
         elif "getautoproxyurl" in cmd_str:
-            return _make_subprocess_result("URL: (null)\n")
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -388,3 +388,33 @@ def test_network_proxy_detect_interface_error_handled():
 
     # Should not crash and should still check environment variables
     assert result.has_issues or not result.has_issues  # Either is acceptable
+
+
+def _env_clear():
+    return patch.dict(os.environ, {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}, clear=True)
+
+
+def test_missing_wifi_service_is_not_reported_as_no_proxies():
+    # Real networksetup output for a service name that does not exist (printed to stdout).
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result("** Error: Unable to find item in network database.\n")
+
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=fake_run), _env_clear():
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "no_proxies" for f in result.findings)
+    assert any(f.data.get("check") == "couldnt_check_wifi_proxy" for f in result.findings)
+
+
+def test_pac_url_left_over_but_disabled_is_not_a_warning():
+    # Real output when a PAC address was entered but the switch is off.
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "getautoproxyurl" in cmd_str:
+            return _make_subprocess_result("URL: http://old.example/proxy.pac\nEnabled: No\n")
+        return _make_subprocess_result("Enabled: No\nServer: \nPort: 0\n")
+
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=fake_run), _env_clear():
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "pac_url_detected" for f in result.findings)
