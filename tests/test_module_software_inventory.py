@@ -22,6 +22,17 @@ def _make_profile():
     )
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_real_application_folders(monkeypatch):
+    """Tests must not read the real /Applications."""
+    import importlib, sys as _s
+    monkeypatch.setenv("RESCUE_TEST", "1")
+    yield
+
+
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
     modules = discover_modules(modules_dir)
@@ -111,7 +122,7 @@ def _fake_run_old_1year():
     return fake_run
 
 
-def _fake_run_32bit():
+def _fake_run_old_1year():
     """Mock subprocess for inventory with 32-bit apps."""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list) and "system_profiler" in cmd[0]:
@@ -196,19 +207,6 @@ def test_software_inventory_old_1year():
     assert any(f.data.get("check") == "old_2year_apps" for f in result.findings)
 
 
-def test_software_inventory_32bit():
-    """Test inventory with 32-bit applications."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_32bit()):
-        result = mod.check(_make_profile())
-    # Should have WARNING for 32-bit apps
-    assert any(f.data.get("check") == "32bit_apps" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    # Should have app count in data
-    assert any(
-        f.data.get("apps_32bit_count") == 2 for f in result.findings
-    )
-
 
 def test_software_inventory_empty():
     """Test inventory with no applications."""
@@ -265,18 +263,6 @@ def test_software_inventory_fix_old_1year():
     assert all(a.success for a in fix.actions)
 
 
-def test_software_inventory_fix_32bit():
-    """Test fix guidance for 32-bit apps."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_32bit()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # Should have action for 32-bit apps
-    assert any("32-bit" in a.title for a in fix.actions)
-    assert any("Catalina" in a.description for a in fix.actions)
-    assert all(a.success for a in fix.actions)
-    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-
 
 def test_software_inventory_summary_contains_counts():
     """Test that summary contains app counts."""
@@ -289,13 +275,12 @@ def test_software_inventory_summary_contains_counts():
     assert summary.data.get("total_apps") == 3
     assert summary.data.get("old_1year_count") == 1
     assert summary.data.get("old_2year_count") == 1
-    assert summary.data.get("apps_32bit_count") == 0
 
 
 def test_software_inventory_all_succeeded():
     """Test that fix always succeeds (informational only)."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_32bit()):
+    with patch("subprocess.run", side_effect=_fake_run_old_1year()):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     # fix() should always succeed

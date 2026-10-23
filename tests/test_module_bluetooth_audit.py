@@ -26,43 +26,25 @@ def _get_module():
     return next(m for m in modules if m.name == "bluetooth_audit")
 
 
-# Real `system_profiler SPBluetoothDataType` layout captured on macOS 26.3.1
-# (Apple Silicon), names/addresses/serials replaced with examples.
-REAL = """Bluetooth:
-
-      Bluetooth Controller:
-          Address: 00:11:22:33:44:55
-          State: {state}
-          Chipset: BCM_4388
-          Discoverable: {disc}
-          Firmware Version: 23.3.567.4018
-          Transport: PCIe
-          Vendor ID: 0x004C (Apple)
-{sections}"""
-
-NOT_CONNECTED = """      Not Connected:
-          Example Watch:
-              Address: 00:11:22:33:44:01
-          Example Headphones:
-              Address: 00:11:22:33:44:02
-              Vendor ID: 0x004C
-              Case Version: 1.9.4
-              Minor Type: Headphones
-              Serial Number: SERIAL0001
-          Example Keyboard:
-              Address: 00:11:22:33:44:03
-              Minor Type: Keyboard
-"""
-
-CONNECTED = """      Connected:
-          Example Mouse:
-              Address: 00:11:22:33:44:04
-              Minor Type: Mouse
-"""
+# Shape of `system_profiler -json SPBluetoothDataType` captured on macOS 26.3.1
+# (Apple Silicon); names/addresses replaced with examples.
+import json
 
 
-def real(state="On", disc="Off", sections=NOT_CONNECTED):
-    return REAL.format(state=state, disc=disc, sections=sections)
+def real(state="attrib_on", disc="attrib_off", connected=(), not_connected=("Example Watch", "Example Headphones", "Example Keyboard")):
+    entry = {"controller_properties": {
+        "controller_address": "00:11:22:33:44:55",
+        "controller_chipset": "BCM_4388",
+        "controller_discoverable": disc,
+        "controller_state": state,
+    }}
+    def dev(n):
+        return {n: {"device_address": "00:11:22:33:44:01", "device_minorType": "Keyboard"}}
+    if connected:
+        entry["device_connected"] = [dev(n) for n in connected]
+    if not_connected:
+        entry["device_not_connected"] = [dev(n) for n in not_connected]
+    return json.dumps({"SPBluetoothDataType": [entry]})
 
 
 def _fake_run(output=None, returncode=0):
@@ -99,31 +81,42 @@ def test_real_output_lists_every_paired_device():
 
 
 def test_connected_and_not_connected_both_counted():
-    _, result = _check(real(sections=CONNECTED + NOT_CONNECTED))
+    _, result = _check(real(connected=("Example Mouse",)))
     assert result.findings[0].data["device_count"] == 4
     assert "Example Mouse" in result.findings[0].data["devices"]
 
 
+def test_device_named_like_a_section_header_is_still_counted():
+    """Names are attacker-chosen: 'Connected:' must not hide the devices after it."""
+    names = ("Example Watch", "Connected:", "Not Connected:", "Example Keyboard")
+    _, result = _check(real(connected=("Connected",), not_connected=names))
+    f = result.findings[0]
+    assert f.data["device_count"] == 5
+    for n in names:
+        assert n in f.data["devices"]
+    assert "Example Keyboard" in f.data["devices"]
+
+
 def test_no_devices_is_clean():
-    _, result = _check(real(sections=""))
+    _, result = _check(real(not_connected=()))
     assert result.supported
     assert not result.has_issues
 
 
 def test_discoverable_on_warns():
-    _, result = _check(real(disc="On", sections=""))
+    _, result = _check(real(disc="attrib_on", not_connected=()))
     assert len(result.findings) == 1
     assert result.findings[0].severity == Severity.WARNING
     assert result.findings[0].data["check"] == "discoverable_state"
 
 
 def test_discoverable_and_devices():
-    _, result = _check(real(disc="On"))
+    _, result = _check(real(disc="attrib_on"))
     assert {f.severity for f in result.findings} == {Severity.INFO, Severity.WARNING}
 
 
 def test_bluetooth_off_is_not_flagged():
-    _, result = _check(real(state="Off", sections=""))
+    _, result = _check(real(state="attrib_off", not_connected=()))
     assert not result.has_issues
 
 
@@ -134,7 +127,7 @@ def test_failed_system_profiler_is_not_clean():
 
 
 def test_output_without_controller_is_not_clean():
-    _, result = _check("Bluetooth:\n\n")
+    _, result = _check(json.dumps({"SPBluetoothDataType": [{"device_not_connected": []}]}))
     assert result.supported is False
 
 
@@ -147,7 +140,7 @@ def test_timeout_is_not_clean():
 
 
 def test_fix_discoverable_has_no_invented_command():
-    mod, check = _check(real(disc="On", sections=""))
+    mod, check = _check(real(disc="attrib_on", not_connected=()))
     fix = mod.fix(check, Mode.MANUAL)
     assert len(fix.actions) == 1
     assert "defaults write" not in fix.actions[0].description

@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 from rescue.models import (
@@ -127,55 +128,45 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _read_bluetooth(self) -> dict | None:
-        """Parse `system_profiler SPBluetoothDataType`.
+        """Read `system_profiler -json SPBluetoothDataType`.
 
-        Real layout (macOS 26): a "Bluetooth Controller:" block with
-        "State:" and "Discoverable:" lines, then "Connected:" and/or
-        "Not Connected:" blocks whose children are the paired devices.
+        Structured layout (macOS 26): one object with "controller_properties"
+        ("controller_state", "controller_discoverable": "attrib_on"/"attrib_off")
+        and "device_connected" / "device_not_connected" arrays whose items are
+        {"<device name>": {...}}. Device names are chosen by whoever made the
+        device, so they are only ever read as dictionary keys, never parsed.
         Returns None when the report can't be read or has no controller.
         """
         try:
             result = subprocess.run(
-                ["system_profiler", "SPBluetoothDataType"],
+                ["system_profiler", "-json", "SPBluetoothDataType"],
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
                 timeout=60,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0 or not result.stdout.strip():
+            if result.returncode != 0:
+                return None
+            data = json.loads(result.stdout)
+            entries = data.get("SPBluetoothDataType")
+            if not isinstance(entries, list) or not entries:
+                return None
+            entry = entries[0]
+            props = entry.get("controller_properties")
+            if not isinstance(props, dict):
+                return None
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
             return None
 
-        power_on = None
-        discoverable = None
+        discoverable = {"attrib_on": True, "attrib_off": False}.get(
+            props.get("controller_discoverable")
+        )
+        power_on = {"attrib_on": True, "attrib_off": False}.get(
+            props.get("controller_state")
+        )
         devices: list[str] = []
-        saw_controller = False
-        section_indent = None
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            indent = len(line) - len(line.lstrip())
-            text = line.strip()
-            if text == "Bluetooth Controller:":
-                saw_controller = True
-                continue
-            if text in ("Connected:", "Not Connected:"):
-                section_indent = indent
-                continue
-            if section_indent is not None:
-                if indent <= section_indent:
-                    section_indent = None
-                elif indent == section_indent + 4 and text.endswith(":"):
-                    devices.append(text[:-1])
-                    continue
-                else:
-                    continue
-            if saw_controller and text.startswith("State:"):
-                power_on = text.split(":", 1)[1].strip() == "On"
-            elif saw_controller and text.startswith("Discoverable:"):
-                value = text.split(":", 1)[1].strip()
-                discoverable = True if value == "On" else False if value == "Off" else None
-        if not saw_controller:
-            return None
+        for key in ("device_connected", "device_not_connected"):
+            for item in entry.get(key) or []:
+                if isinstance(item, dict):
+                    devices.extend(str(name) for name in item)
         return {"power_on": power_on, "discoverable": discoverable, "devices": devices}
