@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import re
 from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -34,120 +35,61 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_healthy():
-    """Normal case: audio devices found, not muted, normal volume"""
+# Trimmed real `system_profiler SPAudioDataType` output (macOS 26), names generic.
+REAL_AUDIO = """Audio:
+
+    Devices:
+
+        Monitor:
+
+          Manufacturer: GSM
+          Output Channels: 2
+          Current SampleRate: 48000
+          Transport: HDMI
+          Output Source: Default
+
+        USB Mic:
+
+          Input Channels: 2
+          Manufacturer: Kingston
+          Current SampleRate: 48000
+          Transport: USB
+          Input Source: Default
+
+        MacBook Pro Speakers:
+
+          Default Output Device: Yes
+          Default System Output Device: Yes
+          Manufacturer: Apple Inc.
+          Output Channels: 2
+          Current SampleRate: 48000
+          Transport: Built-in
+          Output Source: MacBook Pro Speakers
+
+        Virtual Audio:
+
+          Input Channels: 2
+          Manufacturer: EMEET
+          Output Channels: 2
+          Transport: Virtual
+"""
+
+
+def _run(volume_text="output volume:75, input volume:76, alert volume:100, output muted:false",
+         audio=REAL_AUDIO, osascript_rc=0, profiler_rc=0):
     def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Microphone:\n"
-                "        Input Channels: 2\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.beep.muted" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "osascript" in cmd_str:
-            return _make_subprocess_result(stdout="75\n")
-        elif "com.apple.sound.default.output" in cmd_str:
-            return _make_subprocess_result(stdout="Internal Speakers\n")
-        return _make_subprocess_result()
-
+        if cmd[0] == "system_profiler":
+            return _make_subprocess_result(audio, returncode=profiler_rc)
+        if cmd[0] == "osascript":
+            return _make_subprocess_result(volume_text + "\n", returncode=osascript_rc)
+        return _make_subprocess_result("", returncode=1)
     return fake_run
 
 
-def _fake_run_muted():
-    """Audio is muted"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.beep.muted" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "osascript" in cmd_str:
-            return _make_subprocess_result(stdout="50\n")
-        return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_low_volume():
-    """Volume is very low"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.beep.muted" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "osascript" in cmd_str:
-            return _make_subprocess_result(stdout="5\n")
-        return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_device_disconnected():
-    """Output device is not in available devices list"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.beep.muted" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "osascript" in cmd_str:
-            return _make_subprocess_result(stdout="70\n")
-        elif "com.apple.sound.default.output" in cmd_str:
-            return _make_subprocess_result(stdout="HDMI Output\n")
-        return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_no_devices():
-    """No audio devices detected"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio:\n"
-                "  No audio devices found.\n"
-            )
-        return _make_subprocess_result()
-
-    return fake_run
+def _check(**kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run(**kw)):
+        return mod.check(_make_profile())
 
 
 def test_audio_config_discovered():
@@ -157,57 +99,51 @@ def test_audio_config_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_audio_config_healthy():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        result = mod.check(_make_profile())
-    # Should have INFO findings about devices, but no warnings
-    assert result.has_issues
-    assert any(f.data.get("check") == "devices_info" for f in result.findings)
+def test_real_output_lists_real_devices_not_the_devices_heading():
+    result = _check()
+    info = next(f for f in result.findings if f.data.get("check") == "devices_info")
+    names = [d["name"] for d in info.data["devices"]]
+    assert names == ["Monitor", "USB Mic", "MacBook Pro Speakers", "Virtual Audio"]
+    assert "Devices" not in names
+    assert info.data["device_count"] == 4
+    types = {d["name"]: d["type"] for d in info.data["devices"]}
+    assert types == {"Monitor": "output", "USB Mic": "input",
+                     "MacBook Pro Speakers": "output", "Virtual Audio": "both"}
+
+
+def test_healthy_has_no_warning():
+    result = _check()
     assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert [f.data["check"] for f in result.findings] == ["devices_info"]
 
 
-def test_audio_config_muted():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_muted()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "audio_muted" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_muted_uses_real_osascript_output():
+    result = _check(volume_text="output volume:50, input volume:76, alert volume:100, output muted:true")
+    f = next(f for f in result.findings if f.data.get("check") == "audio_muted")
+    assert f.severity == Severity.INFO  # a muted Mac is the person's choice, not a danger
 
 
-def test_audio_config_low_volume():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_low_volume()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "volume_low" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_low_volume():
+    result = _check(volume_text="output volume:5, input volume:76, alert volume:100, output muted:false")
+    f = next(f for f in result.findings if f.data.get("check") == "volume_low")
+    assert f.data["volume_percent"] == 5
 
 
-def test_audio_config_device_disconnected():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_device_disconnected()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "device_not_connected" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_volume_unreadable_is_not_reported_as_muted_or_low():
+    result = _check(osascript_rc=1, volume_text="")
+    assert not any(f.data.get("check") in ("audio_muted", "volume_low") for f in result.findings)
 
 
-def test_audio_config_no_devices():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_devices()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "no_devices_found" for f in result.findings)
+def test_no_devices_is_unsupported_not_clean():
+    for kw in ({"audio": ""}, {"audio": "Audio:\n\n", }, {"profiler_rc": 1}):
+        result = _check(**kw)
+        assert result.supported is False and result.unsupported_reason
 
 
 def test_audio_config_fix_is_informational():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_muted()):
+    with patch("subprocess.run", side_effect=_run(volume_text="output volume:50, input volume:1, alert volume:1, output muted:true")):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
-    # fix() should always succeed with informational messages
     assert fix.all_succeeded
-    # Should have at least one action
     assert len(fix.actions) > 0
