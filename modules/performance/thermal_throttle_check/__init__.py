@@ -116,7 +116,7 @@ class Module(ModuleBase):
         # Try powermetrics first
         try:
             result = subprocess.run(
-                ["sudo", "powermetrics", "--samplers", "smc", "-n", "1", "-i", "100"],
+                ["sudo", "-n", "powermetrics", "--samplers", "smc", "-n", "1", "-i", "100"],
                 capture_output=True,
                 text=True,
                 timeout=5,

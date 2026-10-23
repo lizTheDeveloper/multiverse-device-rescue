@@ -283,9 +283,11 @@ class Module(ModuleBase):
         """
         try:
             result = subprocess.run(
-                ["sudo", "profiles", "list", "-verbose"],
+                ["sudo", "-n", "profiles", "list", "-verbose"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
 
             if result.returncode != 0:

@@ -287,9 +287,11 @@ class Module(ModuleBase):
         """Check sudo timestamp timeout setting."""
         try:
             result = subprocess.run(
-                ["sudo", "-V"],
+                ["sudo", "-n", "-V"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
 
             if result.returncode != 0:
@@ -490,9 +492,11 @@ class Module(ModuleBase):
         """Read sudoers file using sudo cat to handle permissions."""
         try:
             result = subprocess.run(
-                ["sudo", "cat", path],
+                ["sudo", "-n", "cat", path],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
 
             if result.returncode == 0:
