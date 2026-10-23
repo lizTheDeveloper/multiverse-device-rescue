@@ -34,23 +34,15 @@ class Module(ModuleBase):
         saved_networks = self._get_saved_networks()
 
         if saved_networks is None:
-            findings.append(
-                Finding(
-                    title="We couldn't check your saved Wi-Fi networks",
-                    description=(
-                        "The check for saved Wi-Fi networks didn't finish because the "
-                        "system didn't allow the tool to read that list. Because this "
-                        "check didn't run, we can't confirm your Wi-Fi settings are normal.\n\n"
-                        "What to do: Run the checkup again. If it still fails, check that "
-                        "the app has the necessary permissions in System Settings > Privacy "
-                        "& Security."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "unable_to_query"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "The list of saved Wi-Fi networks could not be read (this Mac "
+                    "has no Wi-Fi, or macOS didn't allow it), so nothing was checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Get currently connected network
         current_network = self._get_current_network()
@@ -63,7 +55,7 @@ class Module(ModuleBase):
                     title=f"Saved Wi-Fi networks ({len(saved_networks)} total)",
                     description=(
                         f"Saved/preferred Wi-Fi networks on this system:\n{network_list}"
-                        f"\n\nCurrently connected: {current_network if current_network else '(not connected)'}"
+                        + (f"\n\nCurrently connected: {current_network}" if current_network else "")
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -85,13 +77,13 @@ class Module(ModuleBase):
                         ),
                         description=(
                             f"Your Mac remembers {len(saved_networks)} Wi-Fi networks. "
-                            f"Keeping more than {self.MAX_RECOMMENDED_NETWORKS} can slow "
-                            "down how quickly your Mac finds and connects to Wi-Fi.\n\n"
-                            "What to do: Go to System Settings > Wi-Fi > Known Networks. "
-                            "Remove networks you no longer use to help your Mac connect "
-                            "faster."
+                            "Your Mac will join any of them automatically when it is in "
+                            "range, including cafe, hotel and old-home networks you no "
+                            "longer use.\n\n"
+                            "What to do (optional): Go to System Settings > Wi-Fi > Known "
+                            "Networks and remove networks you no longer use."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "too_many_networks",
@@ -117,7 +109,7 @@ class Module(ModuleBase):
                             "it will usually save itself after a few connections. Otherwise, "
                             "just ignore this."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "current_not_in_preferred",
@@ -242,7 +234,7 @@ class Module(ModuleBase):
         """
         try:
             result = subprocess.run(
-                ["networksetup", "-listpreferredwirelessnetworks", "en0"],
+                ["networksetup", "-listpreferredwirelessnetworks", self._wifi_device()],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -270,41 +262,52 @@ class Module(ModuleBase):
         except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
             return None
 
-    def _get_current_network(self) -> Optional[str]:
-        """Get the currently connected Wi-Fi network name via airport command.
-
-        Returns the SSID or None if not connected or command fails.
-        """
-        airport_path = (
-            "/System/Library/PrivateFrameworks/Apple80211.framework/"
-            "Versions/Current/Resources/airport"
-        )
-
+    def _wifi_device(self) -> str:
+        """The Wi-Fi network device (usually en0, but not always)."""
         try:
             result = subprocess.run(
-                [airport_path, "-I"],
+                ["networksetup", "-listallhardwareports"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
+            if result.returncode == 0:
+                lines = result.stdout.splitlines()
+                for i, line in enumerate(lines):
+                    if line.strip() in ("Hardware Port: Wi-Fi", "Hardware Port: AirPort"):
+                        for nxt in lines[i + 1 : i + 3]:
+                            if nxt.strip().startswith("Device:"):
+                                return nxt.split(":", 1)[1].strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+        return "en0"
 
-            if result.returncode != 0:
-                return None
+    def _get_current_network(self) -> Optional[str]:
+        """The Wi-Fi network this Mac is on, or None if it can't be told.
 
-            output = result.stdout
-            for line in output.split("\n"):
-                line = line.strip()
-                if line.startswith("SSID:"):
-                    ssid = line.split(":", 1)[1].strip()
-                    # Handle "SSID: <none>" case
-                    if ssid and ssid.lower() != "<none>":
-                        return ssid
-                    return None
-
-            return None
-
-        except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
-            return None
+        None does NOT mean "not connected": on current macOS the SSID is hidden
+        from programs without Location access, and `networksetup -getairportnetwork`
+        then says "You are not associated with an AirPort network." even while
+        connected. Only an explicit "Current Wi-Fi Network: NAME" line is trusted.
+        """
+        try:
+            result = subprocess.run(
+                ["networksetup", "-getairportnetwork", self._wifi_device()],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if line.startswith("Current Wi-Fi Network:"):
+                        ssid = line.split(":", 1)[1].strip()
+                        if ssid and "redacted" not in ssid.lower():
+                            return ssid
+        except (subprocess.SubprocessError, OSError):
+            pass
+        return None
 
     def _format_network_list(self, networks: list[str]) -> str:
         """Format network list for display in findings."""

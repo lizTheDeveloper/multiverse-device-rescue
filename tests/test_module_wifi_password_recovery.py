@@ -50,13 +50,9 @@ def _fake_run_healthy_networks():
                 "Office Network\n"
                 "Coffee Shop\n"
             )
-        elif "airport" in cmd_str and "-I" in cmd_str:
+        elif "getairportnetwork" in cmd_str:
             return _make_subprocess_result(
-                "SSID: Home WiFi\n"
-                "BSSID: aa:bb:cc:dd:ee:ff\n"
-                "state: running\n"
-                "agrctlrssi: -60\n"
-                "MCS index: 7\n"
+                "Current Wi-Fi Network: Home WiFi\n"
             )
         return _make_subprocess_result()
 
@@ -76,11 +72,9 @@ def _fake_run_too_many_networks():
             networks = ["Network " + str(i) for i in range(35)]
             output = "Preferred networks on en0:\n" + "\n".join(networks)
             return _make_subprocess_result(output)
-        elif "airport" in cmd_str and "-I" in cmd_str:
+        elif "getairportnetwork" in cmd_str:
             return _make_subprocess_result(
-                "SSID: Network 0\n"
-                "state: running\n"
-                "agrctlrssi: -55\n"
+                "Current Wi-Fi Network: Network 0\n"
             )
         return _make_subprocess_result()
 
@@ -102,11 +96,9 @@ def _fake_run_not_in_preferred_list():
                 "Home WiFi\n"
                 "Office Network\n"
             )
-        elif "airport" in cmd_str and "-I" in cmd_str:
+        elif "getairportnetwork" in cmd_str:
             return _make_subprocess_result(
-                "SSID: Guest Network\n"
-                "state: running\n"
-                "agrctlrssi: -65\n"
+                "Current Wi-Fi Network: Guest Network\n"
             )
         return _make_subprocess_result()
 
@@ -124,7 +116,7 @@ def _fake_run_no_saved_networks():
 
         if "networksetup" in cmd_str and "listpreferredwirelessnetworks" in cmd_str:
             return _make_subprocess_result("Preferred networks on en0:\n")
-        elif "airport" in cmd_str and "-I" in cmd_str:
+        elif "getairportnetwork" in cmd_str:
             return _make_subprocess_result(
                 "state: running\n"
                 "agrctlrssi: -50\n"
@@ -149,7 +141,7 @@ def _fake_run_not_connected():
                 "Home WiFi\n"
                 "Office Network\n"
             )
-        elif "airport" in cmd_str and "-I" in cmd_str:
+        elif "getairportnetwork" in cmd_str:
             return _make_subprocess_result(
                 "SSID: <none>\n"
                 "state: init\n"
@@ -201,8 +193,9 @@ def test_wifi_password_recovery_too_many_networks():
     with patch("subprocess.run", side_effect=_fake_run_too_many_networks()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.data.get("check") == "too_many_networks" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    f = [f for f in result.findings if f.data.get("check") == "too_many_networks"]
+    assert len(f) == 1 and f[0].severity == Severity.INFO
+    assert "slow" not in f[0].description.lower()
 
 
 def test_wifi_password_recovery_not_in_preferred_list():
@@ -211,10 +204,8 @@ def test_wifi_password_recovery_not_in_preferred_list():
     with patch("subprocess.run", side_effect=_fake_run_not_in_preferred_list()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(
-        f.data.get("check") == "current_not_in_preferred" for f in result.findings
-    )
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    f = [f for f in result.findings if f.data.get("check") == "current_not_in_preferred"]
+    assert len(f) == 1 and f[0].severity == Severity.INFO
 
 
 def test_wifi_password_recovery_no_saved_networks():
@@ -242,9 +233,7 @@ def test_wifi_password_recovery_query_failed():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_query_failed()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "unable_to_query" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert result.supported is False and result.unsupported_reason
 
 
 def test_wifi_password_recovery_fix_is_informational():
@@ -271,3 +260,24 @@ def test_wifi_password_recovery_no_password_extraction():
         if "saved_networks" in action.title.lower():
             assert "Keychain Access" in action.description
             assert "NOT extract" in action.description or "not extract" in action.description.lower()
+
+
+# Real macOS 26: while connected, `networksetup -getairportnetwork en0` still prints
+# "You are not associated with an AirPort network." (the SSID is hidden from programs
+# without Location access) and `airport` no longer exists. That is NOT "not connected".
+def test_hidden_ssid_is_not_reported_as_not_connected():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        s = " ".join(cmd)
+        if "listpreferredwirelessnetworks" in s:
+            return _make_subprocess_result("Preferred networks on en0:\n\tHome WiFi\n")
+        if "getairportnetwork" in s:
+            return _make_subprocess_result("You are not associated with an AirPort network.\n")
+        return _make_subprocess_result()
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    info = [f for f in result.findings if f.data.get("check") == "saved_networks_info"][0]
+    assert "not connected" not in info.description
+    assert "Currently connected" not in info.description
+    assert info.data["current_network"] is None
