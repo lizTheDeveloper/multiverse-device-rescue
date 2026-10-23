@@ -20,6 +20,10 @@ def _make_profile():
     )
 
 
+import functools
+
+
+@functools.lru_cache(maxsize=1)
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
     modules = discover_modules(modules_dir)
@@ -313,7 +317,28 @@ def test_gpu_health_low_vram():
     assert any(f.data.get("check") == "low_vram" for f in result.findings)
 
 
-def test_gpu_health_with_panics():
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _panic_dir(tmp_path, monkeypatch):
+    d = tmp_path / "DiagnosticReports"
+    d.mkdir()
+    mod = _get_module()
+    monkeypatch.setattr(type(mod), "PANIC_DIRS", [str(d)])
+    return d
+
+
+# Kernel panic .ips format on Apple Silicon: a JSON header line, then a JSON body
+# whose "panicString" starts "panic(cpu N caller 0x...): <reason>".
+def _ips(reason):
+    return ('{"bug_type":"210","os_version":"macOS 26.3"}\n'
+            '{"panicString":"panic(cpu 4 caller 0xfffffe001): ' + reason + '\\nBacktrace..."}\n')
+
+
+def test_gpu_health_with_panics(_panic_dir):
+    (_panic_dir / "Kernel-2026-10-22-101112.ips").write_text(
+        _ips("AGX: GPU hang detected, firmware watchdog"))
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_with_panics()):
         result = mod.check(_make_profile())
@@ -321,6 +346,33 @@ def test_gpu_health_with_panics():
     assert any(
         f.data.get("check") == "gpu_kernel_panics" for f in result.findings
     )
+
+
+def test_non_gpu_panic_is_not_reported_as_gpu(_panic_dir):
+    # Every panic report lists AGX kexts in its kext table; only the reason counts.
+    (_panic_dir / "Kernel-2026-10-22-101112.ips").write_text(
+        _ips("watchdog timeout: no checkins from watchdogd") + " com.apple.AGXG14X")
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_with_panics()):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "gpu_kernel_panics" for f in result.findings)
+
+
+def test_unreadable_reports_say_so_not_clean(monkeypatch):
+    mod = _get_module()
+    monkeypatch.setattr(type(mod), "PANIC_DIRS", ["/nonexistent/DiagnosticReports"])
+    with patch("subprocess.run", side_effect=_fake_run_with_panics()):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(cc) == 1 and cc[0].severity == Severity.INFO
+
+
+def test_no_unknown_values_in_description():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_with_panics()):
+        result = mod.check(_make_profile())
+    info = [f for f in result.findings if f.data.get("check") == "gpu_info"][0]
+    assert "Unknown" not in info.description
 
 
 def test_gpu_health_no_gpu_info():
