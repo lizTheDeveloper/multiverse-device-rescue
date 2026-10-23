@@ -29,6 +29,18 @@ class Module(ModuleBase):
         # Collect accessibility settings
         settings = self._get_accessibility_settings()
 
+        toggles = ("zoom_enabled", "voiceover_enabled", "reduce_motion",
+                   "increase_contrast", "sticky_keys", "slow_keys")
+        if all(settings.get(k) is None for k in toggles):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's accessibility settings, so nothing "
+                    "was checked."
+                ),
+            )
+
         # Report current settings as INFO
         self._report_accessibility_settings(settings, findings)
 
@@ -129,40 +141,46 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_accessibility_settings(self) -> dict:
-        """Retrieve current accessibility settings."""
+        """Retrieve current accessibility settings.
+
+        Toggles are True / False, or None when macOS wouldn't tell us. A key that
+        "does not exist" in `defaults` means the setting was never changed from
+        its default (off), which is a real answer; any other failure is not.
+        """
         settings = {}
 
-        # Display zoom level
+        # Display Zoom (screen magnifier) currently zoomed in
         settings["zoom_enabled"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "closeViewScaleMode"
+            "com.apple.universalaccess", "closeViewZoomedIn"
         )
 
-        # VoiceOver
-        settings["voiceover_enabled"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "voiceOverOnOffKey"
-        )
+        # VoiceOver: the defaults key only records the keyboard shortcut, so ask
+        # whether VoiceOver is actually running.
+        settings["voiceover_enabled"] = self._voiceover_running()
 
         # Font smoothing
         settings["font_smoothing"] = self._get_defaults_int("-g", "AppleFontSmoothing")
 
         # Reduce Motion
-        settings["reduce_motion"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "reduceMotionEnabled"
+        settings["reduce_motion"] = self._any_true(
+            self._get_defaults_bool("com.apple.Accessibility", "ReduceMotionEnabled"),
+            self._get_defaults_bool("com.apple.universalaccess", "reduceMotion"),
         )
 
         # Increase Contrast
-        settings["increase_contrast"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "increaseContrast"
+        settings["increase_contrast"] = self._any_true(
+            self._get_defaults_bool("com.apple.Accessibility", "DarkenSystemColors"),
+            self._get_defaults_bool("com.apple.universalaccess", "increaseContrast"),
         )
 
         # Sticky Keys
         settings["sticky_keys"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "stickyKeys"
+            "com.apple.universalaccess", "stickyKey"
         )
 
         # Slow Keys
         settings["slow_keys"] = self._get_defaults_bool(
-            "com.apple.universalaccess", "slowKeys"
+            "com.apple.universalaccess", "slowKey"
         )
 
         # Mouse tracking speed
@@ -182,49 +200,62 @@ class Module(ModuleBase):
 
         return settings
 
-    def _get_defaults_bool(self, domain: str, key: str) -> bool:
-        """Get a boolean setting from defaults, return False if not set or error."""
-        try:
-            if domain == "-g":
-                result = subprocess.run(
-                    ["defaults", "read", "-g", key],
-                    capture_output=True,
-                    text=True,
-                )
-            else:
-                result = subprocess.run(
-                    ["defaults", "read", domain, key],
-                    capture_output=True,
-                    text=True,
-                )
+    @staticmethod
+    def _any_true(*values: bool | None) -> bool | None:
+        if any(v is True for v in values):
+            return True
+        if any(v is None for v in values):
+            return None
+        return False
 
-            if result.returncode == 0:
-                output = result.stdout.strip()
-                return output == "1"
-            return False
+    def _voiceover_running(self) -> bool | None:
+        try:
+            result = subprocess.run(
+                ["pgrep", "-x", "VoiceOver"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
         except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
             return False
+        return None
+
+    def _read_default(self, domain: str, key: str) -> str | None:
+        """Raw `defaults read` value; "" if the key doesn't exist; None if unreadable."""
+        try:
+            result = subprocess.run(
+                ["defaults", "read", domain, key],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode == 0:
+            return result.stdout.strip()
+        if "does not exist" in (result.stderr or ""):
+            return ""
+        return None
+
+    def _get_defaults_bool(self, domain: str, key: str) -> bool | None:
+        """Boolean setting: False if never changed from the default, None if unreadable."""
+        value = self._read_default(domain, key)
+        if value is None:
+            return None
+        return value.lower() in ("1", "true", "yes")
 
     def _get_defaults_int(self, domain: str, key: str) -> int | None:
-        """Get an integer setting from defaults, return None if not set or error."""
+        """Integer setting, or None if not set (default) or unreadable."""
+        value = self._read_default(domain, key)
         try:
-            if domain == "-g":
-                result = subprocess.run(
-                    ["defaults", "read", "-g", key],
-                    capture_output=True,
-                    text=True,
-                )
-            else:
-                result = subprocess.run(
-                    ["defaults", "read", domain, key],
-                    capture_output=True,
-                    text=True,
-                )
-
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-            return None
-        except (OSError, subprocess.SubprocessError, ValueError):
+            return int(value) if value else None
+        except ValueError:
             return None
 
     def _report_accessibility_settings(
@@ -233,35 +264,19 @@ class Module(ModuleBase):
         """Report current accessibility settings as INFO findings."""
         report_lines = []
 
-        if settings.get("zoom_enabled"):
-            report_lines.append("- Display Zoom: ENABLED")
-        else:
-            report_lines.append("- Display Zoom: disabled")
-
-        if settings.get("voiceover_enabled"):
-            report_lines.append("- VoiceOver: ENABLED")
-        else:
-            report_lines.append("- VoiceOver: disabled")
-
-        if settings.get("reduce_motion"):
-            report_lines.append("- Reduce Motion: ENABLED")
-        else:
-            report_lines.append("- Reduce Motion: disabled")
-
-        if settings.get("increase_contrast"):
-            report_lines.append("- Increase Contrast: ENABLED")
-        else:
-            report_lines.append("- Increase Contrast: disabled")
-
-        if settings.get("sticky_keys"):
-            report_lines.append("- Sticky Keys: ENABLED")
-        else:
-            report_lines.append("- Sticky Keys: disabled")
-
-        if settings.get("slow_keys"):
-            report_lines.append("- Slow Keys: ENABLED")
-        else:
-            report_lines.append("- Slow Keys: disabled")
+        for label, key in (
+            ("Display Zoom", "zoom_enabled"),
+            ("VoiceOver", "voiceover_enabled"),
+            ("Reduce Motion", "reduce_motion"),
+            ("Increase Contrast", "increase_contrast"),
+            ("Sticky Keys", "sticky_keys"),
+            ("Slow Keys", "slow_keys"),
+        ):
+            value = settings.get(key)
+            if value is None:
+                report_lines.append(f"- {label}: couldn't be read")
+            else:
+                report_lines.append(f"- {label}: {'ENABLED' if value else 'off'}")
 
         if settings.get("font_smoothing") is not None:
             report_lines.append(f"- Font Smoothing: {settings['font_smoothing']}")
@@ -300,7 +315,7 @@ class Module(ModuleBase):
         suggestions = []
 
         # Suggest zoom if not enabled
-        if not settings.get("zoom_enabled"):
+        if settings.get("zoom_enabled") is False:
             suggestions.append("suggest_zoom")
             findings.append(
                 Finding(
@@ -316,7 +331,7 @@ class Module(ModuleBase):
             )
 
         # Suggest VoiceOver if not enabled
-        if not settings.get("voiceover_enabled"):
+        if settings.get("voiceover_enabled") is False:
             suggestions.append("suggest_voiceover")
             findings.append(
                 Finding(
@@ -332,7 +347,7 @@ class Module(ModuleBase):
             )
 
         # Suggest Reduce Motion if not enabled
-        if not settings.get("reduce_motion"):
+        if settings.get("reduce_motion") is False:
             suggestions.append("suggest_reduce_motion")
             findings.append(
                 Finding(
@@ -348,7 +363,7 @@ class Module(ModuleBase):
             )
 
         # Suggest Increase Contrast if not enabled
-        if not settings.get("increase_contrast"):
+        if settings.get("increase_contrast") is False:
             suggestions.append("suggest_increase_contrast")
             findings.append(
                 Finding(
