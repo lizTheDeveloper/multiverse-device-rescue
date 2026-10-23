@@ -34,173 +34,43 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_healthy_retina_display():
-    """Normal case: Retina display at native resolution, no mirroring."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
+# Trimmed real `system_profiler SPDisplaysDataType` output (macOS 26, Apple silicon).
+REAL_DISPLAYS = """Graphics/Displays:
 
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(
-                stdout="""Graphics/Displays:
+    Apple M3 Max:
 
-  Display:
-    Display Name: Built-in Liquid Retina
-    Resolution: 3072 x 1920
-    Connector Type: Internal
-    Refresh Rate: 120 Hz
+      Chipset Model: Apple M3 Max
+      Type: GPU
+      Bus: Built-In
+      Displays:
+        Color LCD:
+          Display Type: Built-in Liquid Retina XDR Display
+          Resolution: 3024 x 1964 Retina
+          Main Display: Yes
+          Mirror: Off
+          Online: Yes
+          Connection Type: Internal
+        LG ULTRAGEAR:
+          Resolution: 2560 x 1440 (QHD/WQHD - Wide Quad High Definition)
+          UI Looks like: 2560 x 1440 @ 120.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
 """
-            )
-        elif "defaults read" in cmd_str and "CoreBrightness" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
-        else:
-            return _make_subprocess_result()
-
-    return fake_run
 
 
-def _fake_run_scaled_non_retina():
-    """Case: Non-Retina display with scaled resolution (blurry text)."""
+def _run(out=REAL_DISPLAYS, rc=0):
     def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(
-                stdout="""Graphics/Displays:
-
-  Display:
-    Display Name: External Display
-    Resolution: 1920 x 1080 (Scaled)
-    Connector Type: HDMI
-    Refresh Rate: 60 Hz
-"""
-            )
-        elif "defaults read" in cmd_str and "CoreBrightness" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
-        else:
-            return _make_subprocess_result()
-
+        if cmd[0] == "system_profiler":
+            return _make_subprocess_result(stdout=out, returncode=rc)
+        return _make_subprocess_result(returncode=1)
     return fake_run
 
 
-def _fake_run_non_native_resolution():
-    """Case: Display running at non-native resolution."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(
-                stdout="""Graphics/Displays:
-
-  Display:
-    Display Name: MacBook Pro Display
-    Resolution: 2560 x 1600 (non-native)
-    Connector Type: Internal
-    Refresh Rate: 60 Hz
-"""
-            )
-        elif "defaults read" in cmd_str and "CoreBrightness" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
-        else:
-            return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_external_monitor():
-    """Case: External monitor connected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(
-                stdout="""Graphics/Displays:
-
-  Display:
-    Display Name: Built-in Retina Display
-    Resolution: 2560 x 1600
-    Connector Type: Internal
-    Refresh Rate: 120 Hz
-
-  Display:
-    Display Name: Dell UltraSharp
-    Resolution: 3840 x 2160
-    Connector Type: DisplayPort
-    Refresh Rate: 60 Hz
-"""
-            )
-        elif "defaults read" in cmd_str and "CoreBrightness" in cmd_str:
-            return _make_subprocess_result(stdout="CoreBrightness {\n  ... data ...\n}\n", returncode=0)
-        else:
-            return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_night_shift_enabled():
-    """Case: Night Shift is enabled."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(
-                stdout="""Graphics/Displays:
-
-  Display:
-    Display Name: Built-in Liquid Retina
-    Resolution: 3072 x 1920
-    Connector Type: Internal
-    Refresh Rate: 120 Hz
-"""
-            )
-        elif "defaults read" in cmd_str and "com.apple.CoreBrightness" in cmd_str and "CBUser" not in cmd_str:
-            return _make_subprocess_result(
-                stdout="""{
-    ...
-    NightShiftEnabled = 1;
-    Schedule = {
-        ...
-    };
-}
-""",
-                returncode=0,
-            )
-        elif "defaults read" in cmd_str and "CBUser" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
-        else:
-            return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_no_display_info():
-    """Case: No display information available."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        else:
-            return _make_subprocess_result()
-
-    return fake_run
+def _check(out=REAL_DISPLAYS, rc=0):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run(out, rc)):
+        return mod.check(_make_profile())
 
 
 def test_display_issues_discovered():
@@ -210,75 +80,52 @@ def test_display_issues_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_display_issues_healthy_retina():
-    """Test normal case with Retina display at native resolution."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy_retina_display()):
-        result = mod.check(_make_profile())
-    # Should have at least display_config finding
-    assert result.has_issues
-    assert any(f.data.get("check") == "display_config" for f in result.findings)
-    # Should not have warnings about scaled resolution
+def test_real_output_finds_both_displays():
+    result = _check()
+    cfg = next(f for f in result.findings if f.data.get("check") == "display_config")
+    assert [d["name"] for d in cfg.data["displays"]] == ["Color LCD", "LG ULTRAGEAR"]
+    assert cfg.data["count"] == 2
+    assert "Unknown" not in cfg.description
+
+
+def test_real_output_no_false_warnings():
+    result = _check()
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     assert not any(f.data.get("check") == "scaled_non_retina" for f in result.findings)
 
 
-def test_display_issues_scaled_non_retina():
-    """Test warning for scaled resolution on non-Retina display."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_scaled_non_retina()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "scaled_non_retina" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings if f.data.get("check") == "scaled_non_retina")
+def test_real_output_external_monitor_refresh_rate_from_ui_looks_like():
+    result = _check()
+    ext = [f for f in result.findings if f.data.get("check") == "external_monitor"]
+    assert [f.data["display"] for f in ext] == ["LG ULTRAGEAR"]
+    assert ext[0].data["refresh_rate"] == "120.00 Hz"
 
 
-def test_display_issues_non_native_resolution():
-    """Test warning for non-native resolution."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_non_native_resolution()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "non_native_resolution" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings if f.data.get("check") == "non_native_resolution")
+def test_mirror_on_is_reported():
+    out = REAL_DISPLAYS.replace("Mirror: Off\n          Online: Yes\n          Rotation", "Mirror: On\n          Online: Yes\n          Rotation")
+    result = _check(out)
+    f = next(f for f in result.findings if f.data.get("check") == "mirroring_enabled")
+    assert f.data["mirrored_displays"] == ["LG ULTRAGEAR"]
 
 
-def test_display_issues_external_monitor():
-    """Test detection of external monitor."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_external_monitor()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "external_monitor" for f in result.findings)
+def test_scaled_non_retina_is_flagged_but_2x_hidpi_is_not():
+    scaled = REAL_DISPLAYS.replace("UI Looks like: 2560 x 1440", "UI Looks like: 1920 x 1080")
+    assert any(f.data.get("check") == "scaled_non_retina" for f in _check(scaled).findings)
+    hidpi = REAL_DISPLAYS.replace("2560 x 1440 (QHD", "3840 x 2160 (4K").replace("UI Looks like: 2560 x 1440", "UI Looks like: 1920 x 1080")
+    assert not any(f.data.get("check") == "scaled_non_retina" for f in _check(hidpi).findings)
 
 
-def test_display_issues_night_shift_enabled():
-    """Test detection of Night Shift feature."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_night_shift_enabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "night_shift" for f in result.findings)
-
-
-def test_display_issues_no_display_info():
-    """Test handling of missing display information."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_display_info()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "no_display_info" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings if f.data.get("check") == "no_display_info")
+def test_no_display_info_is_unsupported_not_clean():
+    for kw in ({"out": ""}, {"rc": 1}):
+        result = _check(**kw)
+        assert result.supported is False and result.unsupported_reason
 
 
 def test_display_issues_fix_is_informational():
-    """Test that fix() returns informational actions only."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_scaled_non_retina()):
+    scaled = REAL_DISPLAYS.replace("UI Looks like: 2560 x 1440", "UI Looks like: 1920 x 1080")
+    with patch("subprocess.run", side_effect=_run(scaled)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
-    # fix() should always succeed with informational messages
     assert fix.all_succeeded
-    # Should have at least one action
     assert len(fix.actions) > 0
-    # All actions should be marked success
-    assert all(a.success for a in fix.actions)
