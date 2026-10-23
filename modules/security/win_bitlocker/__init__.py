@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -33,27 +34,36 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         output = self._run_manage_bde_status()
-        if not output:
-            return CheckResult(module_name=self.name, findings=findings)
-
-        volumes = _parse_manage_bde_output(output)
-        os_drive_encrypted = False
+        volumes = _parse_manage_bde_output(output) if output else []
+        if not volumes:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "BitLocker status could not be read (this check needs "
+                    "administrator rights, and only understands English "
+                    "Windows output), so drive encryption was not checked."
+                ),
+            )
 
         for volume in volumes:
             mount_point = volume.get("mount_point", "").strip()
-            status = volume.get("status", "").strip().lower()
+            status = volume.get("status", "")
             protection = volume.get("protection_status", "").strip().lower()
             encryption_method = volume.get("encryption_method", "").strip()
             key_protectors = volume.get("key_protectors", [])
 
-            # Check if OS drive (C:)
-            is_os_drive = mount_point.upper().startswith("C:")
+            if volume.get("lock_status", "").lower() == "locked":
+                continue  # cannot be inspected while locked
 
-            # Check if volume is encrypted (fully or partially)
-            is_encrypted = status in ["fullyencrypted", "partiallyencrypted"]
+            is_os_drive = volume.get("is_os_volume") or mount_point.upper().startswith("C:")
+            protection_on = protection == "protection on"
+
+            # Fully (or used-space-only) encrypted, or encryption underway
+            is_encrypted = status in ("encrypted", "encrypting", "paused")
 
             # CRITICAL: OS drive not encrypted
-            if is_os_drive and not is_encrypted:
+            if is_os_drive and status in ("decrypted", "decrypting"):
                 findings.append(
                     Finding(
                         title="Your main Windows drive (C:) is not encrypted",
@@ -82,7 +92,7 @@ class Module(ModuleBase):
                 )
 
             # WARNING: Encryption suspended
-            if status == "encryptionsuspended":
+            if is_encrypted and status != "encrypting" and not protection_on:
                 findings.append(
                     Finding(
                         title=f"BitLocker encryption is paused on {mount_point}",
@@ -109,7 +119,8 @@ class Module(ModuleBase):
 
             # WARNING: No recovery key protector
             has_recovery_key = any(
-                "recovery" in kp.lower() for kp in key_protectors
+                kp.lower().startswith(("numerical password", "external key", "recovery"))
+                for kp in key_protectors
             )
             if is_encrypted and not has_recovery_key:
                 findings.append(
@@ -218,6 +229,8 @@ class Module(ModuleBase):
                 ["manage-bde", "-status"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             return result.stdout
         except (OSError, subprocess.SubprocessError):
@@ -225,73 +238,111 @@ class Module(ModuleBase):
 
 
 def _parse_manage_bde_output(output: str) -> list[dict]:
-    """Parse `manage-bde -status` output.
+    """Parse the English output of `manage-bde -status`.
 
-    Example::
+    Real format (Microsoft docs, manage-bde status)::
 
-        C:
-            Device Name: C:
-            Mount Point: C:\\
-            Status: FullyEncrypted
-            Protection Status: Protection On
-            Encryption Method: AES 256
+        Volume C: [OS]
+        [OS Volume]
+
+            Size:                 465.17 GB
+            BitLocker Version:    2.0
+            Conversion Status:    Used Space Only Encrypted
             Percentage Encrypted: 100.0%
-            Encrypted Volume: True
+            Encryption Method:    XTS-AES 128
+            Protection Status:    Protection On
+            Lock Status:          Unlocked
+            Identification Field: Unknown
             Key Protectors:
+                TPM
                 Numerical Password
-                Tpm
 
-        D:
-            Device Name: D:
-            Mount Point: D:\\
-            Status: EncryptionSuspended
+        Volume D: [Data]
+        [Data Volume]
             ...
+            Conversion Status:    Fully Decrypted
+            Protection Status:    Protection Off
+            Key Protectors:       None Found
+
+    Returns one dict per volume with a normalised "status":
+    "encrypted", "encrypting", "decrypted", "decrypting", "paused" or "".
     """
-    volumes = []
-    current_volume = None
-    parsing_protectors = False
+    volumes: list[dict] = []
+    current = None
+    in_protectors = False
 
     for line in output.splitlines():
         stripped = line.strip()
-
-        # Volume header (e.g., "C:" or "D:")
-        if stripped and not line.startswith(" ") and ":" in stripped and len(stripped) == 2:
-            if current_volume:
-                volumes.append(current_volume)
-            current_volume = {
-                "mount_point": stripped,
+        header = re.match(r"^Volume\s+([A-Za-z]:)(?:\s*\[(.*?)\])?", stripped)
+        if header and not line.startswith((" ", "\t")):
+            if current:
+                volumes.append(current)
+            label = (header.group(2) or "").strip()
+            current = {
+                "mount_point": header.group(1).upper(),
+                "volume_label": label,
+                "is_os_volume": label.lower() == "os",
+                "conversion_status": "",
                 "status": "",
                 "protection_status": "",
                 "encryption_method": "",
+                "lock_status": "",
                 "key_protectors": [],
             }
-            parsing_protectors = False
-        elif current_volume:
-            if ":" in stripped:
-                key, _, value = stripped.partition(":")
-                key = key.strip().lower()
-                value = value.strip()
+            in_protectors = False
+            continue
+        if current is None:
+            continue
+        if not stripped:
+            in_protectors = False
+            continue
+        if stripped.lower() == "[os volume]":
+            current["is_os_volume"] = True
+            continue
+        key, sep, value = stripped.partition(":")
+        key_l = key.strip().lower()
+        value = value.strip()
+        if sep and key_l in _FIELD_KEYS:
+            in_protectors = False
+            if key_l == "conversion status":
+                current["conversion_status"] = value
+                current["status"] = _normalise_conversion(value)
+            elif key_l == "protection status":
+                current["protection_status"] = value
+            elif key_l == "encryption method":
+                current["encryption_method"] = value
+            elif key_l == "lock status":
+                current["lock_status"] = value
+            elif key_l == "key protectors":
+                in_protectors = True
+                if value and value.lower() != "none found":
+                    current["key_protectors"].append(value)
+            continue
+        if in_protectors:
+            current["key_protectors"].append(stripped)
 
-                if key == "mount point":
-                    current_volume["mount_point"] = value
-                    parsing_protectors = False
-                elif key == "status":
-                    current_volume["status"] = value
-                    parsing_protectors = False
-                elif key == "protection status":
-                    current_volume["protection_status"] = value
-                    parsing_protectors = False
-                elif key == "encryption method":
-                    current_volume["encryption_method"] = value
-                    parsing_protectors = False
-                elif key == "key protectors":
-                    # Key protectors follow on next lines
-                    parsing_protectors = True
-            elif parsing_protectors and stripped:
-                # This is a key protector (no colon, just the name)
-                current_volume["key_protectors"].append(stripped)
-
-    if current_volume:
-        volumes.append(current_volume)
-
+    if current:
+        volumes.append(current)
     return volumes
+
+
+_FIELD_KEYS = {
+    "size", "bitlocker version", "conversion status", "percentage encrypted",
+    "encryption method", "protection status", "lock status",
+    "identification field", "key protectors", "automatic unlock",
+}
+
+
+def _normalise_conversion(value: str) -> str:
+    v = value.strip().lower()
+    if v in ("fully encrypted", "used space only encrypted"):
+        return "encrypted"
+    if v == "fully decrypted":
+        return "decrypted"
+    if v == "encryption in progress":
+        return "encrypting"
+    if v == "decryption in progress":
+        return "decrypting"
+    if "paused" in v:
+        return "paused"
+    return ""
