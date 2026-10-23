@@ -1,3 +1,5 @@
+import os
+import pytest
 import json
 import re
 import sys
@@ -76,6 +78,12 @@ def _fake_lsof_output(lsof_text):
 
 def _win_output(tcp, proc, udp="[]"):
     return "\n".join(part.strip() for part in (tcp, udp, proc)) + "\n"
+
+
+@pytest.fixture(autouse=True)
+def _as_admin(monkeypatch):
+    """Most tests assume a full view; the partial-view note has its own tests."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
 
 
 def test_suspicious_connections_discovered():
@@ -570,3 +578,26 @@ def test_admin_ss_advice_always_says_sudo():
         for m in near.finditer(text):
             bad.append(f"{path.relative_to(root)}: {m.group(1) or m.group(2)}")
     assert not bad, bad
+
+
+def test_macos_says_it_cannot_see_other_accounts_programs():
+    # Unprivileged lsof on macOS lists only the person's own programs; a
+    # database or system service run by another account listening on all
+    # interfaces is invisible, so a clean-looking result must say so.
+    import os
+    lsof = _HDR + "node 100 u 10u IPv4 0x1 0t0 TCP 127.0.0.1:3100 (LISTEN)\n"
+    with patch("os.geteuid", return_value=501, create=True):
+        result = _run_with(lsof)
+    notes = [f for f in result.findings if f.data.get("check") == "partial_view"]
+    assert len(notes) == 1
+    assert notes[0].severity == Severity.INFO
+    assert notes[0].code == "security.suspicious_connections.couldnt_check"
+    assert "other accounts" in notes[0].description
+    assert "None" not in notes[0].description
+
+
+def test_no_partial_view_note_when_run_as_admin():
+    lsof = _HDR + "node 100 u 10u IPv4 0x1 0t0 TCP 127.0.0.1:3100 (LISTEN)\n"
+    with patch("os.geteuid", return_value=0, create=True):
+        result = _run_with(lsof)
+    assert not [f for f in result.findings if f.data.get("check") == "partial_view"]
