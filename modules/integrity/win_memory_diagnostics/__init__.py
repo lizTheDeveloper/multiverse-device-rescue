@@ -25,43 +25,52 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_memory_diagnostics.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Get physical memory information
         physical_memory = self._get_physical_memory()
         if not physical_memory:
-            findings.append(
-                Finding(
-                    title="We could not check your memory health",
-                    description=(
-                        "The check to look at your physical memory (RAM) did not run. "
-                        "This is not the same as saying everything is fine; it just means "
-                        "we could not see the data. \n\n"
-                        "What to do: Run the checkup again. If it fails again, try running "
-                        "the app as an administrator."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "memory_info_failed"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not report your memory modules, so memory was not "
+                    "checked. That is not the same as the memory being fine."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Check for memory errors in event log
         memory_errors = self._get_memory_errors()
-        if memory_errors and memory_errors.get("has_errors"):
+        if memory_errors is None:
             findings.append(
                 Finding(
-                    title=(
-                        f"Windows found {memory_errors.get('error_count', 'unknown')} "
-                        "memory errors"
-                    ),
+                    title="Couldn't read the Windows Memory Diagnostic results",
                     description=(
-                        f"Windows Memory Diagnostic reported {memory_errors.get('error_count', 'unknown')} "
-                        "error(s). This suggests a physical memory stick (RAM) may be "
-                        "failing. Failing RAM can cause files to corrupt or your computer "
-                        "to crash unexpectedly. \n\n"
+                        "The Windows event log could not be read, so the results of "
+                        "any past Windows Memory Diagnostic test were not checked. "
+                        "That is not the same as no errors."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_memory_diagnostics.couldnt_check",
+                    data={"check": "memory_log_unreadable"},
+                )
+            )
+        elif memory_errors.get("has_errors"):
+            count = memory_errors.get("error_count", 0)
+            findings.append(
+                Finding(
+                    title=f"Windows Memory Diagnostic logged hardware errors ({count} time(s))",
+                    description=(
+                        f"The Windows event log shows the Windows Memory Diagnostic test "
+                        f"reported hardware errors in your memory {count} time(s). "
+                        "That suggests a physical memory stick (RAM) may be "
+                        "failing, unless the memory has been replaced since. Failing RAM "
+                        "can cause files to corrupt or your computer to crash "
+                        "unexpectedly. \n\n"
                         "What to do: Back up your important files. Then, take the computer "
                         "to a repair shop to have the RAM tested or replaced."
                     ),
@@ -69,7 +78,7 @@ class Module(ModuleBase):
                     category=self.category,
                     data={
                         "check": "memory_errors_critical",
-                        "error_count": memory_errors.get("error_count"),
+                        "error_count": count,
                     },
                 )
             )
@@ -86,7 +95,7 @@ class Module(ModuleBase):
             )
 
             # Check if usable is significantly less than installed
-            if physical_capacity > 0 and usable_bytes < (physical_capacity * 0.9):
+            if physical_capacity > 0 and usable_bytes and usable_bytes < (physical_capacity * 0.7):
                 missing_percent = ((physical_capacity - usable_bytes) / physical_capacity) * 100
                 findings.append(
                     Finding(
@@ -95,10 +104,11 @@ class Module(ModuleBase):
                         ),
                         description=(
                             f"Your computer has {_format_bytes(physical_capacity)} of "
-                            f"memory, but only {_format_bytes(usable_bytes)} is available "
-                            "to use. This often happens if a memory stick is failing "
-                            "or if the computer's settings (BIOS) are not configured "
-                            "correctly. \n\n"
+                            f"memory, but Windows can only use {_format_bytes(usable_bytes)}. "
+                            "Some memory is normally set aside for the graphics chip and "
+                            "hardware, but a gap this large can mean a memory stick is "
+                            "not detected (loose or failing) or the computer's settings "
+                            "(BIOS) limit it. \n\n"
                             "What to do: Restart your computer. If the problem persists, "
                             "check your BIOS settings or have a technician check the "
                             "memory."
@@ -115,8 +125,8 @@ class Module(ModuleBase):
                 )
 
             # Check if total RAM is too low (use usable amount)
-            total_gb = usable_bytes / (1024 ** 3)
-            if total_gb < 4:
+            total_gb = (physical_capacity or usable_bytes) / (1024 ** 3)
+            if 0 < total_gb < 4:
                 findings.append(
                     Finding(
                         title=f"Low memory ({total_gb:.1f} GB)",
@@ -128,7 +138,7 @@ class Module(ModuleBase):
                             "What to do: Nothing urgent. If performance is a concern, "
                             "consider upgrading your memory in the future."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "low_ram",
@@ -150,7 +160,7 @@ class Module(ModuleBase):
                         "What to do: Nothing urgent. If your computer feels slow, you "
                         "can upgrade to matching memory sticks later."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "mismatched_ram",
@@ -311,37 +321,47 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
 
-            return _parse_physical_memory(result.stdout)
+            info = _parse_physical_memory(result.stdout)
+            return info if info["modules"] else None
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
 
     def _get_memory_errors(self) -> Optional[dict]:
-        """Check for memory errors in Windows Memory Diagnostic event log."""
+        """Count Windows Memory Diagnostic results that reported hardware errors.
+
+        The test logs event 1101 ("detected no errors") or 1102 ("detected
+        hardware errors") from Microsoft-Windows-MemoryDiagnostics-Results.
+        Only 1102 counts. None means the log could not be read.
+        """
+        ps_cmd = (
+            "try { "
+            "$e = @(Get-WinEvent -FilterHashtable @{LogName='System'; "
+            "ProviderName='Microsoft-Windows-MemoryDiagnostics-Results'; Id=1102} "
+            "-ErrorAction Stop); $e.Count "
+            "} catch { "
+            "if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { exit 1 } "
+            "}"
+        )
         try:
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-MemoryDiagnostics-Results'} "
-                "-MaxEvents 5 -ErrorAction SilentlyContinue | Measure-Object | Select-Object Count"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            error_count = _parse_event_count(result.stdout)
-            if error_count and error_count > 0:
-                return {"has_errors": True, "error_count": error_count}
-            return None
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip().isdigit():
+            return None
+        count = int(result.stdout.strip())
+        return {"has_errors": count > 0, "error_count": count}
 
     def _get_ram_utilization(self) -> Optional[dict]:
         """Get total and free RAM information from Win32_OperatingSystem."""
@@ -355,7 +375,8 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -443,36 +464,6 @@ def _parse_ram_utilization(json_output: str) -> dict:
         return info
     except (json.JSONDecodeError, ValueError, KeyError):
         return info
-
-
-def _parse_event_count(output: str) -> int:
-    """Extract count from PowerShell Measure-Object output."""
-    try:
-        # Look for "Count" line first, then find the number
-        lines = output.split("\n")
-        found_count = False
-        for i, line in enumerate(lines):
-            if "count" in line.lower():
-                found_count = True
-                # Try to find digits on this line
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-                # If not on this line, look on following lines
-                for j in range(i + 1, min(i + 3, len(lines))):
-                    next_line = lines[j].strip()
-                    if next_line.isdigit():
-                        return int(next_line)
-        # If no "Count" header found, just look for any digit string
-        if not found_count:
-            for line in lines:
-                line_stripped = line.strip()
-                if line_stripped.isdigit():
-                    return int(line_stripped)
-        return 0
-    except (ValueError, IndexError):
-        return 0
 
 
 def _format_bytes(bytes_value: int) -> str:
