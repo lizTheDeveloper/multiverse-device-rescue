@@ -79,13 +79,24 @@ class Module(ModuleBase):
         except (OSError, PermissionError):
             return CheckResult(module_name=self.name, findings=[])
 
-        entries = self._parse_hosts_file(content)
+        all_entries = self._parse_hosts_file(content)
+        # Adobe Creative Cloud writes its own marked block; those lines are
+        # listed as expected, not as redirects.
+        expected = [e for e in all_entries if e.get("expected")]
+        entries = [e for e in all_entries if not e.get("expected")]
 
         if not entries:
             findings.append(
                 Finding(
                     title="Hosts file is clean",
-                    description="The /etc/hosts file contains only default localhost and broadcasthost entries.",
+                    description=(
+                        "The /etc/hosts file contains only default localhost and broadcasthost entries"
+                        + (
+                            " and Adobe Creative Cloud's own entry."
+                            if expected
+                            else "."
+                        )
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.hosts_file_check.clean_hosts",
@@ -341,11 +352,26 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _parse_hosts_file(self, content: str) -> list[dict]:
-        """Parse /etc/hosts file, return list of custom entries (non-default)."""
+        """Parse /etc/hosts file, return list of custom entries (non-default).
+
+        Entries inside Adobe Creative Cloud's own marked block
+        (``## Adobe Creative Cloud WAM - Start ##`` ... ``- End ##``) whose host
+        is an adobe.com name carry ``expected: "Adobe Creative Cloud"``. A host
+        that is not an Adobe name is never excused by sitting in the block.
+        """
         entries = []
         default_hosts = {"localhost", "broadcasthost", "localhost.localdomain"}
+        in_adobe_block = False
 
         for line in content.split("\n"):
+            marker = line.strip().lower()
+            if marker.startswith("## adobe creative cloud wam - start"):
+                in_adobe_block = True
+                continue
+            if marker.startswith("## adobe creative cloud wam - end"):
+                in_adobe_block = False
+                continue
+
             # Remove comments
             if "#" in line:
                 line = line[: line.index("#")]
@@ -366,11 +392,11 @@ class Module(ModuleBase):
                 if hostname in default_hosts:
                     continue
 
-                entries.append(
-                    {
-                        "ip": ip,
-                        "hostname": hostname,
-                    }
-                )
+                entry = {"ip": ip, "hostname": hostname}
+                if in_adobe_block and (
+                    hostname == "adobe.com" or hostname.endswith(".adobe.com")
+                ):
+                    entry["expected"] = "Adobe Creative Cloud"
+                entries.append(entry)
 
         return entries

@@ -378,3 +378,36 @@ def test_redirect_warning_explains_hosts_file_in_plain_language():
     assert "many apps" in d
     assert "recognize" in d
     assert "166.117.29.222" in f[0].description
+
+
+_ADOBE_HOSTS = (
+    "##\n# Host Database\n##\n127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1             localhost\n"
+    "## Adobe Creative Cloud WAM - Start ##\n"
+    "166.117.29.222 detect-ccd.creativecloud.adobe.com\n"
+    "## Adobe Creative Cloud WAM - End ##\n"
+)
+
+
+def _check_hosts(content):
+    from unittest.mock import patch
+    mod = _get_module()
+    with patch.object(Path, "exists", return_value=True), \
+         patch.object(Path, "read_text", return_value=content):
+        return mod.check(_make_profile())
+
+
+def test_adobe_creative_cloud_marked_block_is_not_a_redirect_warning():
+    # Real /etc/hosts written by Adobe Creative Cloud's own installer.
+    result = _check_hosts(_ADOBE_HOSTS)
+    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+    assert any(f.data.get("check") == "clean_hosts" for f in result.findings)
+
+
+def test_other_hostnames_hidden_inside_an_adobe_block_are_still_flagged():
+    content = _ADOBE_HOSTS.replace(
+        "## Adobe Creative Cloud WAM - End ##",
+        "10.9.9.9 www.paypal.com\n## Adobe Creative Cloud WAM - End ##",
+    )
+    result = _check_hosts(content)
+    assert any(f.data.get("check") == "suspicious_ip_redirect" for f in result.findings)
+    assert any(f.data.get("check") == "bank_domain_redirect" for f in result.findings)
