@@ -210,16 +210,71 @@ def test_screen_lock_delay_acceptable():
     assert findings[0].severity == Severity.INFO
 
 
-def test_screen_lock_delay_high():
-    """Test that high screen lock delay produces WARNING finding"""
+def test_screen_lock_delay_30s_is_info():
+    """A 30 second delay is a normal setting, not a warning"""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_insecure_config()):
+    # insecure config has askForPassword=0 -> use enabled variant with 30s delay
+    base = _fake_run_secure_config()
+
+    def fake(cmd, **kw):
+        if cmd == ["defaults", "read", "com.apple.screensaver", "askForPasswordDelay"]:
+            return _make_subprocess_result(stdout="30\n")
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
         result = mod.check(_make_profile())
-    # Find the delay finding
     findings = [f for f in result.findings if f.data.get("check") == "screen_lock_delay"]
-    assert len(findings) == 1
     assert findings[0].data.get("value") == 30
-    assert findings[0].severity == Severity.WARNING
+    assert findings[0].severity == Severity.INFO
+
+
+# Real output on macOS 26: `sysadminctl -screenLock status` prints to STDERR
+#   "2026-10-23 16:36:40.582 sysadminctl[21027:47126954] screenLock delay is immediate"
+SYSADMINCTL_IMMEDIATE = "2026-10-23 16:36:40.582 sysadminctl[21027:47126954] screenLock delay is immediate\n"
+
+
+def _sysadminctl_fake(stderr, base=None):
+    base = base or _fake_run_no_prefs()
+
+    def fake(cmd, **kw):
+        if cmd[0] == "sysadminctl":
+            return _make_subprocess_result(stderr=stderr)
+        return base(cmd, **kw)
+    return fake
+
+
+def _fake_run_no_prefs():
+    def fake(cmd, **kw):
+        return _make_subprocess_result(returncode=1, stderr="does not exist")
+    return fake
+
+
+def test_screen_lock_read_from_sysadminctl_when_pref_unset():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_sysadminctl_fake(SYSADMINCTL_IMMEDIATE)):
+        result = mod.check(_make_profile())
+    req = [f for f in result.findings if f.data.get("check") == "screen_lock_required"]
+    assert len(req) == 1 and req[0].data["value"] == "enabled"
+    delay = [f for f in result.findings if f.data.get("check") == "screen_lock_delay"]
+    assert delay[0].data["value"] == 0 and delay[0].severity == Severity.INFO
+
+
+def test_screen_lock_long_delay_warns():
+    mod = _get_module()
+    out = "2026-10-23 16:36:40.582 sysadminctl[1:2] screenLock delay is 1 hour\n"
+    with patch("subprocess.run", side_effect=_sysadminctl_fake(out)):
+        result = mod.check(_make_profile())
+    delay = [f for f in result.findings if f.data.get("check") == "screen_lock_delay"]
+    assert delay[0].data["value"] == 3600 and delay[0].severity == Severity.WARNING
+
+
+def test_screen_lock_unreadable_says_so():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_no_prefs()):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.data.get("check") == "screen_lock_required"]
+    cc = [f for f in result.findings if f.code == "security.screen_lock_check.couldnt_check"]
+    assert len(cc) == 1 and cc[0].severity == Severity.INFO
 
 
 def test_screensaver_idle_acceptable():
@@ -258,16 +313,12 @@ def test_screensaver_disabled():
     assert findings[0].severity == Severity.WARNING
 
 
-def test_screensaver_idle_time_not_set():
-    """Test that unset screensaver idle time produces INFO finding"""
+def test_screensaver_idle_time_not_set_makes_no_claim():
+    """An unset idle time is the system default, not 'disabled'"""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_idle_time_not_set()):
         result = mod.check(_make_profile())
-    # Find the idle time finding
-    findings = [f for f in result.findings if f.data.get("check") == "screensaver_idle_time"]
-    assert len(findings) == 1
-    assert findings[0].data.get("value") == "not_set"
-    assert findings[0].severity == Severity.INFO
+    assert not [f for f in result.findings if f.data.get("check") == "screensaver_idle_time"]
 
 
 def test_password_hint_enabled():

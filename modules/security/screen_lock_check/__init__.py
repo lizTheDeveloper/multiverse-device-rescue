@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -29,17 +30,34 @@ class Module(ModuleBase):
         "security.screen_lock_check.screen_lock_delay",
         "security.screen_lock_check.screensaver_idle_time",
         "security.screen_lock_check.password_hint",
+        "security.screen_lock_check.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check if screen lock is required after sleep
-        ask_for_password = self._get_defaults(
-            "com.apple.screensaver", "askForPassword"
-        )
-
-        if ask_for_password == "0":
+        # Screen lock after sleep / screensaver. On current macOS the real answer
+        # comes from `sysadminctl -screenLock status`; the old askForPassword
+        # preference is usually unset.
+        lock = self._screen_lock_setting()
+        lock_delay = None
+        if lock is None:
+            findings.append(
+                Finding(
+                    title="Couldn't check whether your Mac asks for a password after sleep",
+                    description=(
+                        "This check could not read the screen lock setting, so it "
+                        "doesn't know whether your Mac asks for a password after "
+                        "sleep or the screensaver. That is not the same as it being "
+                        "on or off. You can look in System Settings > Lock Screen."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.screen_lock_check.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+        elif lock == "off":
             findings.append(
                 Finding(
                     title="Your Mac does not lock after sleeping",
@@ -58,13 +76,13 @@ class Module(ModuleBase):
                     data={"check": "screen_lock_required", "value": "disabled"},
                 )
             )
-        elif ask_for_password == "1":
-            # Positive finding: screen lock is enabled
+        else:
+            lock_delay = lock
             findings.append(
                 Finding(
                     title="Screen lock enabled after sleep",
                     description=(
-                        "Screen lock is required after sleep or screensaver. "
+                        "Your Mac asks for a password after sleep or the screensaver. "
                         "This is a good security practice."
                     ),
                     severity=Severity.INFO,
@@ -97,49 +115,51 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check screen lock delay (WARNING if > 5 seconds)
-        ask_for_password_delay = self._get_defaults(
-            "com.apple.screensaver", "askForPasswordDelay"
-        )
-        if ask_for_password_delay:
-            try:
-                delay_seconds = int(ask_for_password_delay)
-                if delay_seconds > 5:
-                    findings.append(
-                        Finding(
-                            title=f"Your Mac waits {delay_seconds} seconds before locking",
-                            description=(
-                                f"Your Mac waits {delay_seconds} seconds after the screensaver "
-                                "starts before asking for a password. A longer wait time "
-                                "gives someone more time to use your Mac while it is "
-                                "unattended. A shorter delay is safer.\n\n"
-                                "What to do: Open System Settings > Lock Screen and set 'Require "
-                                "password after screen saver begins or display is turned "
-                                "off' to Immediately."
-                            ),
-                            severity=Severity.WARNING,
-                            category=self.category,
-                            code="security.screen_lock_check.screen_lock_delay",
-                            data={"check": "screen_lock_delay", "value": delay_seconds},
-                        )
+        # Screen lock delay (WARNING only if it is longer than 5 minutes)
+        if lock_delay is not None:
+            delay_seconds = lock_delay
+            if delay_seconds > 300:
+                findings.append(
+                    Finding(
+                        title=f"Your Mac waits {self._words(delay_seconds)} before locking",
+                        description=(
+                            f"Your Mac waits {self._words(delay_seconds)} after the "
+                            "screensaver starts or the display turns off before asking for a "
+                            "password. A longer wait gives someone more time to use "
+                            "your Mac while it is unattended.\n\n"
+                            "What to do: Open System Settings > Lock Screen and set 'Require "
+                            "password after screen saver begins or display is turned "
+                            "off' to a shorter time."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.screen_lock_check.screen_lock_delay",
+                        data={"check": "screen_lock_delay", "value": delay_seconds},
                     )
-                elif delay_seconds >= 0:
-                    findings.append(
-                        Finding(
-                            title=f"Screen lock delay is {delay_seconds} seconds",
-                            description=(
-                                f"The delay before screen lock requires a password is {delay_seconds} seconds. "
-                                "This is good security practice."
-                            ),
-                            severity=Severity.INFO,
-                            category=self.category,
-                            code="security.screen_lock_check.screen_lock_delay",
-                            data={"check": "screen_lock_delay", "value": delay_seconds},
-                        )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        title=(
+                            "Screen lock is immediate"
+                            if delay_seconds == 0
+                            else f"Screen lock delay is {self._words(delay_seconds)}"
+                        ),
+                        description=(
+                            "Your Mac asks for a password "
+                            + (
+                                "immediately"
+                                if delay_seconds == 0
+                                else f"{self._words(delay_seconds)}"
+                            )
+                            + " after the screensaver starts or the display turns off."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="security.screen_lock_check.screen_lock_delay",
+                        data={"check": "screen_lock_delay", "value": delay_seconds},
                     )
-            except (ValueError, TypeError):
-                # Could not parse delay value
-                pass
+                )
 
         # Check screensaver idle time (WARNING if > 10 minutes or disabled)
         idle_time = self._get_defaults_currenthost(
@@ -202,21 +222,6 @@ class Module(ModuleBase):
             except (ValueError, TypeError):
                 # Could not parse idle time value
                 pass
-        else:
-            # Screensaver idle time not set - treat as disabled
-            findings.append(
-                Finding(
-                    title="Screensaver idle time not configured",
-                    description=(
-                        "The screensaver idle time is not configured. "
-                        "Consider enabling the screensaver to lock the screen after inactivity."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.screen_lock_check.screensaver_idle_time",
-                    data={"check": "screensaver_idle_time", "value": "not_set"},
-                )
-            )
 
         # Check if password hint is shown (INFO - informational about info leakage)
         hint_retries = self._get_defaults_path(
@@ -275,9 +280,9 @@ class Module(ModuleBase):
                     Action(
                         title="Disable automatic login",
                         description=(
-                            "To disable automatic login, open System Settings > General > Login Items. "
-                            "Uncheck 'Allow guests to connect to shared folders' or remove automatic login. "
-                            "This requires a password to access your Mac."
+                            "To turn off automatic login, open System Settings > Users & Groups "
+                            "and set 'Automatically log in as' to Off. "
+                            "Your Mac will then ask for a password when it starts."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -333,6 +338,55 @@ class Module(ModuleBase):
                 )
 
         return FixResult(module_name=self.name, actions=actions)
+
+    @staticmethod
+    def _words(seconds: int) -> str:
+        if seconds % 3600 == 0 and seconds >= 3600:
+            n = seconds // 3600
+            return f"{n} hour" + ("s" if n != 1 else "")
+        if seconds % 60 == 0 and seconds >= 60:
+            n = seconds // 60
+            return f"{n} minute" + ("s" if n != 1 else "")
+        return f"{seconds} second" + ("s" if seconds != 1 else "")
+
+    def _screen_lock_setting(self) -> "int | str | None":
+        """Seconds before a password is asked for, 'off', or None if unreadable.
+
+        `sysadminctl -screenLock status` prints (on stderr) e.g.
+        "screenLock delay is immediate", "screenLock delay is 5 seconds",
+        "screenLock delay is 1 minute" or "screenLock is off".
+        """
+        try:
+            result = subprocess.run(
+                ["sysadminctl", "-screenLock", "status"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+            text = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        if "screenlock" in text:
+            if "screenlock is off" in text or "delay is off" in text:
+                return "off"
+            m = re.search(r"screenlock delay is\s+(immediate|(\d+)\s*(second|minute|hour)s?)", text)
+            if m:
+                if m.group(1) == "immediate":
+                    return 0
+                n = int(m.group(2))
+                return n * {"second": 1, "minute": 60, "hour": 3600}[m.group(3)]
+        # Fall back to the older preference, only if it is actually set.
+        ask = self._get_defaults("com.apple.screensaver", "askForPassword")
+        if ask == "0":
+            return "off"
+        if ask == "1":
+            delay = self._get_defaults("com.apple.screensaver", "askForPasswordDelay")
+            try:
+                return int(delay) if delay else 0
+            except ValueError:
+                return None
+        return None
 
     def _get_defaults(self, domain: str, key: str) -> str:
         """Get a defaults value. Returns empty string if not found or on error."""
