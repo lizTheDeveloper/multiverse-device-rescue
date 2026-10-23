@@ -26,104 +26,23 @@ def _get_module():
     return next(m for m in modules if m.name == "notifications_config")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
 
 
-def _fake_run_notifications_healthy():
-    """Normal case: notifications enabled, DND not on, no privacy issues"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "NSStatusItem Visible FocusModes" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
-        elif "com.apple.ncprefs" in cmd_str and "doNotDisturb" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "com.apple.ncprefs" in cmd_str and "enabled" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "show_in_lockscreen" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "com.apple.ncprefs" in cmd_str and "lockScreenNotifications" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        return _make_subprocess_result()
-    return fake_run
+# Shape of the real ~/Library/DoNotDisturb/DB/Assertions.json (values removed):
+# with no Focus on it has only invalidation records; with one on, it also has
+# "storeAssertionRecords".
+OFF = {"data": [{"storeInvalidationRequestRecords": [{}], "storeInvalidationRecords": [{}]}], "header": {}}
+ON = {"data": [{"storeAssertionRecords": [{}], "storeInvalidationRecords": [{}]}], "header": {}}
 
 
-def _fake_run_dnd_permanent():
-    """Do Not Disturb is permanently enabled (no schedule)"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "NSStatusItem Visible FocusModes" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "doNotDisturb" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "enabled" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "focusSchedules" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
-        elif "com.apple.ncprefs" in cmd_str and "show_in_lockscreen" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "com.apple.ncprefs" in cmd_str and "lockScreenNotifications" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_dnd_scheduled():
-    """Do Not Disturb enabled with schedule"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "NSStatusItem Visible FocusModes" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "doNotDisturb" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "enabled" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "focusSchedules" in cmd_str:
-            return _make_subprocess_result(stdout="<schedule data>\n")
-        elif "com.apple.ncprefs" in cmd_str and "show_in_lockscreen" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "com.apple.ncprefs" in cmd_str and "lockScreenNotifications" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_preview_on_lock():
-    """Notification previews visible on lock screen"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "NSStatusItem Visible FocusModes" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
-        elif "com.apple.ncprefs" in cmd_str and "doNotDisturb" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        elif "com.apple.ncprefs" in cmd_str and "enabled" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "show_in_lockscreen" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "lockScreenNotifications" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        return _make_subprocess_result()
-    return fake_run
+def _run(tmp_path, content):
+    import json
+    p = tmp_path / "Assertions.json"
+    if content is not None:
+        p.write_text(content if isinstance(content, str) else json.dumps(content))
+    mod = _get_module()
+    with patch.object(type(mod), "_assertions_path", lambda self: p):
+        return mod, mod.check(_make_profile())
 
 
 def test_notifications_config_discovered():
@@ -133,84 +52,28 @@ def test_notifications_config_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_notifications_config_healthy():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_notifications_healthy()):
-        result = mod.check(_make_profile())
-    # Should have INFO findings about configuration, but no warnings
-    assert not any(f.severity == Severity.WARNING for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
+def test_focus_off_is_info_only(tmp_path):
+    _, result = _run(tmp_path, OFF)
+    assert result.supported
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+    assert "No Focus mode" in result.findings[0].description
+    assert "Notification Center" not in result.findings[0].description
 
 
-def test_notifications_config_dnd_permanent():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_dnd_permanent()):
-        result = mod.check(_make_profile())
-    # Should have WARNING about permanent DND
-    assert any(
-        f.data.get("check") == "warning_dnd_enabled"
-        and f.severity == Severity.WARNING
-        for f in result.findings
-    )
+def test_focus_on_is_reported_but_not_a_warning(tmp_path):
+    _, result = _run(tmp_path, ON)
+    assert any(f.data.get("check") == "warning_dnd_enabled" for f in result.findings)
+    assert all(f.severity == Severity.INFO for f in result.findings)
 
 
-def test_notifications_config_dnd_scheduled():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_dnd_scheduled()):
-        result = mod.check(_make_profile())
-    # Should NOT have warning about permanent DND (it has schedule)
-    assert not any(f.data.get("check") == "warning_dnd_enabled" for f in result.findings)
+def test_unreadable_state_is_not_reported_as_off(tmp_path):
+    for content in (None, "not json", {"data": "x"}):
+        _, result = _run(tmp_path, content)
+        assert result.supported is False
+        assert not result.findings
 
 
-def test_notifications_config_preview_on_lock():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_preview_on_lock()):
-        result = mod.check(_make_profile())
-    # Should have WARNING about previews on lock screen
-    assert any(
-        f.data.get("check") == "warning_preview_on_lock"
-        and f.severity == Severity.WARNING
-        for f in result.findings
-    )
-
-
-def test_notifications_config_fix_is_informational():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_dnd_permanent()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # fix() should always succeed with informational messages
-    assert fix.all_succeeded
-    # Should have actions for each finding
-    assert len(fix.actions) > 0
-
-
-def test_notifications_config_multiple_warnings():
-    mod = _get_module()
-    def fake_run_both_warnings(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "NSStatusItem Visible FocusModes" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "doNotDisturb" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "enabled" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "focusSchedules" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
-        elif "com.apple.ncprefs" in cmd_str and "show_in_lockscreen" in cmd_str:
-            return _make_subprocess_result(stdout="1\n")
-        elif "com.apple.ncprefs" in cmd_str and "lockScreenNotifications" in cmd_str:
-            return _make_subprocess_result(stdout="0\n")
-        return _make_subprocess_result()
-
-    with patch("subprocess.run", side_effect=fake_run_both_warnings):
-        result = mod.check(_make_profile())
-    # Should have both warnings
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) >= 2
-    assert any(f.data.get("check") == "warning_dnd_enabled" for f in warnings)
-    assert any(f.data.get("check") == "warning_preview_on_lock" for f in warnings)
+def test_notifications_config_fix_is_informational(tmp_path):
+    mod, result = _run(tmp_path, ON)
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.all_succeeded and fix.actions
