@@ -182,8 +182,8 @@ def test_accessibility_permissions_database_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_database_error()):
         result = mod.check(_make_profile())
-    # On database error, should return no findings (graceful failure)
-    assert not result.has_issues
+    # Unreadable TCC database must not look like "nobody has access"
+    assert result.supported is False and result.unsupported_reason
 
 
 def test_accessibility_permissions_fix_is_informational():
@@ -204,3 +204,52 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.accessibility_permissions.") for c in declared)
+
+
+def _fake_two_dbs(user_out, system_rc=0, system_out=""):
+    def fake_run(cmd, **kwargs):
+        s = " ".join(cmd)
+        if "sqlite3" in s:
+            if "/Users/" in s:  # the per-user TCC database
+                return _make_subprocess_result(stdout=user_out)
+            return _make_subprocess_result(stdout=system_out, returncode=system_rc)
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_installed_signed_mainstream_apps_are_not_flagged_as_unrecognised():
+    # Real TCC rows from a normal Mac: Zoom, OBS, Claude are installed and signed.
+    mod = _get_module()
+    user = "us.zoom.xos\ncom.obsproject.obs-studio\ncom.anthropic.claudefordesktop\ncom.evil.hidden\n"
+    installed = {
+        "us.zoom.xos": "/Applications/zoom.us.app",
+        "com.obsproject.obs-studio": "/Applications/OBS.app",
+        "com.anthropic.claudefordesktop": "/Applications/Claude.app",
+    }
+    with patch("subprocess.run", side_effect=_fake_two_dbs(user)), \
+         patch.object(type(mod), "_installed_apps", lambda self: installed), \
+         patch.object(type(mod), "_is_developer_signed", lambda self, p: True):
+        result = mod.check(_make_profile())
+    sus = [f for f in result.findings if f.data.get("check") == "suspicious_accessibility"]
+    assert len(sus) == 1
+    assert sus[0].data["apps"] == ["com.evil.hidden"]
+    info = [f for f in result.findings if f.data.get("check") == "accessibility_access"][0]
+    assert "zoom.us" in info.description
+
+
+def test_unsigned_installed_app_is_still_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_two_dbs("com.unsigned.thing\n")), \
+         patch.object(type(mod), "_installed_apps", lambda self: {"com.unsigned.thing": "/Applications/Thing.app"}), \
+         patch.object(type(mod), "_is_developer_signed", lambda self, p: False):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "suspicious_accessibility" for f in result.findings)
+
+
+def test_one_unreadable_database_is_said_not_ignored():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_two_dbs("com.apple.Terminal\n", system_rc=1)), \
+         patch.object(type(mod), "_installed_apps", lambda self: {}):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(cc) == 1 and cc[0].severity == Severity.INFO
