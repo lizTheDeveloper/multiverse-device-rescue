@@ -29,8 +29,19 @@ class Module(ModuleBase):
 
         try:
             swap_info = self._get_swap_info(profile)
-        except Exception as e:
-            return CheckResult(module_name=self.name, findings=findings)
+        except Exception:
+            swap_info = {}
+
+        if "total_bytes" not in swap_info and "memory_pressure" not in swap_info:
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "Memory and swap figures could not be read from macOS, so "
+                    "nothing was checked."
+                ),
+            )
 
         total_ram_bytes = profile.ram_bytes
         swap_total_bytes = swap_info.get("total_bytes", 0)
@@ -120,8 +131,9 @@ class Module(ModuleBase):
                 Finding(
                     title="Your memory compression setting",
                     description=(
-                        f"Memory compression (WKdm) is {'enabled' if compressor_mode == 1 else 'disabled'}. "
-                        "This is a macOS feature that compresses inactive memory to reduce swap usage."
+                        f"macOS reports memory compression mode {compressor_mode}. "
+                        "Memory compression is a macOS feature that squeezes inactive "
+                        "memory to reduce swap usage."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -134,17 +146,22 @@ class Module(ModuleBase):
 
         # INFO: Report memory pressure level
         if memory_pressure is not None:
+            # kern.memorystatus_vm_pressure_level: 1 = normal, 2 = warning, 4 = critical
             pressure_names = {
-                0: "Normal",
-                1: "Warning",
-                2: "Critical",
+                1: "Normal",
+                2: "Warning",
+                4: "Critical",
             }
-            pressure_name = pressure_names.get(memory_pressure, "Unknown")
+            pressure_name = pressure_names.get(memory_pressure)
+            if pressure_name:
+                level_text = f"Current memory pressure: {pressure_name}."
+            else:
+                level_text = "macOS reported a memory pressure level this check doesn't recognise."
             findings.append(
                 Finding(
                     title="Your current memory pressure",
                     description=(
-                        f"Current memory pressure: {pressure_name} (level {memory_pressure}). "
+                        f"{level_text} "
                         "Higher levels indicate the system is under memory stress."
                     ),
                     severity=Severity.INFO,

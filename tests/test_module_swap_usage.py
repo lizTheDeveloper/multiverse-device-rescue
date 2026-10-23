@@ -193,3 +193,43 @@ def test_swap_usage_fix_is_informational():
     assert fix.all_succeeded
     # Should have at least one action for warning
     assert len(fix.actions) > 0
+
+
+# Real macOS values: `sysctl kern.memorystatus_vm_pressure_level` prints 1 (normal),
+# 2 (warning) or 4 (critical); `sysctl vm.swapusage` prints
+# "vm.swapusage: total = 9216.00M  used = 7831.75M  free = 1384.25M  (encrypted)".
+def _fake_pressure(level):
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "vm.swapusage" in cmd_str:
+            return _make_subprocess_result(
+                "vm.swapusage: total = 9216.00M  used = 100.00M  free = 9116.00M  (encrypted)\n")
+        if "kern.memorystatus_vm_pressure_level" in cmd_str:
+            return _make_subprocess_result(f"kern.memorystatus_vm_pressure_level: {level}\n")
+        return _make_subprocess_result(returncode=1)
+    return fake_run
+
+
+def _pressure_text(level):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_pressure(level)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "memory_pressure")
+    return f.description
+
+
+def test_pressure_level_1_is_normal_not_warning():
+    assert "Normal" in _pressure_text(1)
+    assert "Warning" not in _pressure_text(1)
+
+
+def test_pressure_levels_2_and_4():
+    assert "Warning" in _pressure_text(2)
+    assert "Critical" in _pressure_text(4)
+
+
+def test_nothing_readable_is_unsupported():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
