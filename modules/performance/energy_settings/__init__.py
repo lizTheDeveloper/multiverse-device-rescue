@@ -24,83 +24,55 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
-        power_settings = self._get_power_settings()
+        profiles = self._get_power_profiles()
 
-        if not power_settings:
-            # If we can't get settings, return empty findings
-            return CheckResult(module_name=self.name, findings=findings)
-
-        # Extract key settings
-        powernap = power_settings.get("powernap", 0)
-        sleep_value = power_settings.get("sleep", 0)
-        displaysleep = power_settings.get("displaysleep", 0)
-        disksleep = power_settings.get("disksleep", 0)
-        womp = power_settings.get("womp", 0)
-        hibernatemode = power_settings.get("hibernatemode", 3)
-
-        # Check for Power Nap enabled (battery drain on laptops)
-        if powernap == 1:
-            findings.append(
-                Finding(
-                    title="Power Nap is enabled",
-                    description=(
-                        "Power Nap lets your Mac wake up briefly while it is plugged in "
-                        "to check email and sync data. This is a normal feature, but it "
-                        "can use a small amount of battery or keep the fan running.\n\n"
-                        "What to do: If you want to save battery, open System Settings "
-                        "> Battery, then turn off Power Nap."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "setting": "powernap",
-                        "value": powernap,
-                        "issue": "battery_drain",
-                    },
-                )
+        if not profiles:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac's power settings couldn't be read (pmset failed or "
+                    "printed nothing we understand), so they were not checked."
+                ),
             )
 
-        # Check if system never sleeps (battery drain on laptops)
-        if sleep_value == 0:
+        battery = profiles.get("Battery Power")
+        ac = profiles.get("AC Power")
+
+        # Only a Mac with a battery has a "Battery Power" profile. Never sleeping
+        # on the battery is a real drain; on the power adapter it is normal.
+        if battery is not None and battery.get("sleep") == 0:
             findings.append(
                 Finding(
-                    title="Your Mac is set to never sleep",
+                    title="Your Mac is set to never sleep on battery",
                     description=(
-                        "Your Mac is set to stay awake even when you close the lid or "
-                        "are idle. It is likely just a setting that was changed at some "
-                        "point.\n\n"
-                        "What to do: Open System Settings > Battery > Options and turn off "
-                        "'Prevent automatic sleeping on power adapter when the display is "
-                        "off'."
+                        "When your Mac runs on its battery, its settings tell it to "
+                        "stay awake instead of going to sleep when idle. That drains "
+                        "the battery faster. (Closing the lid still puts it to sleep.) "
+                        "It is likely just a setting that was changed at some point.\n\n"
+                        "What to do: Open System Settings > Battery > Options and "
+                        "check the sleep settings for when it is on battery."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "setting": "sleep",
-                        "value": sleep_value,
+                        "value": 0,
                         "issue": "battery_drain",
                     },
                 )
             )
 
         # Report current power settings as INFO
-        settings_summary = self._format_settings_summary(
-            sleep_value, displaysleep, disksleep, womp, hibernatemode
-        )
+        settings_summary = self._format_settings_summary(battery, ac)
         findings.append(
             Finding(
                 title="Current power management settings",
                 description=settings_summary,
                 severity=Severity.INFO,
                 category=self.category,
-                data={
-                    "powernap": powernap,
-                    "sleep": sleep_value,
-                    "displaysleep": displaysleep,
-                    "disksleep": disksleep,
-                    "womp": womp,
-                    "hibernatemode": hibernatemode,
-                },
+                data={name: values for name, values in profiles.items()},
             )
         )
 
@@ -111,27 +83,12 @@ class Module(ModuleBase):
 
         for finding in findings.findings:
             if finding.data.get("issue") == "battery_drain":
-                if finding.data.get("setting") == "powernap":
-                    actions.append(
-                        Action(
-                            title="Disable Power Nap to prevent battery drain",
-                            description=(
-                                "Power Nap can wake your Mac periodically to check email "
-                                "and other updates, draining battery on laptops. "
-                                "To disable on battery: sudo pmset -b powernap 0\n"
-                                "To disable on AC: sudo pmset -c powernap 0\n"
-                                "To disable all: sudo pmset -a powernap 0"
-                            ),
-                            risk_level=RiskLevel.SAFE,
-                            success=True,
-                        )
-                    )
-                elif finding.data.get("setting") == "sleep":
+                if finding.data.get("setting") == "sleep":
                     actions.append(
                         Action(
                             title="Enable sleep to prevent battery drain",
                             description=(
-                                "The system is set to never sleep, which drains battery. "
+                                "The Mac is set to never sleep on battery, which drains it. "
                                 "Recommended settings for laptop on battery:\n"
                                 "  sudo pmset -b sleep 10          # Sleep after 10 minutes\n"
                                 "  sudo pmset -b displaysleep 5    # Display sleep after 5 minutes\n"
@@ -156,51 +113,68 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_power_settings(self) -> dict:
-        """Parse pmset -g output to extract power settings."""
+    def _get_power_profiles(self) -> dict:
+        """Parse `pmset -g custom` into {"Battery Power": {key: int}, "AC Power": {...}}.
+
+        Real output has sections headed "Battery Power:" / "AC Power:" followed by
+        indented "key   value" lines (only integer values are kept).
+        """
         try:
             result = subprocess.run(
-                ["pmset", "-g"],
+                ["pmset", "-g", "custom"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        except (subprocess.SubprocessError, OSError):
             return {}
-
         if result.returncode != 0:
             return {}
 
-        settings = {}
+        profiles: dict = {}
+        current = None
         for line in result.stdout.split("\n"):
-            line = line.strip()
-            if not line or line.startswith("#"):
+            stripped = line.strip()
+            if not stripped:
                 continue
-
-            # Parse key-value pairs
-            # Format: "key                value" or "key                value (additional info)"
-            parts = line.split()
+            if stripped.endswith(":") and not line.startswith(" "):
+                current = stripped[:-1]
+                if current in ("Battery Power", "AC Power", "UPS Power"):
+                    profiles[current] = {}
+                else:
+                    current = None
+                continue
+            if current is None:
+                continue
+            parts = stripped.split()
             if len(parts) >= 2:
-                key = parts[0]
                 try:
-                    # Try to parse value as integer
-                    value = int(parts[1])
-                    settings[key] = value
+                    profiles[current][parts[0]] = int(parts[1])
                 except ValueError:
-                    # Not an integer, skip
-                    pass
+                    pass  # not a number (e.g. hibernatefile path)
+        return {k: v for k, v in profiles.items() if v}
 
-        return settings
+    def _format_settings_summary(self, battery, ac) -> str:
+        """Plain-language summary of the sleep settings for each power source."""
+        def minutes(v):
+            if v is None:
+                return "not reported"
+            return "never" if v == 0 else f"after {v} min"
 
-    def _format_settings_summary(
-        self, sleep_val: int, display_val: int, disk_val: int, womp_val: int, hib_val: int
-    ) -> str:
-        """Format a summary of power settings."""
-        lines = [
-            f"Sleep: {sleep_val} min {'(disabled)' if sleep_val == 0 else ''}",
-            f"Display sleep: {display_val} min {'(disabled)' if display_val == 0 else ''}",
-            f"Disk sleep: {disk_val} min {'(disabled)' if disk_val == 0 else ''}",
-            f"Wake-on-LAN (womp): {'enabled' if womp_val == 1 else 'disabled'}",
-            f"Hibernation mode: {hib_val} ({'disabled' if hib_val == 0 else 'enabled' if hib_val in (3, 25) else 'other'})",
-        ]
+        def block(label, d):
+            return (
+                f"{label}: computer sleeps: {minutes(d.get('sleep'))}, "
+                f"display turns off: {minutes(d.get('displaysleep'))}, "
+                f"disk sleeps: {minutes(d.get('disksleep'))}; "
+                f"Power Nap {'on' if d.get('powernap') == 1 else 'off' if d.get('powernap') == 0 else 'not reported'}; "
+                f"Wake for network access {'on' if d.get('womp') == 1 else 'off' if d.get('womp') == 0 else 'not reported'}; "
+                f"hibernation mode {d.get('hibernatemode', 'not reported')}"
+            )
+
+        lines = []
+        if battery is not None:
+            lines.append(block("On battery", battery))
+        if ac is not None:
+            lines.append(block("On the power adapter", ac))
         return "\n".join(lines)

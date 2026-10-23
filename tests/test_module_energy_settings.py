@@ -34,168 +34,59 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_healthy_battery():
-    """Normal case: good battery settings (sleep enabled, no power nap)"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
+# Real `pmset -g custom` output (macOS 26.3.1, MacBook Pro), trimmed.
+CUSTOM = """Battery Power:
+ Sleep On Power Button 1
+ powermode            1
+ standby              1
+ ttyskeepawake        1
+ hibernatemode        3
+ powernap             1
+ hibernatefile        /var/vm/sleepimage
+ displaysleep         2
+ womp                 0
+ networkoversleep     0
+ sleep                {bat_sleep}
+ lessbright           1
+ tcpkeepalive         1
+ disksleep            10
+AC Power:
+ Sleep On Power Button 1
+ powermode            0
+ standby              1
+ ttyskeepawake        1
+ hibernatemode        3
+ powernap             1
+ hibernatefile        /var/vm/sleepimage
+ displaysleep         0
+ womp                 1
+ networkoversleep     0
+ sleep                0
+ tcpkeepalive         1
+ disksleep            0
+"""
 
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            return _make_subprocess_result(
-                "System-wide power settings:\n"
-                "Currently in use:\n"
-                " standby              1\n"
-                " Sleep On Power Button 1\n"
-                " hibernatefile        /var/vm/sleepimage\n"
-                " powernap             0\n"
-                " networkoversleep     0\n"
-                " disksleep            10\n"
-                " sleep                10\n"
-                " hibernatemode        3\n"
-                " ttyskeepawake        1\n"
-                " displaysleep         5\n"
-                " tcpkeepalive         1\n"
-                " powermode            0\n"
-                " womp                 0\n"
-            )
-        return _make_subprocess_result()
+DESKTOP = """AC Power:
+ powernap             1
+ sleep                0
+ displaysleep         10
+ womp                 1
+ disksleep            10
+ hibernatemode        0
+"""
+
+
+def _run(stdout, returncode=0):
+    def fake_run(cmd, **kwargs):
+        assert cmd[0] == "pmset"
+        return _make_subprocess_result(stdout, returncode=returncode)
     return fake_run
 
 
-def _fake_run_powernap_enabled():
-    """Power Nap is enabled - battery drain risk"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            return _make_subprocess_result(
-                "System-wide power settings:\n"
-                "Currently in use:\n"
-                " standby              1\n"
-                " Sleep On Power Button 1\n"
-                " hibernatefile        /var/vm/sleepimage\n"
-                " powernap             1\n"
-                " networkoversleep     0\n"
-                " disksleep            10\n"
-                " sleep                10\n"
-                " hibernatemode        3\n"
-                " ttyskeepawake        1\n"
-                " displaysleep         5\n"
-                " tcpkeepalive         1\n"
-                " powermode            0\n"
-                " womp                 0\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_never_sleeps():
-    """Sleep is disabled - battery drain risk"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            return _make_subprocess_result(
-                "System-wide power settings:\n"
-                "Currently in use:\n"
-                " standby              1\n"
-                " Sleep On Power Button 1\n"
-                " hibernatefile        /var/vm/sleepimage\n"
-                " powernap             0\n"
-                " networkoversleep     0\n"
-                " disksleep            0\n"
-                " sleep                0\n"
-                " hibernatemode        3\n"
-                " ttyskeepawake        1\n"
-                " displaysleep         0\n"
-                " tcpkeepalive         1\n"
-                " powermode            0\n"
-                " womp                 0\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_womp_enabled():
-    """Wake-on-LAN is enabled"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            return _make_subprocess_result(
-                "System-wide power settings:\n"
-                "Currently in use:\n"
-                " standby              1\n"
-                " Sleep On Power Button 1\n"
-                " hibernatefile        /var/vm/sleepimage\n"
-                " powernap             0\n"
-                " networkoversleep     0\n"
-                " disksleep            10\n"
-                " sleep                10\n"
-                " hibernatemode        3\n"
-                " ttyskeepawake        1\n"
-                " displaysleep         5\n"
-                " tcpkeepalive         1\n"
-                " powermode            0\n"
-                " womp                 1\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_hibernation_mode_0():
-    """Hibernation disabled (mode 0)"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            return _make_subprocess_result(
-                "System-wide power settings:\n"
-                "Currently in use:\n"
-                " standby              1\n"
-                " Sleep On Power Button 1\n"
-                " hibernatefile        /var/vm/sleepimage\n"
-                " powernap             0\n"
-                " networkoversleep     0\n"
-                " disksleep            10\n"
-                " sleep                10\n"
-                " hibernatemode        0\n"
-                " ttyskeepawake        1\n"
-                " displaysleep         5\n"
-                " tcpkeepalive         1\n"
-                " powermode            0\n"
-                " womp                 0\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_pmset_error():
-    """pmset command fails"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pmset" in cmd_str and "-g" in cmd_str:
-            raise FileNotFoundError("pmset not found")
-        return _make_subprocess_result()
-    return fake_run
+def _check(stdout, returncode=0):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run(stdout, returncode)):
+        return mod, mod.check(_make_profile())
 
 
 def test_energy_settings_discovered():
@@ -206,82 +97,45 @@ def test_energy_settings_discovered():
     assert Platform.DARWIN in mod.platforms
 
 
-def test_energy_settings_healthy_battery():
-    """Test healthy battery configuration"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy_battery()):
-        result = mod.check(_make_profile())
-    # Should have INFO findings about current settings
-    assert result.has_issues
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    # Should not have warnings for healthy settings
-    assert not any(
-        "Power Nap enabled" in f.description for f in result.findings
-    )
+def test_default_laptop_settings_have_no_warning():
+    """Power Nap on, and never-sleep on the power adapter, are normal defaults."""
+    _, result = _check(CUSTOM.format(bat_sleep=1))
+    assert [f.severity for f in result.findings] == [Severity.INFO]
 
 
-def test_energy_settings_powernap_enabled():
-    """Test warning for Power Nap enabled"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_powernap_enabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    assert any("Power Nap" in f.title for f in result.findings)
+def test_never_sleep_on_battery_warns_without_the_lid_claim():
+    _, result = _check(CUSTOM.format(bat_sleep=0))
+    f = next(f for f in result.findings if f.severity == Severity.WARNING)
+    assert "on battery" in f.title.lower()
+    assert "even when you close the lid" not in f.description
 
 
-def test_energy_settings_never_sleeps():
-    """Test warning when system never sleeps"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_never_sleeps()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    assert any("never sleep" in f.title.lower() for f in result.findings)
+def test_desktop_without_battery_never_gets_a_battery_warning():
+    _, result = _check(DESKTOP)
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    assert "On the power adapter" in result.findings[0].description
+    assert "On battery" not in result.findings[0].description
 
 
-def test_energy_settings_womp_enabled():
-    """Test info about Wake-on-LAN"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_womp_enabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # womp enabled should be reported but may not be warning
-    assert any(
-        "womp" in f.description.lower() or "wake-on-lan" in f.description.lower()
-        for f in result.findings
-    )
+def test_summary_says_never_not_zero_minutes():
+    _, result = _check(CUSTOM.format(bat_sleep=1))
+    text = result.findings[0].description
+    import re
+    assert "never" in text and not re.search(r"\b0 min", text)
 
 
-def test_energy_settings_hibernation_mode_0():
-    """Test hibernation mode 0 (disabled)"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_hibernation_mode_0()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should report hibernation status
-    assert any("hibernation" in f.description.lower() for f in result.findings)
+def test_pmset_failure_is_not_clean():
+    _, result = _check("", returncode=1)
+    assert result.supported is False and result.unsupported_reason
 
 
-def test_energy_settings_pmset_error():
-    """Test handling of pmset command failure"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_pmset_error()):
-        result = mod.check(_make_profile())
-    # Should gracefully handle error
-    assert result.has_issues or not result.has_issues  # Either way is OK
-    # Should not crash
+def test_unparseable_pmset_is_not_clean():
+    _, result = _check("garbage\n")
+    assert result.supported is False
 
 
-def test_energy_settings_fix_is_informational():
-    """Test that fix() provides informational actions only"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_powernap_enabled()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # fix() should always succeed with informational messages
-    assert fix.all_succeeded
-    # Should have at least one action
-    assert len(fix.actions) > 0
-    # All actions should be SAFE risk level
+def test_fix_is_informational():
+    mod, result = _check(CUSTOM.format(bat_sleep=0))
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.all_succeeded and fix.actions
     assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
