@@ -312,3 +312,88 @@ def test_system_age_check_subprocess_error_handling():
     # Should have error finding
     assert result.has_issues
     assert any("check your Mac's age" in f.title for f in result.findings)
+
+
+# --- Real `system_profiler SPHardwareDataType` output (macOS 26, Apple silicon) has no
+# "Model Year" line. Redacted. ---
+_REAL_APPLE_SILICON_HW = """Hardware:
+
+    Hardware Overview:
+
+      Model Name: MacBook Pro
+      Model Identifier: Mac15,8
+      Model Number: Z1AW001BXLL/A
+      Chip: Apple M3 Max
+      Total Number of Cores: 16 (12 Performance and 4 Efficiency)
+      Memory: 64 GB
+      System Firmware Version: 13822.81.10
+      OS Loader Version: 13822.81.10
+      Serial Number (system): REDACTED
+      Hardware UUID: REDACTED
+      Activation Lock Status: Enabled
+"""
+
+_REAL_INTEL_HW_NO_YEAR = """Hardware:
+
+    Hardware Overview:
+
+      Model Name: MacBook Pro
+      Model Identifier: MacBookPro14,1
+      Processor Name: Dual-Core Intel Core i5
+      Memory: 8 GB
+      Serial Number (system): REDACTED
+"""
+
+
+def _run_with(hw, version="26.3.1", build="25D771280a", sw_vers_fails=False):
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 0
+        result.stderr = ""
+        result.stdout = ""
+        if cmd[0] == "system_profiler":
+            result.stdout = hw
+        elif cmd[0] == "sw_vers":
+            if sw_vers_fails:
+                raise subprocess.CalledProcessError(1, cmd)
+            result.stdout = (version if "-productVersion" in cmd else build) + "\n"
+        return result
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=fake_run):
+        return mod.check(_make_profile())
+
+
+def test_no_model_year_never_says_within_supported_range_with_none():
+    result = _run_with(_REAL_APPLE_SILICON_HW)
+    text = " ".join(f.title + " " + f.description for f in result.findings)
+    assert "None" not in text
+    assert "()" not in text
+    # An Apple silicon Mac is 2020 or newer; this may be said, with that reason.
+    assert any(f.data.get("status") == "current" for f in result.findings)
+    assert "apple silicon" in text.lower()
+
+
+def test_intel_mac_with_no_year_says_age_couldnt_be_read():
+    result = _run_with(_REAL_INTEL_HW_NO_YEAR, version="13.5", build="22G74")
+    assert not any(f.data.get("status") == "current" for f in result.findings)
+    assert any(f.code and f.code.endswith("couldnt_check") for f in result.findings)
+    text = " ".join(f.title + " " + f.description for f in result.findings)
+    assert "within supported" not in text.lower()
+
+
+def test_macos_26_is_not_behind_and_15_is_one_behind():
+    assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="26.3.1").findings)
+    assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="15.2").findings)
+    lag = [f for f in _run_with(_REAL_APPLE_SILICON_HW, version="13.5").findings if "behind" in f.title]
+    assert lag and lag[0].data["lag"] == 3  # 13 -> 14 -> 15 -> 26
+
+
+def test_unreadable_macos_version_is_not_reported_as_behind():
+    result = _run_with(_REAL_APPLE_SILICON_HW, sw_vers_fails=True)
+    assert not any("behind" in f.title for f in result.findings)
+    assert any(f.code and f.code.endswith("couldnt_check") for f in result.findings)
+
+
+def test_hardware_info_missing_is_info_not_critical():
+    result = _run_with("")
+    assert result.findings and all(f.severity != Severity.CRITICAL for f in result.findings)

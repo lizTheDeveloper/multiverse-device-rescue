@@ -16,6 +16,21 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 
+# macOS major versions in release order. Apple jumped from 15 to 26, so "how many
+# versions behind" has to count releases, not subtract numbers. Update when a new
+# major release ships.
+_MACOS_MAJORS = [10, 11, 12, 13, 14, 15, 26]
+
+
+def _versions_behind(major: int) -> int:
+    """Releases between this major version and the newest one this tool knows."""
+    if major in _MACOS_MAJORS:
+        return len(_MACOS_MAJORS) - 1 - _MACOS_MAJORS.index(major)
+    if major > _MACOS_MAJORS[-1]:
+        return 0  # newer than this tool knows about
+    return len(_MACOS_MAJORS) - 1  # older than anything listed
+
+
 class Module(ModuleBase):
     name = "system_age_check"
     category = "integrity"
@@ -43,8 +58,9 @@ class Module(ModuleBase):
                         "What to do: Nothing urgent. You can see your Mac's model and year "
                         "in the Apple menu > About This Mac."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.system_age_check.couldnt_check",
                     data={"error": "No hardware info available"},
                 )
             )
@@ -58,9 +74,9 @@ class Module(ModuleBase):
         # Get macOS version and build
         try:
             version_str, build = self._run_sw_vers()
-        except subprocess.CalledProcessError:
-            version_str = "Unknown"
-            build = "Unknown"
+        except (subprocess.CalledProcessError, OSError, subprocess.SubprocessError):
+            version_str = None
+            build = None
 
         # Get original install date
         try:
@@ -83,11 +99,27 @@ class Module(ModuleBase):
         is_vintage = hardware_age_years is not None and hardware_age_years > 7
 
         # Parse macOS version
-        major_version = _parse_version(version_str)
-        current_major = 15  # macOS Sequoia is 15
+        major_version = _parse_version(version_str) if version_str else 0
+        current_major = _MACOS_MAJORS[-1]
 
-        # Check macOS version lag
-        version_lag = current_major - major_version
+        # Check macOS version lag (only when the version could be read)
+        version_lag = _versions_behind(major_version) if major_version else 0
+        if not major_version:
+            findings.append(
+                Finding(
+                    title="We couldn't read which macOS version you have",
+                    description=(
+                        "The system tool that reports your macOS version didn't answer, so "
+                        "this check didn't compare it with the newest release. That is not "
+                        "the same as being up to date.\n\n"
+                        "What to do: Open the Apple menu > About This Mac to see your version."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.system_age_check.couldnt_check",
+                    data={"error": "macOS version not readable"},
+                )
+            )
 
         # Create findings
         if is_obsolete:
@@ -147,7 +179,7 @@ class Module(ModuleBase):
                     },
                 )
             )
-        else:
+        elif hardware_age_years is not None:
             findings.append(
                 Finding(
                     title=f"{model} is within supported age range",
@@ -160,12 +192,53 @@ class Module(ModuleBase):
                     data={
                         "model": model,
                         "year": model_year,
-                        "age_years": hardware_age_years if hardware_age_years is not None else 0,
+                        "age_years": hardware_age_years,
                         "status": "current",
                         "serial": system_serial,
                         "version": version_str,
                         "build": build,
                     },
+                )
+            )
+        elif re.search(r"Chip:\s*Apple", hardware_info):
+            # macOS no longer prints a model year. Apple silicon Macs first shipped in
+            # late 2020, so none is old enough to be on Apple's vintage/obsolete lists.
+            findings.append(
+                Finding(
+                    title=f"{model} has an Apple chip, so it isn't an old model",
+                    description=(
+                        f"This {model} has an Apple silicon chip. Those Macs first shipped "
+                        "in late 2020, so it is too new to be on Apple's vintage or obsolete "
+                        "lists. This check couldn't read the exact year, and doesn't tell you "
+                        "whether your macOS is up to date."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "model": model,
+                        "year": None,
+                        "status": "current",
+                        "serial": system_serial,
+                        "version": version_str,
+                        "build": build,
+                    },
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    title="We couldn't tell how old your Mac is",
+                    description=(
+                        f"The system tool didn't say what year this {model} was made, so this "
+                        "check couldn't tell if it is too old to get security updates. That "
+                        "is not the same as it being fine.\n\n"
+                        "What to do: Apple menu > About This Mac shows the model and year; "
+                        "support.apple.com/vintage lists the models Apple no longer supports."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.system_age_check.couldnt_check",
+                    data={"error": "model year not available", "model": model},
                 )
             )
 
@@ -175,7 +248,7 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Your macOS is {version_lag} versions behind",
                     description=(
-                        f"You are running macOS {major_version}, but the current version "
+                        f"You are running macOS {major_version}, but the newest version "
                         f"is {current_major}. "
                         "Being this far behind means you are missing important security "
                         "fixes that protect your data. "
@@ -286,6 +359,8 @@ class Module(ModuleBase):
                 ["system_profiler", "SPHardwareDataType"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
             )
             return result.stdout
         except Exception:
@@ -298,6 +373,8 @@ class Module(ModuleBase):
             capture_output=True,
             text=True,
             check=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
         )
         version = result.stdout.strip()
 
@@ -306,6 +383,8 @@ class Module(ModuleBase):
             capture_output=True,
             text=True,
             check=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
         )
         build = result.stdout.strip()
 
