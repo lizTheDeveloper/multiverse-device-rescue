@@ -38,6 +38,8 @@ from rescue.models import (
     SystemProfile,
 )
 from rescue.module_base import ModuleBase
+import socket
+
 from rescue.command import run
 from rescue.fsbounds import is_dir_nofollow, is_file_nofollow
 
@@ -50,6 +52,11 @@ _DARWIN_BROWSER_PROFILE_ROOTS = {
     "Brave": "~/Library/Application Support/BraveSoftware/Brave-Browser",
     "Firefox": "~/Library/Application Support/Firefox/Profiles",
     "Safari": "~/Library/Safari",
+    "Arc": "~/Library/Application Support/Arc/User Data",
+    "Opera": "~/Library/Application Support/com.operasoftware.Opera",
+    "Vivaldi": "~/Library/Application Support/Vivaldi",
+    "Comet": "~/Library/Application Support/Comet",
+    "LibreWolf": "~/Library/Application Support/librewolf/Profiles",
 }
 
 _WIN_BROWSER_PROFILE_ROOTS = {
@@ -130,6 +137,10 @@ class Module(ModuleBase):
         ssh_keys = self._authorized_keys_count()
 
         on_mac = profile.platform == Platform.DARWIN
+        # On a Mac the saved keys only work while Remote Login is on. If we can
+        # see it is off, say so and don't raise a warning; if we can't tell,
+        # keep the warning.
+        remote_login = self._remote_login_on() if (on_mac and ssh_keys > 0) else None
         browser_total = sum(b["profiles"] for b in browsers)
 
         if browsers:
@@ -237,7 +248,14 @@ class Module(ModuleBase):
                         "the network, without a password. Changing your password does not "
                         "stop them. "
                         + (
-                            "They only work while Remote Login is turned on.\n\n"
+                            "They only work while Remote Login is turned on, and "
+                            + (
+                                "it is turned off right now.\n\n"
+                                if remote_login is False
+                                else "this check couldn't tell whether it is on.\n\n"
+                                if remote_login is None
+                                else "it is turned ON right now.\n\n"
+                            )
                             if on_mac
                             else "They only work if the OpenSSH Server feature is "
                             "installed and running.\n\n"
@@ -259,7 +277,9 @@ class Module(ModuleBase):
                             "user folder."
                         )
                     ),
-                    severity=Severity.WARNING,
+                    severity=(
+                        Severity.INFO if remote_login is False else Severity.WARNING
+                    ),
                     category=self.category,
                     code="security.session_revocation_scan.ssh_authorized_keys",
                     data=self._authorized_keys_data(ssh_keys),
@@ -384,6 +404,20 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     # -- detection ---------------------------------------------------------
+
+    def _remote_login_on(self) -> "bool | None":
+        """Is something accepting connections on this Mac's SSH port?
+
+        True = yes (Remote Login on), False = refused (off), None = couldn't tell.
+        A plain connection to our own address; nothing is sent.
+        """
+        try:
+            with socket.create_connection(("127.0.0.1", 22), timeout=2):
+                return True
+        except ConnectionRefusedError:
+            return False
+        except OSError:
+            return None
 
     def _browser_sessions(self, profile: SystemProfile) -> list[dict]:
         """Count profile directories per browser. Cookie stores are never opened."""

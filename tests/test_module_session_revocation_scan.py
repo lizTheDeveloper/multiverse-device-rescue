@@ -51,6 +51,8 @@ def mod(tmp_path):
     m.browser_profile_roots = {}
     m.authorized_keys_path = tmp_path / "absent_authorized_keys"
     m._tmp = tmp_path
+    # Never probe this host's real port 22 in tests: pretend Remote Login is on.
+    m._remote_login_on = lambda: True
     return m
 
 
@@ -307,3 +309,29 @@ def test_fix_always_includes_the_ordering_guidance(mod):
     check = _check(mod)
     fix = mod.fix(check, Mode.AUTO)
     assert any(a.data.get("check") == "revocation_order" for a in fix.actions)
+
+
+KEYS = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEONLY a@b"]
+
+
+def test_saved_keys_with_remote_login_off_are_not_a_warning(mod):
+    # Real Mac: Remote Login off -> a connection to 127.0.0.1:22 is refused.
+    _write_authorized_keys(mod, KEYS)
+    mod._remote_login_on = lambda: False
+    f = _finding(_check(mod), "ssh_authorized_keys")
+    assert f.severity == Severity.INFO
+    assert "turned off right now" in f.description
+
+
+def test_saved_keys_with_remote_login_unknown_stay_a_warning(mod):
+    _write_authorized_keys(mod, KEYS)
+    mod._remote_login_on = lambda: None
+    f = _finding(_check(mod), "ssh_authorized_keys")
+    assert f.severity == Severity.WARNING
+    assert "couldn't tell" in f.description
+
+
+def test_other_mac_browsers_are_counted():
+    from modules.security.session_revocation_scan import _DARWIN_BROWSER_PROFILE_ROOTS as roots
+    for name in ("Arc", "Opera", "Vivaldi", "Comet", "LibreWolf"):
+        assert name in roots
