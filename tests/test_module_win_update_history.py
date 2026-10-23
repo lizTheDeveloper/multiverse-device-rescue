@@ -1,5 +1,6 @@
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -27,75 +28,56 @@ def _get_module():
     return next(m for m in modules if m.name == "win_update_history")
 
 
-def _make_run_result(
-    service_running=True,
-    update_history=None,
-    pending_count=None,
-    failed_count=None,
-    expect_clean=False,
-):
-    """Create a fake subprocess.run that returns appropriate results."""
+def _day(days_ago):
+    return (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d")
 
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
 
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+def _hotfixes(*days_ago):
+    return json.dumps([{"KB": f"KB50000{i}", "InstalledOn": _day(d)} for i, d in enumerate(days_ago)])
 
-        # sc query wuauserv command
-        if "sc" in cmd_str and "query" in cmd_str and "wuauserv" in cmd_str:
-            if service_running:
-                result.stdout = "SERVICE_NAME: wuauserv\nSTATUS        : 4  RUNNING\n"
+
+SC_QC = "[SC] QueryServiceConfig SUCCESS\n\nSERVICE_NAME: wuauserv\n        TYPE               : 20  WIN32_SHARE_PROCESS\n        START_TYPE         : {t}\n"
+SC_MANUAL = SC_QC.format(t="3   DEMAND_START")
+SC_DISABLED = SC_QC.format(t="4   DISABLED")
+
+
+def _fake_run(sc=SC_MANUAL, sc_rc=0, hot=None, hot_rc=0, pending="0\n", pending_rc=0, failed="0\n", failed_rc=0):
+    if hot is None:
+        hot = _hotfixes(5, 20)
+
+    def fake(cmd, **kwargs):
+        r = MagicMock()
+        r.stderr = ""
+        r.returncode = 0
+        r.stdout = ""
+        if cmd[0] == "sc":
+            r.stdout, r.returncode = sc, sc_rc
+        elif cmd[0] == "powershell":
+            c = cmd[-1]
+            if "Get-HotFix" in c:
+                r.stdout, r.returncode = hot, hot_rc
+            elif "Microsoft.Update.Session" in c:
+                r.stdout, r.returncode = pending, pending_rc
+            elif "WindowsUpdateClient" in c:
+                r.stdout, r.returncode = failed, failed_rc
             else:
-                result.stdout = "SERVICE_NAME: wuauserv\nSTATUS        : 1  STOPPED\n"
-
-        # PowerShell commands
-        elif "powershell" in cmd_str:
-            # Get-HotFix command
-            if "Get-HotFix" in cmd_str:
-                if expect_clean:
-                    result.stdout = "[]"
-                elif update_history is not None:
-                    result.stdout = json.dumps(update_history)
-                else:
-                    # Default test update history
-                    result.stdout = json.dumps(
-                        [
-                            {"KB": "KB5028997", "InstalledOn": "2024-01-15"},
-                            {"KB": "KB5027231", "InstalledOn": "2024-01-08"},
-                            {"KB": "KB5026372", "InstalledOn": "2023-12-12"},
-                        ]
-                    )
-
-            # Microsoft.Update.Session check for pending updates
-            elif "Microsoft.Update.Session" in cmd_str:
-                if pending_count is not None:
-                    result.stdout = str(pending_count)
-                elif expect_clean:
-                    result.stdout = "0"
-                else:
-                    result.stdout = "0"
-
-            # Get-WinEvent for failed updates
-            elif "Get-WinEvent" in cmd_str:
-                if failed_count is not None:
-                    if failed_count > 0:
-                        result.stdout = f"Count : {failed_count}\n"
-                    else:
-                        result.stdout = "Count : 0\n"
-                elif expect_clean:
-                    result.stdout = "Count : 0\n"
-                else:
-                    result.stdout = "Count : 0\n"
-
-        return result
-
-    return fake_run
+                raise AssertionError(c)
+        else:
+            raise AssertionError(cmd)
+        return r
+    return fake
 
 
-def test_win_update_history_discovered():
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_update_history"
     assert mod.category == "integrity"
@@ -103,200 +85,89 @@ def test_win_update_history_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_update_history_service_running_with_updates():
-    """Test when service is running and recent updates are present."""
+def test_healthy_machine_with_stopped_on_demand_service():
+    result = _check()
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+    assert "service_stopped" not in _checks(result)
+
+
+def test_disabled_service_is_warning():
+    f = next(f for f in _check(sc=SC_DISABLED).findings if f.data["check"] == "service_stopped")
+    assert f.severity == Severity.WARNING
+
+
+def test_service_unreadable_is_info_couldnt_check():
+    result = _check(sc="", sc_rc=1)
+    f = next(f for f in result.findings if f.data["check"] == "service_check_failed")
+    assert f.severity == Severity.INFO and f.code == "integrity.win_update_history.couldnt_check"
+
+
+def test_old_hotfix_list_is_warning_not_critical_and_hedged():
+    f = next(f for f in _check(hot=_hotfixes(120)).findings if f.data["check"] == "no_updates_90_days")
+    assert f.severity == Severity.WARNING
+    assert "can miss some updates" in f.description
+
+
+def test_30_day_gap_is_informational():
+    f = next(f for f in _check(hot=_hotfixes(45)).findings if f.data["check"] == "no_updates_30_days")
+    assert f.severity == Severity.INFO
+
+
+def test_failed_search_is_not_zero_pending():
+    result = _check(pending="", pending_rc=1)
+    assert "pending_unreadable" in _checks(result)
+    assert "all_healthy" not in _checks(result)
+
+
+def test_pending_count_from_local_search():
+    f = next(f for f in _check(pending="3\n").findings if f.data["check"] == "pending_updates")
+    assert f.data["pending_count"] == 3
+
+
+def test_search_is_local_not_online():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    q = next(c for c in seen if "Microsoft.Update.Session" in c)
+    assert "$s.Online = $false" in q
+
+
+def test_failed_updates_counted_from_windowsupdateclient_event_20():
+    f = next(f for f in _check(failed="2\n").findings if f.data["check"] == "failed_updates")
+    assert f.data["failed_count"] == 2 and f.severity == Severity.WARNING
+
+
+def test_unreadable_event_log_is_not_zero_failures():
+    result = _check(failed="", failed_rc=1)
+    assert "failed_unreadable" in _checks(result)
+    assert "all_healthy" not in _checks(result)
+
+
+def test_hotfix_failure_is_not_no_updates():
+    result = _check(hot="", hot_rc=1)
+    assert "history_unreadable" in _checks(result)
+    assert "no_update_history" not in _checks(result)
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    update_history = [
-        {"KB": "KB5028997", "InstalledOn": "2024-01-15"},
-        {"KB": "KB5027231", "InstalledOn": "2024-01-08"},
-    ]
-    fake_run = _make_run_result(service_running=True, update_history=update_history)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "recent_updates" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
+    for kw in ({}, {"sc": SC_DISABLED}, {"hot": _hotfixes(120)}, {"pending": "4\n"}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check = mod.check(_make_profile())
+            fix = mod.fix(check, Mode.AUTO)
+        assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
 
 
-def test_win_update_history_service_stopped():
-    """Test detection of stopped Windows Update service."""
-    mod = _get_module()
-    fake_run = _make_run_result(service_running=False, expect_clean=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "service_stopped" for f in result.findings)
-    warning = [f for f in result.findings if f.data.get("check") == "service_stopped"]
-    assert warning[0].severity == Severity.WARNING
+def test_subprocess_error_gives_only_couldnt_check_notes():
+    def boom(cmd, **kw):
+        raise OSError("x")
 
-
-def test_win_update_history_no_updates_90_days():
-    """Test critical severity when no updates in 90+ days."""
-    mod = _get_module()
-    # Old update from 3+ months ago
-    update_history = [
-        {"KB": "KB5020000", "InstalledOn": "2023-10-01"},
-    ]
-    fake_run = _make_run_result(service_running=True, update_history=update_history)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical = [f for f in result.findings if f.data.get("check") == "no_updates_90_days"]
-    assert len(critical) > 0
-    assert critical[0].severity == Severity.CRITICAL
-
-
-def test_win_update_history_no_updates_30_days():
-    """Test warning severity when no updates in 30-89 days."""
-    mod = _get_module()
-    # 58 days ago, relative to today so the test does not age out of the window.
-    from datetime import date, timedelta
-    update_history = [
-        {"KB": "KB5022000", "InstalledOn": (date.today() - timedelta(days=58)).isoformat()},
-    ]
-    fake_run = _make_run_result(service_running=True, update_history=update_history)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warnings = [f for f in result.findings if f.data.get("check") == "no_updates_30_days"]
-    # Should have warning about 30+ days
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-
-
-def test_win_update_history_pending_updates():
-    """Test detection of pending updates."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        service_running=True,
-        update_history=[{"KB": "KB5028997", "InstalledOn": "2024-01-15"}],
-        pending_count=3,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "pending_updates" for f in result.findings)
-    pending = [f for f in result.findings if f.data.get("check") == "pending_updates"]
-    assert pending[0].severity == Severity.INFO
-
-
-def test_win_update_history_failed_updates():
-    """Test detection of failed updates."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        service_running=True,
-        update_history=[{"KB": "KB5028997", "InstalledOn": "2024-01-15"}],
-        failed_count=2,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "failed_updates" for f in result.findings)
-    failed = [f for f in result.findings if f.data.get("check") == "failed_updates"]
-    assert failed[0].severity == Severity.WARNING
-
-
-def test_win_update_history_all_clean():
-    """Test when everything is healthy."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        service_running=True,
-        update_history=[{"KB": "KB5028997", "InstalledOn": "2024-01-15"}],
-        pending_count=0,
-        failed_count=0,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should have INFO finding about recent updates
-    assert any(f.severity == Severity.INFO for f in result.findings)
-
-
-def test_win_update_history_no_update_history():
-    """Test when Get-HotFix returns empty."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        service_running=True,
-        update_history=[],
-        pending_count=0,
-        failed_count=0,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "no_update_history" for f in result.findings)
-
-
-def test_win_update_history_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-    old_update_history = [{"KB": "KB5000000", "InstalledOn": "2023-09-01"}]
-    fake_run = _make_run_result(
-        service_running=False,
-        update_history=old_update_history,
-        pending_count=2,
-        failed_count=1,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    checks = [f.data.get("check") for f in result.findings]
-    assert "service_stopped" in checks
-    assert "pending_updates" in checks
-    assert "failed_updates" in checks
-
-
-def test_win_update_history_fix_service_stopped():
-    """Test fix recommendation for stopped service."""
-    mod = _get_module()
-    fake_run = _make_run_result(service_running=False, expect_clean=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("service" in a.title.lower() for a in fix.actions)
-    service_action = [a for a in fix.actions if "service" in a.title.lower()][0]
-    assert service_action.success
-
-
-def test_win_update_history_fix_critical_no_updates():
-    """Test fix recommendation for no updates in 90+ days."""
-    mod = _get_module()
-    old_history = [{"KB": "KB5000000", "InstalledOn": "2023-09-01"}]
-    fake_run = _make_run_result(
-        service_running=True, update_history=old_history, expect_clean=False
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    # Should have action for critical no updates
-    critical_actions = [a for a in fix.actions if "critical" in a.title.lower()]
-    assert len(critical_actions) > 0
-
-
-def test_win_update_history_fix_pending_updates():
-    """Test fix recommendation for pending updates."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        service_running=True,
-        update_history=[{"KB": "KB5028997", "InstalledOn": "2024-01-15"}],
-        pending_count=2,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    pending_actions = [a for a in fix.actions if "pending" in a.title.lower()]
-    assert len(pending_actions) > 0
-
-
-def test_win_update_history_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
-
-    def error_run(cmd, **kwargs):
-        raise OSError("Command failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    assert "all_healthy" not in _checks(result)
