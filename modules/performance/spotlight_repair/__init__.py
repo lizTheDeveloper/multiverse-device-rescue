@@ -158,14 +158,25 @@ class Module(ModuleBase):
             )
 
         # Check Spotlight index size
-        spotlight_index_path = Path.home() / ".Spotlight-V100"
+        # The real index lives in /System/Volumes/Data/.Spotlight-V100, which only the
+        # system's indexing account can open, so on most Macs the size can't be read.
+        spotlight_index_path = Path("/System/Volumes/Data/.Spotlight-V100")
         index_size_bytes = 0
         index_accessible = False
 
         if spotlight_index_path.exists():
             try:
+                os.listdir(spotlight_index_path)
+            except PermissionError:
+                pass  # private to the system: size stays "couldn't be read"
+            except OSError:
+                pass
+            else:
                 index_accessible = True
-                for root, dirs, files in os.walk(spotlight_index_path):
+            try:
+                for root, dirs, files in (
+                    os.walk(spotlight_index_path) if index_accessible else []
+                ):
                     for file in files:
                         try:
                             index_size_bytes += os.path.getsize(
@@ -209,7 +220,14 @@ class Module(ModuleBase):
 
         # If no warnings, include an INFO summary
         if not findings:
-            index_size_str = _fmt_bytes(index_size_bytes) if index_accessible else "unknown"
+            index_size_str = (
+                _fmt_bytes(index_size_bytes)
+                if index_accessible
+                else "couldn't be read (macOS keeps it private)"
+            )
+            exclusions_str = (
+                "couldn't be read" if excluded_paths is None else str(len(excluded_paths))
+            )
             findings.append(
                 Finding(
                     title="Spotlight indexing status",
@@ -217,7 +235,7 @@ class Module(ModuleBase):
                         f"Indexing is {'enabled' if indexing_enabled else 'disabled'}. "
                         f"Index size: {index_size_str}. "
                         f"mds CPU: {mds_cpu_percent:.1f}%. "
-                        f"Excluded volumes: {len(excluded_paths)}"
+                        f"Excluded volumes: {exclusions_str}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -227,8 +245,10 @@ class Module(ModuleBase):
                         "index_size_bytes": index_size_bytes,
                         "index_accessible": index_accessible,
                         "mds_cpu_percent": mds_cpu_percent,
-                        "excluded_paths_count": len(excluded_paths),
-                        "excluded_paths": excluded_paths,
+                        "excluded_paths_count": (
+                            None if excluded_paths is None else len(excluded_paths)
+                        ),
+                        "excluded_paths": excluded_paths or [],
                     },
                 )
             )
@@ -267,8 +287,9 @@ class Module(ModuleBase):
             index_size_str = (
                 _fmt_bytes(findings_data.get("index_size_bytes", 0))
                 if findings_data.get("index_accessible")
-                else "unknown"
+                else "couldn't be read"
             )
+            count = findings_data.get("excluded_paths_count")
             actions.append(
                 Action(
                     title="Spotlight repair status",
@@ -276,7 +297,7 @@ class Module(ModuleBase):
                         f"Spotlight is {'enabled' if findings_data.get('indexing_enabled') else 'disabled'}. "
                         f"Index size: {index_size_str}. "
                         f"mds CPU: {findings_data.get('mds_cpu_percent', 0):.1f}%. "
-                        f"Excluded volumes: {findings_data.get('excluded_paths_count', 0)}. "
+                        f"Excluded volumes: {'couldn' + chr(39) + 't be read' if count is None else count}. "
                         "No repair needed at this time."
                     ),
                     risk_level=RiskLevel.SAFE,
@@ -286,8 +307,11 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_excluded_paths(self) -> list[str]:
-        """Get list of paths/volumes excluded from Spotlight indexing."""
+    def _get_excluded_paths(self):
+        """Paths/volumes excluded from Spotlight indexing, or None if they can't be read.
+
+        The real exclusion list is in a root-only file, so on most Macs this is None.
+        """
         excluded = []
 
         # Try to get excluded paths from defaults
@@ -304,6 +328,8 @@ class Module(ModuleBase):
                 timeout=5,
             )
 
+            if result.returncode != 0:
+                return None
             if result.returncode == 0:
                 # Parse output to extract paths
                 for line in result.stdout.split("\n"):
@@ -314,7 +340,7 @@ class Module(ModuleBase):
                             path = parts[1].split('"')[0]
                             excluded.append(path)
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            pass
+            return None
 
         return excluded
 
