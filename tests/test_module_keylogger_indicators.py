@@ -28,6 +28,9 @@ def _get_module():
 
 def _make_run_result(
     input_monitoring_apps=None,
+    accessibility_apps=None,
+    tcc_fails=False,
+    log_fails=False,
     keyboard_hooks=None,
     cgeventtap_processes=None,
     expect_clean=False,
@@ -44,10 +47,16 @@ def _make_run_result(
 
         # sqlite3 query for Input Monitoring
         if "sqlite3" in cmd_str and "kTCCServiceListenEvent" in cmd_str:
-            if input_monitoring_apps and not expect_clean:
-                result.stdout = "\n".join(input_monitoring_apps) + "\n"
-            else:
-                result.stdout = ""
+            if tcc_fails:
+                # Real sqlite3 output when macOS blocks the file (no Full Disk Access)
+                result.returncode = 1
+                result.stderr = 'Error: unable to open database "x": unable to open database file'
+                return result
+            rows = []
+            if not expect_clean:
+                rows += [f"kTCCServiceListenEvent|{a}" for a in (input_monitoring_apps or [])]
+                rows += [f"kTCCServiceAccessibility|{a}" for a in (accessibility_apps or [])]
+            result.stdout = "\n".join(rows) + ("\n" if rows else "")
 
         # ioreg command for keyboard hooks
         elif "ioreg" in cmd_str and "-l" in cmd_str:
@@ -58,7 +67,9 @@ def _make_run_result(
 
         # log command for CGEventTap
         elif "log" in cmd_str and "CGEventTap" in cmd_str:
-            if cgeventtap_processes and not expect_clean:
+            if log_fails:
+                result.returncode = 1
+            elif cgeventtap_processes and not expect_clean:
                 # Real `log show --style compact` output: a header, then
                 # "date time type process[pid:tid] message" lines.
                 result.stdout = "Timestamp               Ty Process[PID:TID]\n" + "".join(
@@ -263,7 +274,7 @@ def test_keylogger_indicators_fix_cgeventtap():
 
 
 def test_keylogger_indicators_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
+    """Nothing could run: say so, never look clean."""
     mod = _get_module()
 
     def error_run(cmd, **kwargs):
@@ -271,10 +282,39 @@ def test_keylogger_indicators_handles_subprocess_error():
 
     with patch("subprocess.run", side_effect=error_run):
         result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
-    # Should have no findings when subprocess fails
-    assert not result.has_issues
+    assert result.supported is False
+    assert not result.findings
+
+
+def test_unreadable_tcc_is_not_clean():
+    mod = _get_module()
+    fake_run = _make_run_result(tcc_fails=True)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    note = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(note) == 1 and note[0].severity == Severity.INFO
+    assert "Full Disk Access" in note[0].description
+    assert "does not mean nothing" in note[0].description
+
+
+def test_everything_unreadable_is_unsupported():
+    mod = _get_module()
+    fake_run = _make_run_result(tcc_fails=True, log_fails=True)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_accessibility_grants_are_listed_separately():
+    mod = _get_module()
+    fake_run = _make_run_result(input_monitoring_apps=["com.valvesoftware.steam"], accessibility_apps=["us.zoom.xos", "com.loom.desktop"])
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    acc = [f for f in result.findings if f.data.get("check") == "accessibility_access"]
+    assert len(acc) == 1 and acc[0].severity == Severity.INFO
+    assert acc[0].data["apps"] == ["com.loom.desktop", "us.zoom.xos"]
+    im = [f for f in result.findings if f.data.get("check") == "input_monitoring_access"]
+    assert im[0].data["apps"] == ["com.valvesoftware.steam"]
 
 
 def test_keylogger_indicators_well_known_apps_not_flagged():
@@ -305,13 +345,13 @@ def test_vendor_prefixed_app_is_listed_as_unverified_info_not_dropped():
     )
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
-    claimed = [f for f in result.findings if f.data.get("check") == "claimed_vendor_input_monitoring"]
-    assert len(claimed) == 1
-    assert claimed[0].severity == Severity.INFO
-    assert set(claimed[0].data["apps"]) == {
+    im = [f for f in result.findings if f.data.get("check") == "input_monitoring_access"]
+    assert len(im) == 1  # one merged INFO, not two repeating the same apps
+    assert im[0].severity == Severity.INFO
+    assert set(im[0].data["familiar_unverified"]) == {
         "com.valvesoftware.impostor",
         "com.logitech.evil",
         "com.apple.impostor",
     }
-    assert "not verified" in claimed[0].description.lower()
+    assert "not verified" in im[0].description.lower()
     assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
