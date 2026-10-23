@@ -26,6 +26,7 @@ EXPECTED_CODES: dict[str, set[str]] = {
         "network.arp_spoof_check.duplicate_mac",
         "network.arp_spoof_check.locally_administered_gateway",
         "network.arp_spoof_check.multiple_gateways",
+        "network.arp_spoof_check.couldnt_check",
     },
     "lan_device_inventory": {
         "network.lan_device_inventory.lan_inventory",
