@@ -9,6 +9,8 @@ a wallet), and its network connection to a mining pool.
 
 import csv
 import io
+import ipaddress
+import os
 import re
 import subprocess
 
@@ -78,6 +80,12 @@ _KNOWN_HIGH_CPU_PROCESSES = {
     "premiere pro",
     "unrealeditor",
     "unity",
+    # The scan itself runs PowerShell/WMI to take the measurement.
+    "powershell",
+    "pwsh",
+    "wmiprvse",
+    "conhost",
+    "antimalware service executable",
 }
 
 
@@ -106,13 +114,49 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "20s"
 
+    emits_codes = ["security.win_crypto_miner_detect.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         processes = self._get_processes()
+        if processes is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the running programs, so they were not "
+                    "checked for cryptocurrency miners. That is not the same as a "
+                    "clean result."
+                ),
+            )
         findings = self._check_processes(processes)
-        findings.extend(self._check_pool_connections(processes))
-        findings.extend(self._check_high_cpu())
+        not_checked: list[str] = []
+        pool = self._check_pool_connections(processes, findings)
+        if pool is None:
+            not_checked.append("network connections to mining-pool ports")
+        else:
+            findings.extend(pool)
+        cores = profile.cpu_cores or os.cpu_count() or 1
+        cpu = self._check_high_cpu(cores)
+        if cpu is None:
+            not_checked.append("programs using a lot of processor time")
+        else:
+            findings.extend(cpu)
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some miner checks could not run",
+                    description=(
+                        "These could not be read, so they were not checked: "
+                        + ", ".join(not_checked)
+                        + ". That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_crypto_miner_detect.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
         return CheckResult(module_name=self.name, findings=findings)
-
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         """Guidance only — never terminates processes or deletes files."""
         actions: list[Action] = []
@@ -172,13 +216,15 @@ class Module(ModuleBase):
 
     # ---------------- collection ----------------
 
-    def _get_processes(self) -> list[dict]:
-        """Return running processes with their command lines."""
+    def _get_processes(self) -> list[dict] | None:
+        """Running processes with their command lines; None if they can't be listed."""
         output = _run_powershell(
             "Get-CimInstance Win32_Process | "
             "Select-Object ProcessId,Name,CommandLine | "
             "ConvertTo-Csv -NoTypeInformation"
         )
+        if output is None or not output.strip():
+            return None
         processes = []
         for row in _parse_csv(output):
             pid = row.get("ProcessId", "").strip()
@@ -229,15 +275,23 @@ class Module(ModuleBase):
             )
         return findings
 
-    def _check_pool_connections(self, processes: list[dict]) -> list[Finding]:
-        """Flag established connections to mining-pool ports."""
+    def _check_pool_connections(
+        self, processes: list[dict], existing: list[Finding]
+    ) -> list[Finding] | None:
+        """Flag established connections to ports mining pools use.
+
+        A port number alone is not proof (5555 and 8888 are used by many things),
+        so only a program already identified as a miner earns a CRITICAL; any
+        other connection to a public address on those ports is a lower-confidence
+        WARNING. Connections to this computer or the local network are ignored.
+        Returns None if the connection list can't be read.
+        """
         if _IOCS is None or not _IOCS.pool_ports:
             return []
-
         output = _run(["netstat", "-ano"])
-        if not output:
-            return []
-
+        if output is None or "Proto" not in output:
+            return None
+        miner_pids = {f.data.get("pid") for f in existing if f.data.get("confidence") == "high"}
         by_pid = {proc["pid"]: proc for proc in processes}
         findings: list[Finding] = []
         seen: set[tuple[int, int]] = set()
@@ -254,7 +308,8 @@ class Module(ModuleBase):
             port = _port_of(remote)
             if port is None or port not in _IOCS.pool_ports:
                 continue
-
+            if not _is_public_address(remote):
+                continue
             pid = int(pid_str)
             if (pid, port) in seen:
                 continue
@@ -262,21 +317,31 @@ class Module(ModuleBase):
 
             proc = by_pid.get(pid, {})
             process_name = proc.get("name", f"PID {pid}")
+            is_miner = pid in miner_pids
             findings.append(
                 Finding(
-                    title=f"Connection to a mining pool from {process_name}",
+                    title=(
+                        f"Connection to a mining pool from {process_name}"
+                        if is_miner
+                        else f"{process_name} is connected on a port that mining pools use"
+                    ),
                     description=(
-                        f"The program {process_name} (ID: {pid}) is connected to a known "
-                        f"cryptocurrency mining server at {remote}. This connection is "
-                        f"used to send mining work to a wallet. Port {port} is a standard "
-                        "address for these servers.\n\n"
-                        "This indicates unauthorized software is using your computer's "
-                        "resources and needs to be stopped.\n\n"
+                        f"The program {process_name} (ID: {pid}) is connected to {remote}. "
+                        f"Port {port} is a common port for cryptocurrency mining servers, "
+                        "though other software uses it too.\n\n"
+                        + (
+                            "This program was already identified as a miner, so this is "
+                            "its connection to the pool and it needs to be stopped.\n\n"
+                            if is_miner
+                            else "This alone does not show it is a miner. Check what the "
+                            "program is.\n\n"
+                        )
+                        +
                         f"What to do: Open Task Manager (Ctrl+Shift+Esc), find {process_name}, "
                         "and end the task. Then, check Settings > Apps to uninstall any "
                         "software you don't recognize."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.CRITICAL if is_miner else Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "mining_pool_connection",
@@ -284,19 +349,27 @@ class Module(ModuleBase):
                         "process": process_name,
                         "remote": remote,
                         "port": port,
-                        "confidence": "high",
+                        "confidence": "high" if is_miner else "medium",
                     },
                 )
             )
         return findings
 
-    def _check_high_cpu(self) -> list[Finding]:
+    def _check_high_cpu(self, cores: int) -> list[Finding] | None:
+        """Programs using a large share of the whole processor right now.
+
+        ``PercentProcessorTime`` counts one logical processor as 100, so it is
+        divided by the core count to get a share of the whole machine. Returns
+        None when the counters can't be read.
+        """
         output = _run_powershell(
             "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | "
             "Where-Object { $_.Name -ne '_Total' -and $_.Name -ne 'Idle' } | "
             "Select-Object Name,IDProcess,PercentProcessorTime | "
             "ConvertTo-Csv -NoTypeInformation"
         )
+        if output is None or not output.strip():
+            return None
         findings: list[Finding] = []
         for row in _parse_csv(output):
             name = row.get("Name", "").strip()
@@ -308,7 +381,8 @@ class Module(ModuleBase):
                 percent = float(percent_str)
             except ValueError:
                 continue
-            if percent < _HIGH_CPU_THRESHOLD:
+            share = percent / max(cores, 1)
+            if share < _HIGH_CPU_THRESHOLD:
                 continue
             if _is_known_high_cpu(name):
                 continue
@@ -316,21 +390,22 @@ class Module(ModuleBase):
                 Finding(
                     title=f"High CPU usage by {name}",
                     description=(
-                        f"The program {name} (ID: {pid_str or 'unknown'}) is using {percent:.0f}% "
-                        "of your processor. This is unusually high for a background process.\n\n"
+                        f"The program {name}{f' (ID: {pid_str})' if pid_str else ''} is using about {share:.0f}% "
+                        "of your whole processor at this moment. That is a single reading, "
+                        "and high for a background program.\n\n"
                         "This could be a hidden miner, or it could be a legitimate program "
                         "doing heavy work (like a video render or game).\n\n"
                         f"What to do: Open Task Manager (Ctrl+Shift+Esc) to see what {name} "
                         "is doing. If you don't recognize it, right-click and select "
                         "'End task'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "high_cpu_process",
                         "pid": int(pid_str) if pid_str.isdigit() else 0,
                         "process": name,
-                        "cpu_percent": percent,
+                        "cpu_percent": round(share, 1),
                         "confidence": "low",
                     },
                 )
@@ -397,20 +472,34 @@ class Module(ModuleBase):
 # ---------------- helpers ----------------
 
 
-def _run(command: list[str]) -> str:
+def _run(command: list[str]) -> str | None:
+    """Stdout of a command; None if it could not run, timed out or failed."""
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, timeout=_COMMAND_TIMEOUT
+            command, capture_output=True, text=True, timeout=_COMMAND_TIMEOUT,
+            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
+    if result.returncode != 0:
+        return None
     return result.stdout or ""
 
 
-def _run_powershell(script: str) -> str:
+def _run_powershell(script: str) -> str | None:
     return _run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
     )
+
+
+def _is_public_address(address: str) -> bool:
+    """True unless the host part is loopback, private, link-local or unspecified."""
+    host = address.rsplit(":", 1)[0].strip("[]")
+    try:
+        ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return True
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified)
 
 
 def _parse_csv(output: str) -> list[dict]:
