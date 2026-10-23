@@ -45,7 +45,22 @@ class Module(ModuleBase):
 
         # Check SMBv1 status
         smb1_enabled = self._check_smb1_enabled()
-        if smb1_enabled:
+        if smb1_enabled is None:
+            findings.append(
+                Finding(
+                    title="Couldn't check whether the old SMBv1 file-sharing protocol is on",
+                    description=(
+                        "Reading the SMBv1 setting failed (it usually needs administrator "
+                        "rights), so that was not checked. That is not the same as it "
+                        "being off."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_network_shares_audit.enumeration_failed",
+                    data={"check": "smb1_unknown"},
+                )
+            )
+        elif smb1_enabled:
             findings.append(
                 Finding(
                     title="Your computer is using an old, unsafe file-sharing protocol",
@@ -69,7 +84,7 @@ class Module(ModuleBase):
         # Get all shares and their details
         shares = self._get_shares_with_details()
 
-        if not shares:
+        if shares is None:
             findings.append(
                 Finding(
                     title="We couldn't list your shared folders",
@@ -90,23 +105,23 @@ class Module(ModuleBase):
         non_default_shares = []
         for share_name, share_info in shares.items():
             share_path = share_info.get("path", "")
-            is_admin_share = share_name in DEFAULT_ADMIN_SHARES
+            is_admin_share = share_name in DEFAULT_ADMIN_SHARES or share_info.get("special", False)
 
             # Check for shares accessible to Everyone
             access_info = share_info.get("access", [])
-            has_everyone_access = any(
-                "Everyone" in acc.get("account", "") for acc in access_info
-            )
-
-            if has_everyone_access:
-                # Check if write access
-                everyone_access = next(
-                    (acc for acc in access_info if "Everyone" in acc.get("account", "")),
-                    None,
+            def _is_everyone_allow(acc):
+                account = str(acc.get("account", ""))
+                return (
+                    account.split("\\")[-1].lower() == "everyone"
+                    and str(acc.get("control_type", "Allow")).lower() != "deny"
                 )
-                access_right = everyone_access.get("access_right", "") if everyone_access else ""
 
-                if "FULL" in access_right or "CHANGE" in access_right:
+            everyone_rights = [
+                str(acc.get("access_right", "")).upper()
+                for acc in access_info if _is_everyone_allow(acc)
+            ]
+            if everyone_rights and not is_admin_share:
+                if any(r in ("FULL", "CHANGE") for r in everyone_rights):
                     findings.append(
                         Finding(
                             title=(
@@ -134,7 +149,7 @@ class Module(ModuleBase):
                             },
                         )
                     )
-                elif "READ" in access_right:
+                elif "READ" in everyone_rights:
                     findings.append(
                         Finding(
                             title=f"Shared folder '{share_name}' open to all users",
@@ -156,8 +171,10 @@ class Module(ModuleBase):
 
             # Check for shares pointing to sensitive directories
             if not is_admin_share:
+                parts = [p.lower() for p in re.split(r"[\\/]+", share_path) if p]
                 for sensitive_dir in SENSITIVE_DIRS:
-                    if sensitive_dir.lower() in share_path.lower():
+                    # A share of a whole Users / Documents folder, but not C:\Users\Public.
+                    if sensitive_dir.lower() in parts and "public" not in parts:
                         findings.append(
                             Finding(
                                 title=f"Share '{share_name}' exposes your personal files",
@@ -200,10 +217,11 @@ class Module(ModuleBase):
         # Add INFO finding with all shares
         findings.append(
             Finding(
-                title=f"Shared folders found: {len(shares)}",
+                title=f"Shared folders found: {len(non_default_shares)}",
                 description=(
-                    f"Found {len(shares)} total shares on system. {len(non_default_shares)} "
-                    "non-default shares detected. Review share permissions and purposes regularly."
+                    f"Windows lists {len(shares)} shares in total, of which "
+                    f"{len(non_default_shares)} are ones other than Windows' built-in "
+                    "administrative shares. Review who can reach them from time to time."
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -291,142 +309,75 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _check_smb1_enabled(self) -> bool:
-        """Check if SMBv1 is enabled via PowerShell."""
+    def _run_ps(self, command: str):
         try:
-            result = subprocess.run(
-                [
-                    "powershell",
-                    "-Command",
-                    "Get-SmbServerConfiguration | Select-Object -ExpandProperty EnableSMB1Protocol",
-                ],
+            return subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                output = result.stdout.strip().lower()
-                return output == "true"
-        except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
-            pass
-        return False
+        except (OSError, subprocess.SubprocessError):
+            return None
 
-    def _get_shares_with_details(self) -> dict:
-        """Get all shares and their details including permissions."""
-        shares = {}
+    def _check_smb1_enabled(self) -> bool | None:
+        """True / False, or None when the setting could not be read (needs admin)."""
+        result = self._run_ps(
+            "Get-SmbServerConfiguration -ErrorAction Stop | "
+            "Select-Object -ExpandProperty EnableSMB1Protocol"
+        )
+        if result is None or result.returncode != 0:
+            return None
+        output = result.stdout.strip().lower()
+        if output in ("true", "false"):
+            return output == "true"
+        return None
 
-        # First, get list of shares via net share
-        try:
-            result = subprocess.run(
-                ["net", "share"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return shares
+    def _get_shares_with_details(self) -> dict | None:
+        """Every SMB share with its path and who may use it, or None if it failed.
 
-            share_names = self._parse_net_share_output(result.stdout)
-        except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
-            return shares
-
-        # Then get details for each share via PowerShell
-        for share_name in share_names:
-            try:
-                # Get share path and info
-                result = subprocess.run(
-                    [
-                        "powershell",
-                        "-Command",
-                        f"Get-SmbShare -Name '{share_name}' | Select-Object Name, Path, Description | ConvertTo-Json",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if result.returncode == 0:
-                    try:
-                        share_info = json.loads(result.stdout)
-                        path = share_info.get("Path", "")
-                    except (json.JSONDecodeError, KeyError):
-                        path = ""
-                else:
-                    path = ""
-
-                # Get share permissions
-                access_list = self._get_share_permissions(share_name)
-
-                shares[share_name] = {
-                    "path": path,
-                    "access": access_list,
-                }
-            except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
-                continue
-
-        return shares
-
-    def _parse_net_share_output(self, output: str) -> list:
-        """Parse output from 'net share' command to extract share names.
-
-        Example output:
-            Share name        C$
-            Path              C:\\
-            Remark            Default share
-
-            Share name        Users
-            Path              C:\\Users
-            ...
+        One PowerShell call. Enum values (AccessRight, AccessControlType) are
+        cast to strings because Windows PowerShell 5.1 would otherwise write
+        them to JSON as numbers. No share name is ever put in a command line.
         """
-        shares = []
-
-        for line in output.splitlines():
-            # Look for lines that start with "Share name"
-            if line.strip().startswith("Share name"):
-                # Extract the share name (everything after "Share name")
-                parts = line.split(None, 2)  # Split on whitespace, max 3 parts
-                if len(parts) >= 2:
-                    share_name = parts[2].strip()  # Third element is the share name
-                    if share_name:
-                        shares.append(share_name)
-
-        return shares
-
-    def _get_share_permissions(self, share_name: str) -> list:
-        """Get permissions for a specific share via PowerShell."""
-        access_list = []
-
+        result = self._run_ps(
+            "$ErrorActionPreference = 'Stop'; "
+            "$out = @(Get-SmbShare | ForEach-Object { "
+            "$n = $_.Name; "
+            "$acc = @(Get-SmbShareAccess -Name $n | ForEach-Object { "
+            "@{ account = [string]$_.AccountName; right = [string]$_.AccessRight; "
+            "type = [string]$_.AccessControlType } }); "
+            "@{ name = $n; path = [string]$_.Path; special = [bool]$_.Special; access = $acc } }); "
+            "ConvertTo-Json -InputObject $out -Depth 4 -Compress"
+        )
+        if result is None or result.returncode != 0 or not result.stdout.strip():
+            return None
         try:
-            result = subprocess.run(
-                [
-                    "powershell",
-                    "-Command",
-                    f"Get-SmbShareAccess -Name '{share_name}' | Select-Object Name, AccountName, AccessControlType, AccessRight | ConvertTo-Json",
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None
+        shares = {}
+        for item in data:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            access = item.get("access") or []
+            if isinstance(access, dict):
+                access = [access]
+            shares[item["name"]] = {
+                "path": item.get("path") or "",
+                "special": bool(item.get("special")),
+                "access": [
+                    {
+                        "account": a.get("account", ""),
+                        "access_right": a.get("right", ""),
+                        "control_type": a.get("type", ""),
+                    }
+                    for a in access if isinstance(a, dict)
                 ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            if result.returncode == 0:
-                try:
-                    data = json.loads(result.stdout)
-                    # Handle both single object and array responses
-                    if isinstance(data, dict):
-                        data = [data]
-                    elif not isinstance(data, list):
-                        return access_list
-
-                    for item in data:
-                        access_list.append(
-                            {
-                                "account": item.get("AccountName", ""),
-                                "access_right": item.get("AccessRight", ""),
-                                "control_type": item.get("AccessControlType", ""),
-                            }
-                        )
-                except (json.JSONDecodeError, KeyError, TypeError):
-                    pass
-        except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
-            pass
-
-        return access_list
+            }
+        return shares

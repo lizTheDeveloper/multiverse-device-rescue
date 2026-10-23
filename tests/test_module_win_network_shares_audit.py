@@ -27,109 +27,63 @@ def _get_module():
     return next(m for m in modules if m.name == "win_network_shares_audit")
 
 
-def _make_run_result(
-    smb1_enabled=False,
-    net_share_output=None,
-    shares_data=None,
-    share_access_data=None,
-):
-    """Create a fake subprocess.run that returns appropriate results.
+def _share(name, path, special=False, access=None):
+    """One element of the JSON the module's single Get-SmbShare query prints.
 
-    Args:
-        smb1_enabled: If True, SMBv1 is enabled
-        net_share_output: Output from 'net share' command
-        shares_data: Dict of share_name -> {path, ...} for PowerShell Get-SmbShare
-        share_access_data: Dict of share_name -> [{account, access_right, ...}]
+    Enum fields are strings ("Full", "Allow") because the module casts them with
+    [string] (Windows PowerShell 5.1 would otherwise print numbers).
     """
+    if access is None:
+        access = [("BUILTIN\\Administrators", "Full")]
+    return {
+        "name": name,
+        "path": path,
+        "special": special,
+        "access": [
+            {"account": a, "right": r, "type": "Allow"} for a, r in access
+        ],
+    }
 
+
+DEFAULT_SHARES = [
+    _share("ADMIN$", "C:\\Windows", special=True),
+    _share("C$", "C:\\", special=True),
+    _share("IPC$", "", special=True, access=[("Everyone", "Read")]),
+]
+
+
+def _run(shares=DEFAULT_SHARES, smb1="False", shares_fail=False, smb1_fail=False):
     def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # SMBv1 check
-        if "Get-SmbServerConfiguration" in cmd_str and "EnableSMB1Protocol" in cmd_str:
-            result.stdout = "True" if smb1_enabled else "False"
-
-        # net share command
-        elif cmd[0:1] == ["net"] and "share" in cmd_str:
-            if net_share_output is not None:
-                result.stdout = net_share_output
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        cmd_str = " ".join(cmd)
+        if "Get-SmbServerConfiguration" in cmd_str:
+            if smb1_fail:
+                r.returncode = 1
+                r.stderr = "Access is denied"
             else:
-                # Default output with some shares
-                result.stdout = (
-                    "\nShare name   C$\n"
-                    "Path         C:\\\n"
-                    "Remark       Default share\n"
-                    "\nShare name   ADMIN$\n"
-                    "Path         C:\\Windows\n"
-                    "Remark       Remote Admin\n"
-                    "\nShare name   Public\n"
-                    "Path         C:\\Users\\Public\\Documents\n"
-                    "Remark       Public share\n"
-                    "\nThe command completed successfully.\n"
-                )
-
-        # PowerShell Get-SmbShareAccess (must be checked BEFORE Get-SmbShare)
-        elif "Get-SmbShareAccess" in cmd_str and "ConvertTo-Json" in cmd_str:
-            # Extract share name from command string
-            import re as regex
-            match = regex.search(r"-Name\s+['\"]([^'\"]+)['\"]", cmd_str)
-            if match:
-                share_name = match.group(1)
-                if share_access_data and share_name in share_access_data:
-                    access = share_access_data[share_name]
-                    # Return as JSON array
-                    if isinstance(access, list):
-                        result.stdout = json.dumps(access)
-                    else:
-                        result.stdout = json.dumps([access])
-                else:
-                    # Default: admin access only
-                    result.stdout = json.dumps(
-                        [
-                            {
-                                "Name": share_name,
-                                "AccountName": "BUILTIN\\Administrators",
-                                "AccessControlType": "Allow",
-                                "AccessRight": "FULL",
-                            }
-                        ]
-                    )
+                r.stdout = smb1
+        elif "Get-SmbShare" in cmd_str:
+            if shares_fail:
+                r.returncode = 1
+                r.stderr = "Access is denied"
             else:
-                result.stdout = "[]"
-
-        # PowerShell Get-SmbShare (checked AFTER Get-SmbShareAccess)
-        elif "Get-SmbShare" in cmd_str and "ConvertTo-Json" in cmd_str:
-            # Extract share name from command string
-            # The command is passed as: powershell -Command "Get-SmbShare -Name 'ShareName' | ..."
-            import re as regex
-            match = regex.search(r"-Name\s+['\"]([^'\"]+)['\"]", cmd_str)
-            if match:
-                share_name = match.group(1)
-                if shares_data and share_name in shares_data:
-                    result.stdout = json.dumps(shares_data[share_name])
-                else:
-                    # Default response for a share
-                    result.stdout = json.dumps(
-                        {
-                            "Name": share_name,
-                            "Path": f"C:\\{share_name}",
-                            "Description": "Test share",
-                        }
-                    )
-            else:
-                result.stdout = "[]"
-
-        return result
+                r.stdout = json.dumps(shares)
+        else:
+            raise AssertionError(f"unexpected command: {cmd}")
+        return r
 
     return fake_run
 
 
-def test_win_network_shares_audit_discovered():
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_network_shares_audit"
     assert mod.category == "security"
@@ -137,294 +91,104 @@ def test_win_network_shares_audit_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_network_shares_audit_smb1_enabled():
-    """Test detection of enabled SMBv1."""
-    mod = _get_module()
-    fake_run = _make_run_result(smb1_enabled=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    assert any(f.data.get("check") == "smb1_enabled" for f in critical_findings)
+def test_default_machine_only_has_info():
+    result = _check()
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    summary = next(f for f in result.findings if f.data["check"] == "shares_enumerated")
+    assert summary.data["total_shares"] == 3
+    assert summary.data["non_default_shares"] == 0
 
 
-def test_win_network_shares_audit_smb1_disabled():
-    """Test when SMBv1 is disabled."""
-    mod = _get_module()
-    fake_run = _make_run_result(smb1_enabled=False)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should have INFO finding for shares enumerated
-    assert result.has_issues
-    assert any(f.data.get("check") == "shares_enumerated" for f in result.findings)
+def test_smb1_enabled():
+    result = _check(smb1="True")
+    f = next(f for f in result.findings if f.data["check"] == "smb1_enabled")
+    assert f.severity == Severity.CRITICAL
 
 
-def test_win_network_shares_audit_everyone_write_access():
-    """Test detection of Everyone with write access."""
-    mod = _get_module()
-    net_output = (
-        "\nShare name   C$\n"
-        "Path         C:\\\n"
-        "\nShare name   TestShare\n"
-        "Path         C:\\TestShare\n"
-        "\nThe command completed successfully.\n"
-    )
-    shares = {
-        "C$": {"Name": "C$", "Path": "C:\\", "Description": ""},
-        "TestShare": {
-            "Name": "TestShare",
-            "Path": "C:\\TestShare",
-            "Description": "Test share",
-        },
-    }
-    access = {
-        "C$": [
-            {
-                "Name": "C$",
-                "AccountName": "BUILTIN\\Administrators",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-        "TestShare": [
-            {
-                "Name": "TestShare",
-                "AccountName": "Everyone",
-                "AccessControlType": "Allow",
-                "AccessRight": "CHANGE",
-            }
-        ],
-    }
-    fake_run = _make_run_result(
-        smb1_enabled=False,
-        net_share_output=net_output,
-        shares_data=shares,
-        share_access_data=access,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any(
-        f.data.get("check") == "everyone_write_access" for f in warning_findings
-    )
+def test_smb1_disabled():
+    result = _check(smb1="False")
+    assert not any(f.data["check"] == "smb1_enabled" for f in result.findings)
 
 
-def test_win_network_shares_audit_sensitive_directory():
-    """Test detection of shares pointing to sensitive directories."""
-    mod = _get_module()
-    net_output = (
-        "\nShare name   C$\n"
-        "Path         C:\\\n"
-        "\nShare name   UserDocs\n"
-        "Path         C:\\Users\\TestUser\\Documents\n"
-        "\nThe command completed successfully.\n"
-    )
-    shares = {
-        "C$": {"Name": "C$", "Path": "C:\\", "Description": ""},
-        "UserDocs": {
-            "Name": "UserDocs",
-            "Path": "C:\\Users\\TestUser\\Documents",
-            "Description": "User documents",
-        },
-    }
-    access = {
-        "C$": [
-            {
-                "Name": "C$",
-                "AccountName": "BUILTIN\\Administrators",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-        "UserDocs": [
-            {
-                "Name": "UserDocs",
-                "AccountName": "BUILTIN\\Users",
-                "AccessControlType": "Allow",
-                "AccessRight": "READ",
-            }
-        ],
-    }
-    fake_run = _make_run_result(
-        smb1_enabled=False,
-        net_share_output=net_output,
-        shares_data=shares,
-        share_access_data=access,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any(
-        f.data.get("check") == "sensitive_directory" for f in warning_findings
-    )
+def test_smb1_unreadable_is_not_reported_as_off():
+    result = _check(smb1_fail=True)
+    assert any(f.data["check"] == "smb1_unknown" for f in result.findings)
+    assert not any(f.data["check"] == "smb1_enabled" for f in result.findings)
 
 
-def test_win_network_shares_audit_shares_enumerated():
-    """Test basic shares enumeration."""
-    mod = _get_module()
-    fake_run = _make_run_result(smb1_enabled=False)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert any(f.data.get("check") == "shares_enumerated" for f in info_findings)
+def test_everyone_full_access_flagged_from_real_shares():
+    shares = DEFAULT_SHARES + [
+        _share("OpenShare", "C:\\OpenShare", access=[("Everyone", "Full")]),
+    ]
+    result = _check(shares=shares)
+    f = next(f for f in result.findings if f.data["check"] == "everyone_write_access")
+    assert f.data["share"] == "OpenShare"
+    assert f.severity == Severity.WARNING
 
 
-def test_win_network_shares_audit_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-    net_output = (
-        "\nShare name   C$\n"
-        "Path         C:\\\n"
-        "\nShare name   PublicShare\n"
-        "Path         C:\\Users\\Public\\Share\n"
-        "\nShare name   DataShare\n"
-        "Path         D:\\Data\n"
-        "\nThe command completed successfully.\n"
-    )
-    shares = {
-        "C$": {"Name": "C$", "Path": "C:\\", "Description": ""},
-        "PublicShare": {
-            "Name": "PublicShare",
-            "Path": "C:\\Users\\Public\\Share",
-            "Description": "Public",
-        },
-        "DataShare": {"Name": "DataShare", "Path": "D:\\Data", "Description": "Data"},
-    }
-    access = {
-        "C$": [
-            {
-                "Name": "C$",
-                "AccountName": "BUILTIN\\Administrators",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-        "PublicShare": [
-            {
-                "Name": "PublicShare",
-                "AccountName": "Everyone",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-        "DataShare": [
-            {
-                "Name": "DataShare",
-                "AccountName": "BUILTIN\\Users",
-                "AccessControlType": "Allow",
-                "AccessRight": "READ",
-            }
-        ],
-    }
-    fake_run = _make_run_result(
-        smb1_enabled=True,
-        net_share_output=net_output,
-        shares_data=shares,
-        share_access_data=access,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have CRITICAL for SMBv1 and WARNING for Everyone access
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(critical_findings) > 0
-    assert len(warning_findings) > 0
+def test_everyone_read_only_is_info_and_admin_share_ipc_ignored():
+    shares = DEFAULT_SHARES + [
+        _share("Pics", "D:\\Pics", access=[("Everyone", "Read")]),
+    ]
+    result = _check(shares=shares)
+    reads = [f for f in result.findings if f.data["check"] == "everyone_read_access"]
+    assert [r.data["share"] for r in reads] == ["Pics"]
+    assert reads[0].severity == Severity.INFO
 
 
-def test_win_network_shares_audit_fix_smb1():
-    """Test fix recommendation for SMBv1."""
-    mod = _get_module()
-    fake_run = _make_run_result(smb1_enabled=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    smb1_actions = [a for a in fix.actions if "SMBv1" in a.title]
-    assert len(smb1_actions) > 0
-    # Fix actions should not actually succeed (they're informational)
-    assert not smb1_actions[0].success
+def test_users_folder_share_flagged_but_public_is_not():
+    shares = DEFAULT_SHARES + [
+        _share("Docs", "C:\\Users\\alex\\Documents"),
+        _share("Public", "C:\\Users\\Public"),
+    ]
+    result = _check(shares=shares)
+    flagged = [f.data["share"] for f in result.findings if f.data["check"] == "sensitive_directory"]
+    assert flagged == ["Docs"]
 
 
-def test_win_network_shares_audit_fix_everyone_write():
-    """Test fix recommendation for Everyone write access."""
-    mod = _get_module()
-    net_output = (
-        "\nShare name   C$\n"
-        "Path         C:\\\n"
-        "\nShare name   OpenShare\n"
-        "Path         C:\\OpenShare\n"
-        "\nThe command completed successfully.\n"
-    )
-    shares = {
-        "C$": {"Name": "C$", "Path": "C:\\", "Description": ""},
-        "OpenShare": {
-            "Name": "OpenShare",
-            "Path": "C:\\OpenShare",
-            "Description": "Open",
-        },
-    }
-    access = {
-        "C$": [
-            {
-                "Name": "C$",
-                "AccountName": "BUILTIN\\Administrators",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-        "OpenShare": [
-            {
-                "Name": "OpenShare",
-                "AccountName": "Everyone",
-                "AccessControlType": "Allow",
-                "AccessRight": "FULL",
-            }
-        ],
-    }
-    fake_run = _make_run_result(
-        smb1_enabled=False,
-        net_share_output=net_output,
-        shares_data=shares,
-        share_access_data=access,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    # Should have action for restricting OpenShare
-    share_actions = [a for a in fix.actions if "OpenShare" in a.title]
-    assert len(share_actions) > 0
+def test_share_name_is_never_put_in_a_command_line():
+    shares = DEFAULT_SHARES + [_share("x'; calc; '", "D:\\x")]
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _run(shares=shares)(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    assert not any("calc" in c for c in seen)
 
 
-def test_win_network_shares_audit_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
+def test_single_share_object_not_array():
+    # ConvertTo-Json -InputObject @(one) still prints an array, but be tolerant.
+    result = _check(shares=DEFAULT_SHARES[0])
+    assert any(f.data["check"] == "shares_enumerated" for f in result.findings)
 
+
+def test_listing_failure_is_reported_not_clean():
+    result = _check(shares_fail=True)
+    assert any(f.data["check"] == "shares_list" for f in result.findings)
+    assert not any(f.data["check"] == "shares_enumerated" for f in result.findings)
+
+
+def test_subprocess_error_is_reported_not_clean():
     def error_run(cmd, **kwargs):
         raise OSError("Command failed")
 
     with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
+        result = _get_module().check(_make_profile())
+    assert any(f.data["check"] == "shares_list" for f in result.findings)
 
 
-def test_win_network_shares_audit_empty_shares_list():
-    """Test handling when no shares are found."""
-    mod = _get_module()
-    net_output = "The command completed successfully.\n"
-    fake_run = _make_run_result(smb1_enabled=False, net_share_output=net_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should handle gracefully and report no shares
-    assert result.has_issues
-    assert any(f.data.get("check") == "shares_list" for f in result.findings)
+def test_fix_actions():
+    shares = DEFAULT_SHARES + [_share("OpenShare", "C:\\OpenShare", access=[("Everyone", "Full")])]
+    with patch("subprocess.run", side_effect=_run(shares=shares, smb1="True")):
+        mod = _get_module()
+        check = mod.check(_make_profile())
+        fix = mod.fix(check, Mode.MANUAL)
+    assert any("SMBv1" in a.title for a in fix.actions)
+    assert any("OpenShare" in a.title for a in fix.actions)
+    assert all(not a.success for a in fix.actions)
 
 
 def test_emitted_codes_are_declared():
