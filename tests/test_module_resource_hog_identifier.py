@@ -50,7 +50,7 @@ def test_resource_hog_healthy():
 def test_resource_hog_warning_cpu():
     mod = _get_module()
     profile = _make_profile([
-        ProcessInfo(pid=500, name="Spotify", cpu_percent=65.0,
+        ProcessInfo(pid=500, name="Spotify", cpu_percent=520.0,
                     memory_bytes=300 * 1024**2,
                     command="/Applications/Spotify.app/Contents/MacOS/Spotify"),
     ])
@@ -62,7 +62,7 @@ def test_resource_hog_warning_cpu():
 def test_resource_hog_critical_cpu():
     mod = _get_module()
     profile = _make_profile([
-        ProcessInfo(pid=600, name="Chrome Helper", cpu_percent=95.0,
+        ProcessInfo(pid=600, name="Chrome Helper", cpu_percent=760.0,
                     memory_bytes=500 * 1024**2,
                     command="/Applications/Google Chrome.app/Contents/Frameworks/Chrome Helper"),
     ])
@@ -88,7 +88,7 @@ def test_resource_hog_fix_is_informational():
     """fix() should provide informational actions without actually killing processes"""
     mod = _get_module()
     profile = _make_profile([
-        ProcessInfo(pid=500, name="Spotify", cpu_percent=65.0,
+        ProcessInfo(pid=500, name="Spotify", cpu_percent=520.0,
                     memory_bytes=300 * 1024**2,
                     command="/Applications/Spotify.app/Contents/MacOS/Spotify"),
     ])
@@ -108,10 +108,10 @@ def test_resource_hog_fix_multiple():
     """fix() should handle multiple resource hogs"""
     mod = _get_module()
     profile = _make_profile([
-        ProcessInfo(pid=500, name="Spotify", cpu_percent=65.0,
+        ProcessInfo(pid=500, name="Spotify", cpu_percent=520.0,
                     memory_bytes=300 * 1024**2,
                     command="/Applications/Spotify.app/Contents/MacOS/Spotify"),
-        ProcessInfo(pid=600, name="Chrome", cpu_percent=85.0,
+        ProcessInfo(pid=600, name="Chrome", cpu_percent=680.0,
                     memory_bytes=500 * 1024**2,
                     command="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
     ])
@@ -120,3 +120,47 @@ def test_resource_hog_fix_multiple():
 
     assert fix.all_succeeded
     assert len(fix.actions) == 2
+
+
+def test_cpu_is_per_core_not_percent_of_machine():
+    """Regression: 122.6% (of one core) on a 16-core Mac was shown as '122.6% of your CPU' at CRITICAL."""
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=9, name="Python", cpu_percent=122.6, memory_bytes=300 * 1024**2,
+                    command="/opt/homebrew/Cellar/python/Python.app/Contents/MacOS/Python"),
+    ])
+    profile.cpu_cores = 16
+    result = mod.check(profile)
+    assert not result.has_issues
+
+
+def test_description_says_share_of_whole_processor():
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=9, name="Spotify", cpu_percent=520.0, memory_bytes=300 * 1024**2,
+                    command="/Applications/Spotify.app/Contents/MacOS/Spotify"),
+    ])
+    f = mod.check(profile).findings[0]
+    assert "65%" in f.description and "of one core" in f.description
+    assert f.data["cpu_share_of_machine"] == 65.0
+
+
+def test_process_names_with_spaces_are_whole():
+    """Regression: 'Google Chrome Helper (Renderer)' was cut to 'Google' by the profiler."""
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=9, name="Google", cpu_percent=700.0, memory_bytes=300 * 1024**2,
+                    command="/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer"),
+    ])
+    f = mod.check(profile).findings[0]
+    assert "Google Chrome Helper (Renderer)" in f.title
+
+
+def test_macos_process_is_not_told_to_quit():
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=9, name="bird", cpu_percent=760.0, memory_bytes=300 * 1024**2,
+                    command="/System/Library/PrivateFrameworks/iCloudDriveCore.framework/Versions/A/Support/bird"),
+    ])
+    f = mod.check(profile).findings[0]
+    assert "don't quit it" in f.description

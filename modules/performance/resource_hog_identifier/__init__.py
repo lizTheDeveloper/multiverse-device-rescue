@@ -1,3 +1,5 @@
+import re
+
 from rescue.models import (
     Action,
     CheckResult,
@@ -31,19 +33,24 @@ class Module(ModuleBase):
         findings = []
         mem_warning_bytes = profile.ram_bytes * MEM_WARNING_RATIO
         mem_critical_bytes = profile.ram_bytes * MEM_CRITICAL_RATIO
+        cores = max(1, int(getattr(profile, "cpu_cores", 1) or 1))
         for proc in profile.processes:
+            # `ps` reports CPU per core: 100% is one whole core, so a process can show
+            # 122% on a 16-core Mac while using under a tenth of the machine. Compare
+            # the thresholds with the share of the WHOLE processor.
+            share = proc.cpu_percent / cores
             is_critical = (
-                proc.cpu_percent >= CPU_CRITICAL_PCT
+                share >= CPU_CRITICAL_PCT
                 or proc.memory_bytes >= mem_critical_bytes
             )
             is_warning = (
-                proc.cpu_percent >= CPU_WARNING_PCT
+                share >= CPU_WARNING_PCT
                 or proc.memory_bytes >= mem_warning_bytes
             )
             if is_critical:
-                findings.append(self._make_finding(proc, Severity.CRITICAL))
+                findings.append(self._make_finding(proc, Severity.CRITICAL, cores))
             elif is_warning:
-                findings.append(self._make_finding(proc, Severity.WARNING))
+                findings.append(self._make_finding(proc, Severity.WARNING, cores))
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -56,7 +63,7 @@ class Module(ModuleBase):
         for finding in findings.findings:
             pid = finding.data.get("pid")
             name = finding.data.get("name", "unknown")
-            cpu_percent = finding.data.get("cpu_percent", 0)
+            cpu_share = finding.data.get("cpu_share_of_machine", 0)
             memory_bytes = finding.data.get("memory_bytes", 0)
 
             actions.append(
@@ -64,9 +71,9 @@ class Module(ModuleBase):
                     title=f"Resource hog detected: {name} (pid {pid})",
                     description=(
                         f"{name} (pid {pid}) is consuming excessive resources:\n"
-                        f"  CPU: {cpu_percent:.1f}%\n"
+                        f"  CPU: about {cpu_share:.0f}% of the whole processor\n"
                         f"  RAM: {_fmt_bytes(memory_bytes)}\n"
-                        f"Consider terminating this process if it is not essential."
+                        f"Quit it only if it is an app you chose to run and don't need right now."
                     ),
                     risk_level=RiskLevel.SAFE,
                     success=True,
@@ -74,27 +81,47 @@ class Module(ModuleBase):
             )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _make_finding(self, proc: ProcessInfo, severity: Severity) -> Finding:
+    def _make_finding(self, proc: ProcessInfo, severity: Severity, cores: int = 1) -> Finding:
+        name = _display_name(proc)
+        share = proc.cpu_percent / cores
+        is_macos = proc.command.startswith(("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"))
+        advice = (
+            "This is part of macOS, so don't quit it. If your Mac stays slow, restart it."
+            if is_macos
+            else "If your computer feels sluggish, you can close the app. Open Activity "
+            "Monitor (search for it in Spotlight) and quit the process if it is not "
+            "essential."
+        )
         return Finding(
-            title=f"{proc.name} is using a lot of your computer's power",
+            title=f"{name} is using a lot of your computer's power",
             description=(
-                f"{proc.name} is currently taking up {proc.cpu_percent:.1f}% of your CPU "
-                f"and {_fmt_bytes(proc.memory_bytes)} of your memory. This can make your "
+                f"{name} is currently using about {share:.0f}% of your whole processor "
+                f"({proc.cpu_percent:.0f}% of one core, out of {cores} cores) and "
+                f"{_fmt_bytes(proc.memory_bytes)} of your memory. This can make your "
                 "computer feel slow or hot.\n\n"
-                "What to do: If your computer feels sluggish, you can close the app. "
-                "Open Activity Monitor (search for it in Spotlight) and quit the process "
-                "if it is not essential."
+                f"What to do: {advice}"
             ),
             severity=severity,
             category=self.category,
             data={
                 "pid": proc.pid,
-                "name": proc.name,
+                "name": name,
                 "cpu_percent": proc.cpu_percent,
+                "cpu_share_of_machine": round(share, 1),
+                "cpu_cores": cores,
                 "memory_bytes": proc.memory_bytes,
                 "command": proc.command,
             },
         )
+
+
+def _display_name(proc: ProcessInfo) -> str:
+    """A readable name: the innermost .app in the path ("Google Chrome Helper
+    (Renderer)"), not the first word of the command line."""
+    apps = re.findall(r"/([^/]+)\.app/", proc.command or "")
+    if apps:
+        return apps[-1]
+    return proc.name
 
 
 def _fmt_bytes(n: int) -> str:
