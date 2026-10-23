@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import time
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -56,11 +58,34 @@ class Module(ModuleBase):
         # Collect panic files from both locations
         panic_files = []
 
-        if system_panic_dir.exists():
-            panic_files.extend(system_panic_dir.glob("*.panic"))
+        try:
+            if system_panic_dir.exists():
+                panic_files.extend(system_panic_dir.glob("*.panic"))
 
-        if user_panic_dir.exists():
-            panic_files.extend(user_panic_dir.glob("*.panic"))
+            if user_panic_dir.exists():
+                panic_files.extend(user_panic_dir.glob("*.panic"))
+        except OSError:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The folder where macOS keeps crash reports couldn't be read, so "
+                    "crashes weren't checked."
+                ),
+            )
+
+        # A hidden ".contents.panic" is macOS's JSON note about one crash (it names the
+        # full report in "log_path"). Count that crash once: skip the note when the
+        # full report is present, otherwise let the note stand for it.
+        existing = {str(f) for f in panic_files}
+        deduped = []
+        for f in panic_files:
+            if f.name == ".contents.panic":
+                log_path = self._contents_log_path(f)
+                if log_path and log_path in existing:
+                    continue
+            deduped.append(f)
+        panic_files = deduped
 
         if not panic_files:
             return CheckResult(module_name=self.name, findings=findings)
@@ -72,9 +97,13 @@ class Module(ModuleBase):
         recent_panics = []
 
         for panic_file in panic_files:
-            mtime = os.path.getmtime(panic_file)
+            try:
+                mtime = os.path.getmtime(panic_file)
+            except OSError:
+                continue
             if mtime >= thirty_days_ago:
                 panic_date = datetime.fromtimestamp(mtime)
+                summary = self._panic_summary(panic_file)
                 panic_causes = self._identify_panic_causes(panic_file)
                 recent_panics.append(
                     {
@@ -82,6 +111,7 @@ class Module(ModuleBase):
                         "date": panic_date,
                         "mtime": mtime,
                         "causes": panic_causes,
+                        "summary": summary,
                     }
                 )
 
@@ -138,6 +168,29 @@ class Module(ModuleBase):
             )
         )
 
+        # What macOS itself recorded as the reason
+        reasons = []
+        for panic in sorted(recent_panics, key=lambda p: p["mtime"], reverse=True):
+            if panic["summary"] and panic["summary"] not in reasons:
+                reasons.append(panic["summary"])
+        if reasons:
+            findings.append(
+                Finding(
+                    title="What macOS recorded about the crash",
+                    description=(
+                        "macOS's own note on why it restarted"
+                        + (" (most recent first):\n" if len(reasons) > 1 else ":\n")
+                        + "\n".join(f"  - {r}" for r in reasons[:3])
+                        + "\n\nThis is the system's own wording. A hang in a core service "
+                        "such as WindowServer is usually a software or graphics-driver "
+                        "problem rather than failing hardware."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"panic_reasons": reasons[:3]},
+                )
+            )
+
         # Analyze panic causes
         all_causes = defaultdict(int)
         for panic in recent_panics:
@@ -155,9 +208,8 @@ class Module(ModuleBase):
                 Finding(
                     title="Possible reasons for system crashes",
                     description=(
-                        f"Analysis of panic logs suggests these potential causes: {causes_str}. "
-                        f"Common causes include GPU drivers, memory issues, Thunderbolt devices, "
-                        f"and third-party kernel extensions."
+                        f"The crash note itself mentions: {causes_str}. That is a "
+                        "pointer, not a diagnosis."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -299,26 +351,39 @@ class Module(ModuleBase):
         """Return path to user panic reports."""
         return Path.home() / "Library" / "Logs" / "DiagnosticReports"
 
-    def _identify_panic_causes(self, panic_file: Path) -> list[str]:
-        """Identify likely panic causes from panic log content.
-
-        Searches panic file content for keywords indicating specific issues.
-        Returns list of identified cause categories.
-        """
-        causes = []
-
+    @staticmethod
+    def _contents_log_path(note: Path):
         try:
-            # Read panic file content
-            with open(panic_file, "r", errors="ignore") as f:
-                content = f.read().lower()
+            data = json.loads(note.read_text(errors="ignore"))
+            return data.get("log_path")
+        except (OSError, ValueError, AttributeError):
+            return None
 
-            # Search for panic cause indicators
-            for cause_key, cause_label in PANIC_CAUSES.items():
-                if cause_key in content:
-                    causes.append(cause_label)
+    def _panic_text(self, panic_file: Path) -> str:
+        """The text that says why the Mac panicked: the panic_string of a .contents.panic
+        note, or the whole report."""
+        try:
+            content = Path(panic_file).read_text(errors="ignore")
+        except OSError:
+            return ""
+        if Path(panic_file).name == ".contents.panic":
+            try:
+                return str(json.loads(content).get("panic_string", ""))
+            except (ValueError, AttributeError):
+                return ""
+        return content
 
-        except (IOError, OSError):
-            # If we can't read the file, return empty list
-            pass
+    def _panic_summary(self, panic_file: Path):
+        """The first 'panic...' line, e.g.
+        'userspace watchdog timeout: no successful checkins from WindowServer ... in 167 seconds'."""
+        text = self._panic_text(panic_file)
+        m = re.search(r"^\s*panic(?:\(cpu \d+ caller 0x[0-9a-fA-F]+\))?:?\s*(.+)$", text, re.IGNORECASE | re.MULTILINE)
+        if m:
+            return m.group(1).strip()[:300]
+        return None
 
-        return causes
+    def _identify_panic_causes(self, panic_file: Path) -> list[str]:
+        """Keywords found in the panic's one-line summary (not the whole report: the
+        report lists every loaded driver, so words like 'usb' and 'driver' always match)."""
+        summary = (self._panic_summary(panic_file) or "").lower()
+        return [label for key, label in PANIC_CAUSES.items() if key in summary]
