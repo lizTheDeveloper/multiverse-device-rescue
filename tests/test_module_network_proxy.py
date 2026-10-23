@@ -348,3 +348,55 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.network_proxy.") for c in declared)
+
+
+# Real `networksetup -listallnetworkservices` on a Mac with many adapters: a
+# header line, then one service per line (a leading * means disabled).
+_SERVICES = (
+    "An asterisk (*) denotes that a network service is disabled.\n"
+    "USB 10/100/1000 LAN\nThunderbolt Bridge\nWi-Fi\n*Old Adapter\nSpeedify\n"
+)
+
+
+def _services_run(proxy_on_service=None):
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "listallnetworkservices" in cmd_str:
+            return _make_subprocess_result(_SERVICES)
+        seen.append(cmd[-1])
+        if "getwebproxy" in cmd_str and cmd[-1] == proxy_on_service:
+            return _make_subprocess_result("Enabled: Yes\nServer: 10.1.2.3\nPort: 8080\nAuthenticated Proxy Enabled: 0\n")
+        if "getwebproxy" in cmd_str or "getsecurewebproxy" in cmd_str or "getsocksfirewallproxy" in cmd_str:
+            return _make_subprocess_result("Enabled: No\n")
+        if "getproxyautodiscovery" in cmd_str:
+            return _make_subprocess_result("Auto Proxy Discovery: Off\n")
+        if "getautoproxyurl" in cmd_str:
+            return _make_subprocess_result("URL: (null)\nEnabled: No\n")
+        return _make_subprocess_result()
+
+    return fake_run, seen
+
+
+def test_every_network_service_is_checked_not_just_wifi_and_ethernet():
+    mod = _get_module()
+    fake, seen = _services_run(proxy_on_service="USB 10/100/1000 LAN")
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert {"USB 10/100/1000 LAN", "Thunderbolt Bridge", "Wi-Fi", "Speedify"} <= set(seen)
+    assert "*Old Adapter" not in seen
+    assert any(f.data.get("check") != "no_proxies" for f in result.findings)
+    assert any("USB 10/100/1000 LAN" in f.title for f in result.findings)
+
+
+def test_nothing_checked_is_not_reported_as_no_proxies():
+    mod = _get_module()
+
+    def boom(cmd, **kwargs):
+        raise OSError("networksetup missing")
+
+    with patch("subprocess.run", side_effect=boom):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
