@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -38,8 +38,12 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
 def _recent_boot_str():
     # Relative to today: a fixed date here becomes "uptime > 30 days" a month
     # after it was written, and the fast-boot test starts failing on its own.
-    d = datetime.now() - timedelta(days=1)
-    return f"{d.month}/{d.day}/{d.year} {d.strftime('%I:%M:%S %p')}"
+    # The module has PowerShell print the boot time as UTC ISO text.
+    return (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _days_ago_str(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _fake_run_fast_boot(
@@ -78,11 +82,13 @@ def _fake_run_fast_boot(
 
 
 def _fake_run_slow_boot(
-    last_boot_time_str="7/6/2026 9:00:00 AM",
+    last_boot_time_str=None,
     boot_duration_ms="95000",
     fast_startup_enabled=False,
 ):
     """Mock subprocess for slow boot scenario (> 60s, Fast Startup disabled)"""
+    if last_boot_time_str is None:
+        last_boot_time_str = _days_ago_str(2)
 
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
@@ -111,11 +117,13 @@ def _fake_run_slow_boot(
 
 
 def _fake_run_needs_restart(
-    last_boot_time_str="6/6/2026 8:15:30 AM",  # 31 days ago
+    last_boot_time_str=None,  # defaults to 31 days ago
     boot_duration_ms="55000",
     fast_startup_enabled=True,
 ):
     """Mock subprocess for system needing restart (> 30 days uptime)"""
+    if last_boot_time_str is None:
+        last_boot_time_str = _days_ago_str(31)
 
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
@@ -144,10 +152,12 @@ def _fake_run_needs_restart(
 
 
 def _fake_run_no_boot_event(
-    last_boot_time_str="7/7/2026 10:30:45 AM",
+    last_boot_time_str=None,
     fast_startup_enabled=True,
 ):
     """Mock subprocess when boot event cannot be retrieved"""
+    if last_boot_time_str is None:
+        last_boot_time_str = _days_ago_str(2)
 
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
@@ -279,3 +289,58 @@ def test_win_boot_time_fast_startup_status():
     assert any(
         f.data.get("fast_startup_enabled") is False for f in result.findings
     )
+
+
+def test_long_format_boot_time_is_not_what_the_module_asks_for():
+    """The module formats the time in PowerShell, so the long default form never reaches it."""
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _fake_run_fast_boot()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    boot_cmd = next(c for c in seen if "LastBootUpTime" in c)
+    assert "ToUniversalTime().ToString('s')" in boot_cmd
+
+
+def test_unreadable_boot_time_is_unsupported_not_empty():
+    mod = _get_module()
+
+    def fail(cmd, **kw):
+        return _make_subprocess_result("", returncode=1)
+
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_boot_duration_comes_from_diagnostics_performance_event_100():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _fake_run_fast_boot()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    ev = next(c for c in seen if "Get-WinEvent" in c)
+    assert "Diagnostics-Performance" in ev and "Id=100" in ev and "BootTime" in ev
+
+
+def test_fast_startup_unreadable_is_not_called_disabled():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        if "reg" == cmd[0]:
+            return _make_subprocess_result("", returncode=1)
+        return _fake_run_fast_boot()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    info = next(f for f in result.findings if f.severity == Severity.INFO)
+    assert info.data["fast_startup_enabled"] is None
+    assert "disabled" not in info.description.lower()

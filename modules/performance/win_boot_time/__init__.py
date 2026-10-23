@@ -1,5 +1,6 @@
+import re
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from rescue.models import (
     Action,
@@ -30,10 +31,17 @@ class Module(ModuleBase):
         # Get last boot time
         last_boot_time = self._get_last_boot_time()
         if not last_boot_time:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not report when it last started, so startup "
+                    "time and uptime were not checked."
+                ),
+            )
 
         # Calculate uptime
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         uptime_delta = now - last_boot_time
         uptime_days = uptime_delta.days
         uptime_hours = uptime_delta.seconds // 3600
@@ -58,9 +66,9 @@ class Module(ModuleBase):
                         "seconds)"
                     ),
                     description=(
-                        f"Your computer takes {boot_duration_seconds} seconds to start "
-                        "up. This is longer than the usual 60 seconds, which can make "
-                        "using your device feel sluggish.\n\n"
+                        f"Windows' own log says the last start-up took {boot_duration_seconds} "
+                        "seconds. That is longer than the usual 60 seconds, which can "
+                        "make using your device feel sluggish.\n\n"
                         "What to do: Restart your computer to clear out temporary files. "
                         "If it is still slow, check if your hard drive is running out "
                         "of space."
@@ -86,9 +94,11 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Your computer hasn't restarted in a while ({uptime_str})",
                     description=(
-                        f"Your computer has been on for {uptime_str} without a restart. "
-                        "Many Windows updates only finish installing when you restart.\n\n"
-                        "What to do: Save your work and restart when it suits you."
+                        f"Windows reports it has been on for {uptime_str} since its last full "
+                        "start. Many Windows updates only finish installing when you "
+                        "restart. 'Shut down' does not count when Fast Startup is on; "
+                        "only 'Restart' does.\n\n"
+                        "What to do: Save your work and choose Restart when it suits you."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
@@ -107,9 +117,12 @@ class Module(ModuleBase):
         if boot_duration_seconds:
             status_parts.append(f"boot time: {boot_duration_seconds}s")
         status_parts.append(f"uptime: {uptime_str}")
-        status_parts.append(
-            f"Fast Startup: {'enabled' if fast_startup_enabled else 'disabled'}"
-        )
+        if fast_startup_enabled is None:
+            status_parts.append("Fast Startup: not reported by this PC")
+        else:
+            status_parts.append(
+                f"Fast Startup: {'enabled' if fast_startup_enabled else 'disabled'}"
+            )
 
         findings.append(
             Finding(
@@ -133,20 +146,21 @@ class Module(ModuleBase):
         for finding in findings.findings:
             if finding.severity == Severity.WARNING:
                 if finding.data.get("check") == "slow_boot":
-                    actions.append(
-                        Action(
-                            title="Enable Fast Startup",
-                            description=(
-                                "Fast Startup reduces boot time by up to 50%. "
-                                "Enable via Settings > System > Power & sleep > "
-                                "Additional power settings > Change what the power button does > "
-                                "Change settings that are currently unavailable > "
-                                "Turn on fast startup."
-                            ),
-                            risk_level=RiskLevel.SAFE,
-                            success=True,
+                    if finding.data.get("fast_startup_enabled") is False:
+                        actions.append(
+                            Action(
+                                title="Enable Fast Startup",
+                                description=(
+                                    "Fast Startup can shorten start-up time. "
+                                    "Enable via Control Panel > Power Options > "
+                                    "Choose what the power buttons do > "
+                                    "Change settings that are currently unavailable > "
+                                    "Turn on fast startup."
+                                ),
+                                risk_level=RiskLevel.SAFE,
+                                success=True,
+                            )
                         )
-                    )
                     actions.append(
                         Action(
                             title="Reduce startup items",
@@ -182,35 +196,38 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_last_boot_time(self) -> datetime | None:
+        """When Windows last started (UTC), or None if it could not be read.
+
+        PowerShell prints a long, locale-dependent date for a bare DateTime,
+        so the time is formatted as UTC ISO text inside PowerShell.
+        """
         try:
             result = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime",
+                    "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime"
+                    ".ToUniversalTime().ToString('s') + 'Z'",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0 and result.stdout.strip():
-                # Parse datetime from PowerShell output format
-                # Expected format: "7/7/2026 10:30:45 AM" or similar
-                output = result.stdout.strip()
-                try:
-                    return datetime.strptime(output, "%m/%d/%Y %I:%M:%S %p")
-                except ValueError:
-                    # Try alternative formats
-                    try:
-                        return datetime.strptime(output, "%m/%d/%Y %H:%M:%S")
-                    except ValueError:
-                        return None
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+                ts = datetime.fromisoformat(result.stdout.strip().replace("Z", "+00:00"))
+                return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
 
     def _get_boot_duration(self) -> int | None:
+        """Seconds the last start-up took, from the Diagnostics-Performance log (event 100).
+
+        Its BootTime field is in milliseconds. None if the log has no such
+        event or can't be read.
+        """
         try:
             result = subprocess.run(
                 [
@@ -218,30 +235,29 @@ class Module(ModuleBase):
                     "-NoProfile",
                     "-Command",
                     (
-                        "$event = Get-WinEvent -FilterHashtable @{LogName='System'; ID=12} "
+                        "$e = Get-WinEvent -FilterHashtable @{LogName="
+                        "'Microsoft-Windows-Diagnostics-Performance/Operational'; Id=100} "
                         "-MaxEvents 1 -ErrorAction SilentlyContinue; "
-                        "if ($event) { $event.Properties[0].Value } else { 'N/A' }"
+                        "if ($e) { ([xml]$e.ToXml()).Event.EventData.Data | "
+                        "Where-Object { $_.Name -eq 'BootTime' } | "
+                        "ForEach-Object { $_.'#text' } } else { 'N/A' }"
                     ),
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0 and result.stdout.strip():
-                output = result.stdout.strip()
-                if output and output != "N/A":
-                    try:
-                        # Boot time is in milliseconds
-                        ms = int(output)
-                        seconds = ms // 1000
-                        return seconds
-                    except ValueError:
-                        pass
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+                output = result.stdout.strip().splitlines()[0].strip()
+                if output.isdigit():
+                    return int(output) // 1000
+        except (OSError, subprocess.SubprocessError):
             pass
         return None
 
-    def _is_fast_startup_enabled(self) -> bool:
+    def _is_fast_startup_enabled(self) -> bool | None:
+        """True/False from HiberbootEnabled, None when the setting isn't reported."""
         try:
             result = subprocess.run(
                 [
@@ -253,11 +269,13 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
-                # Look for "0x1" in output which means enabled
-                return "0x1" in result.stdout
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+                m = re.search(r"HiberbootEnabled\s+REG_DWORD\s+0x([0-9a-fA-F]+)", result.stdout)
+                if m:
+                    return int(m.group(1), 16) == 1
+        except (OSError, subprocess.SubprocessError):
             pass
-        return False
+        return None
