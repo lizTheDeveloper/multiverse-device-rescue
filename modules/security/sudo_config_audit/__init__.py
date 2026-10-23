@@ -32,10 +32,12 @@ class Module(ModuleBase):
         "security.sudo_config_audit.touchid_disabled",
         "security.sudo_config_audit.root_enabled",
         "security.sudo_config_audit.root_disabled",
+        "security.sudo_config_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._not_checked: list[str] = []
 
         # Check for NOPASSWD entries
         nopasswd_findings = self._check_nopasswd()
@@ -45,6 +47,8 @@ class Module(ModuleBase):
         timestamp_finding = self._check_timestamp_timeout()
         if timestamp_finding:
             findings.append(timestamp_finding)
+        else:
+            self._not_checked.append("how long your admin password stays valid")
 
         # Check TouchID configuration
         touchid_finding = self._check_touchid()
@@ -56,7 +60,26 @@ class Module(ModuleBase):
         if root_finding:
             findings.append(root_finding)
 
+        if self._not_checked:
+            findings.append(self._couldnt_check_finding(self._not_checked))
+
         return CheckResult(module_name=self.name, findings=findings)
+
+    def _couldnt_check_finding(self, parts: list[str]) -> Finding:
+        what = " and ".join(parts)
+        return Finding(
+            title="Couldn't check parts of your admin settings",
+            description=(
+                f"This check could not read {what}. Reading them needs an "
+                "administrator password, and Reclaim City never asks for one. "
+                "That is not the same as a clean result: those settings were "
+                "not looked at, and the other findings cover only the rest."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="security.sudo_config_audit.couldnt_check",
+            data={"check_type": "couldnt_check", "not_checked": parts},
+        )
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         actions = []
@@ -203,6 +226,11 @@ class Module(ModuleBase):
         try:
             # Read sudoers file
             sudoers_content = self._read_sudoers_file("/etc/sudoers")
+            if sudoers_content is None:
+                self._not_checked.append(
+                    "the list of commands that run without a password (the sudoers file)"
+                )
+                return findings
             if not sudoers_content:
                 return findings
 
@@ -278,8 +306,9 @@ class Module(ModuleBase):
                     )
 
         except Exception:
-            # Silently fail if we can't read sudoers
-            pass
+            self._not_checked.append(
+                "the list of commands that run without a password (the sudoers file)"
+            )
 
         return findings
 
@@ -374,6 +403,8 @@ class Module(ModuleBase):
                     ["cat", pam_sudo_local_path],
                     capture_output=True,
                     text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
                 )
                 if result.returncode == 0 and "pam_tid" in result.stdout:
                     has_touchid = True
@@ -388,6 +419,8 @@ class Module(ModuleBase):
                         ["cat", pam_sudo_path],
                         capture_output=True,
                         text=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=15,
                     )
                     if result.returncode == 0 and "pam_tid" in result.stdout:
                         has_touchid = True
@@ -437,6 +470,8 @@ class Module(ModuleBase):
                 ["dscl", ".", "-read", "/Users/root", "AuthenticationAuthority"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
 
             # dscl exits 0 even when the attribute is absent, printing

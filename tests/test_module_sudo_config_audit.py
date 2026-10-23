@@ -296,3 +296,40 @@ def test_sudo_config_audit_root_disabled_when_dscl_says_no_such_key():
     checks = [f.data.get("check_type") for f in result.findings]
     assert "root_enabled" not in checks
     assert "root_disabled" in checks
+
+
+def _fake_run_real_unprivileged():
+    """Real output on macOS as a normal user (sudo -n has no cached password)."""
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["sudo", "-n"] and "cat" in cmd:
+            # `sudo -n cat /etc/sudoers` -> "sudo: a password is required", exit 1
+            return _make_subprocess_result(stderr="sudo: a password is required\n", returncode=1)
+        if cmd[:2] == ["sudo", "-n"] and "-V" in cmd:
+            # `sudo -n -V` -> usage error, exit 1
+            return _make_subprocess_result(stderr="usage: sudo -h | -K | -k | -V\n", returncode=1)
+        if cmd and cmd[0] == "dscl":
+            return _make_subprocess_result(stdout="No such key: AuthenticationAuthority\n", returncode=0)
+        return _make_subprocess_result(returncode=1)
+    return fake_run
+
+
+def test_unreadable_sudoers_is_reported_as_not_checked():
+    """A sudoers file we cannot read must not look like a clean sudoers file."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_real_unprivileged()):
+        result = mod.check(_make_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.sudo_config_audit.couldnt_check" in codes
+    f = next(f for f in result.findings if f.code.endswith(".couldnt_check"))
+    assert f.severity == Severity.INFO
+    assert "not the same as" in f.description
+    assert "security.sudo_config_audit.couldnt_check" in mod.emits_codes
+    # nothing claims sudoers or timeouts are fine
+    assert "timestamp_ok" not in [f.data.get("check_type") for f in result.findings]
+
+
+def test_readable_sudoers_has_no_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_clean_sudoers()):
+        result = mod.check(_make_profile())
+    assert not any(f.code.endswith(".couldnt_check") for f in result.findings)
