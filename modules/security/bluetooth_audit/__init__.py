@@ -31,16 +31,20 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get Bluetooth power state
-        power_state = self._get_bluetooth_power_state()
-        power_on = power_state == 1
-
-        # Get Bluetooth discoverability state
-        discoverable_state = self._get_bluetooth_discoverable_state()
-        discoverable = discoverable_state == 1
-
-        # Get paired devices
-        paired_devices = self._get_paired_devices()
+        info = self._read_bluetooth()
+        if info is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac didn't report its Bluetooth details (the system "
+                    "report failed, timed out, or lists no Bluetooth chip), so "
+                    "paired devices were not checked."
+                ),
+            )
+        discoverable = info["discoverable"] is True
+        paired_devices = info["devices"]
         device_count = len(paired_devices)
 
         # Flag INFO for number of paired devices
@@ -98,9 +102,9 @@ class Module(ModuleBase):
                     Action(
                         title="Disable Bluetooth discoverability",
                         description=(
-                            "To disable Bluetooth discoverability, go to "
-                            "System Settings > Bluetooth, then ensure this Mac is not set as discoverable. "
-                            "Alternatively, run: defaults write /Library/Preferences/com.apple.Bluetooth DiscoverableState 0"
+                            "Your Mac is normally discoverable only while the Bluetooth "
+                            "page of System Settings is open. Close System Settings, or "
+                            "turn Bluetooth off there if you aren't using it."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -122,53 +126,56 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_bluetooth_power_state(self) -> int:
-        """Get Bluetooth power state (1 = on, 0 = off)."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "ControllerPowerState"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-        except (OSError, ValueError):
-            pass
-        return 0
+    def _read_bluetooth(self) -> dict | None:
+        """Parse `system_profiler SPBluetoothDataType`.
 
-    def _get_bluetooth_discoverable_state(self) -> int:
-        """Get Bluetooth discoverable state (1 = discoverable, 0 = not discoverable)."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "DiscoverableState"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-        except (OSError, ValueError):
-            pass
-        return 0
-
-    def _get_paired_devices(self) -> list[str]:
-        """Get list of paired Bluetooth device names."""
-        devices = []
+        Real layout (macOS 26): a "Bluetooth Controller:" block with
+        "State:" and "Discoverable:" lines, then "Connected:" and/or
+        "Not Connected:" blocks whose children are the paired devices.
+        Returns None when the report can't be read or has no controller.
+        """
         try:
             result = subprocess.run(
                 ["system_profiler", "SPBluetoothDataType"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=60,
             )
-            if result.returncode == 0:
-                # Parse output for device names
-                lines = result.stdout.split("\n")
-                for i, line in enumerate(lines):
-                    # Look for lines that contain device information
-                    # system_profiler output format includes "Device Name: " entries
-                    if "Device Name:" in line:
-                        device_name = line.split("Device Name:")[-1].strip()
-                        if device_name:
-                            devices.append(device_name)
-        except OSError:
-            pass
-        return devices
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+
+        power_on = None
+        discoverable = None
+        devices: list[str] = []
+        saw_controller = False
+        section_indent = None
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            text = line.strip()
+            if text == "Bluetooth Controller:":
+                saw_controller = True
+                continue
+            if text in ("Connected:", "Not Connected:"):
+                section_indent = indent
+                continue
+            if section_indent is not None:
+                if indent <= section_indent:
+                    section_indent = None
+                elif indent == section_indent + 4 and text.endswith(":"):
+                    devices.append(text[:-1])
+                    continue
+                else:
+                    continue
+            if saw_controller and text.startswith("State:"):
+                power_on = text.split(":", 1)[1].strip() == "On"
+            elif saw_controller and text.startswith("Discoverable:"):
+                value = text.split(":", 1)[1].strip()
+                discoverable = True if value == "On" else False if value == "Off" else None
+        if not saw_controller:
+            return None
+        return {"power_on": power_on, "discoverable": discoverable, "devices": devices}

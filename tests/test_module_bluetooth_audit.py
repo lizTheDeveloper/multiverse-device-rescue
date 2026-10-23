@@ -26,26 +26,62 @@ def _get_module():
     return next(m for m in modules if m.name == "bluetooth_audit")
 
 
-def _fake_run(power_state="1", discoverable_state="0", devices_output=""):
-    """Factory for creating fake subprocess.run function."""
+# Real `system_profiler SPBluetoothDataType` layout captured on macOS 26.3.1
+# (Apple Silicon), names/addresses/serials replaced with examples.
+REAL = """Bluetooth:
+
+      Bluetooth Controller:
+          Address: 00:11:22:33:44:55
+          State: {state}
+          Chipset: BCM_4388
+          Discoverable: {disc}
+          Firmware Version: 23.3.567.4018
+          Transport: PCIe
+          Vendor ID: 0x004C (Apple)
+{sections}"""
+
+NOT_CONNECTED = """      Not Connected:
+          Example Watch:
+              Address: 00:11:22:33:44:01
+          Example Headphones:
+              Address: 00:11:22:33:44:02
+              Vendor ID: 0x004C
+              Case Version: 1.9.4
+              Minor Type: Headphones
+              Serial Number: SERIAL0001
+          Example Keyboard:
+              Address: 00:11:22:33:44:03
+              Minor Type: Keyboard
+"""
+
+CONNECTED = """      Connected:
+          Example Mouse:
+              Address: 00:11:22:33:44:04
+              Minor Type: Mouse
+"""
+
+
+def real(state="On", disc="Off", sections=NOT_CONNECTED):
+    return REAL.format(state=state, disc=disc, sections=sections)
+
+
+def _fake_run(output=None, returncode=0):
     def fake_run(cmd, **kwargs):
         result = MagicMock()
-        result.returncode = 0
+        result.returncode = returncode
         result.stderr = ""
-
-        if isinstance(cmd, list):
-            if "ControllerPowerState" in cmd:
-                result.stdout = power_state + "\n"
-            elif "DiscoverableState" in cmd:
-                result.stdout = discoverable_state + "\n"
-            elif "SPBluetoothDataType" in cmd:
-                result.stdout = devices_output
+        result.stdout = real() if output is None else output
         return result
     return fake_run
 
 
+def _check(output=None, returncode=0):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run(output, returncode)):
+        return mod, mod.check(_make_profile())
+
+
 def test_bluetooth_audit_discovered():
-    """Test that the module is properly discovered."""
     mod = _get_module()
     assert mod.name == "bluetooth_audit"
     assert mod.category == "security"
@@ -53,191 +89,75 @@ def test_bluetooth_audit_discovered():
     assert Platform.DARWIN in mod.platforms
 
 
-def test_bluetooth_audit_healthy_no_devices():
-    """Test healthy Bluetooth state with no paired devices."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="0",
-        devices_output=""
-    )):
-        result = mod.check(_make_profile())
+def test_real_output_lists_every_paired_device():
+    _, result = _check()
+    assert len(result.findings) == 1
+    f = result.findings[0]
+    assert f.severity == Severity.INFO
+    assert f.data["device_count"] == 3
+    assert f.data["devices"] == ["Example Watch", "Example Headphones", "Example Keyboard"]
+
+
+def test_connected_and_not_connected_both_counted():
+    _, result = _check(real(sections=CONNECTED + NOT_CONNECTED))
+    assert result.findings[0].data["device_count"] == 4
+    assert "Example Mouse" in result.findings[0].data["devices"]
+
+
+def test_no_devices_is_clean():
+    _, result = _check(real(sections=""))
+    assert result.supported
     assert not result.has_issues
 
 
-def test_bluetooth_audit_info_with_devices():
-    """Test that paired devices are reported as INFO."""
-    mod = _get_module()
-    devices_output = """Bluetooth:
-    Apple Remote:
-        Device Name: Apple Remote
-        Address: 00:11:22:33:44:55
-    iPhone:
-        Device Name: iPhone
-        Address: AA:BB:CC:DD:EE:FF
-"""
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="0",
-        devices_output=devices_output
-    )):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.INFO
-    assert result.findings[0].data["check"] == "paired_devices"
-    assert result.findings[0].data["device_count"] == 2
-    assert "Apple Remote" in result.findings[0].data["devices"]
-    assert "iPhone" in result.findings[0].data["devices"]
-
-
-def test_bluetooth_audit_warning_discoverable():
-    """Test that discoverable Bluetooth triggers WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="1",
-        devices_output=""
-    )):
-        result = mod.check(_make_profile())
-    assert result.has_issues
+def test_discoverable_on_warns():
+    _, result = _check(real(disc="On", sections=""))
     assert len(result.findings) == 1
     assert result.findings[0].severity == Severity.WARNING
     assert result.findings[0].data["check"] == "discoverable_state"
-    assert "discoverable" in result.findings[0].title.lower()
 
 
-def test_bluetooth_audit_warning_and_info():
-    """Test warning for discoverable AND info for paired devices."""
-    mod = _get_module()
-    devices_output = """Bluetooth:
-    Device Name: Test Device
-"""
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="1",
-        devices_output=devices_output
-    )):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert len(result.findings) == 2
-
-    # Check for both findings
-    severities = {f.severity for f in result.findings}
-    assert Severity.INFO in severities
-    assert Severity.WARNING in severities
+def test_discoverable_and_devices():
+    _, result = _check(real(disc="On"))
+    assert {f.severity for f in result.findings} == {Severity.INFO, Severity.WARNING}
 
 
-def test_bluetooth_audit_power_off():
-    """Test Bluetooth power state off (no warning expected per spec)."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="0",
-        discoverable_state="0",
-        devices_output=""
-    )):
-        result = mod.check(_make_profile())
-    # Power off itself is not flagged as an issue, but would prevent discoverable warning
+def test_bluetooth_off_is_not_flagged():
+    _, result = _check(real(state="Off", sections=""))
     assert not result.has_issues
 
 
-def test_bluetooth_audit_fix_discoverable():
-    """Test fix suggestion for discoverable state."""
+def test_failed_system_profiler_is_not_clean():
+    _, result = _check("", returncode=1)
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_output_without_controller_is_not_clean():
+    _, result = _check("Bluetooth:\n\n")
+    assert result.supported is False
+
+
+def test_timeout_is_not_clean():
+    import subprocess
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="1",
-        devices_output=""
-    )):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) == 1
-    assert "discoverability" in fix.actions[0].title.lower()
-    assert fix.actions[0].success
-    assert fix.actions[0].risk_level == RiskLevel.SAFE
-
-
-def test_bluetooth_audit_fix_paired_devices():
-    """Test fix suggestion for paired devices."""
-    mod = _get_module()
-    devices_output = """Bluetooth:
-    Device Name: My Mouse
-"""
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="0",
-        devices_output=devices_output
-    )):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) == 1
-    assert "paired" in fix.actions[0].title.lower() or "review" in fix.actions[0].title.lower()
-    assert fix.actions[0].success
-    assert fix.actions[0].risk_level == RiskLevel.SAFE
-
-
-def test_bluetooth_audit_fix_multiple_issues():
-    """Test fix suggestions for multiple issues."""
-    mod = _get_module()
-    devices_output = """Bluetooth:
-    Device Name: My Mouse
-"""
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="1",
-        devices_output=devices_output
-    )):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) == 2
-    assert all(a.success for a in fix.actions)
-    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-
-
-def test_bluetooth_audit_handles_missing_preferences():
-    """Test graceful handling when preferences files don't exist."""
-    def failing_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 1
-        result.stderr = "Domain /Library/Preferences/com.apple.Bluetooth does not exist"
-        result.stdout = ""
-        return result
-
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=failing_run):
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("system_profiler", 60)):
         result = mod.check(_make_profile())
-    # Should not crash, should handle gracefully
-    assert isinstance(result.has_issues, bool)
+    assert result.supported is False
 
 
-def test_bluetooth_audit_device_parsing():
-    """Test correct parsing of multiple devices."""
-    mod = _get_module()
-    devices_output = """Bluetooth:
-    Apple Remote:
-        Device Name: Apple Remote
-        Address: 00:11:22:33:44:55
-    iPhone:
-        Device Name: iPhone 14
-        Address: AA:BB:CC:DD:EE:FF
-    iPad:
-        Device Name: iPad Pro
-        Address: 11:22:33:44:55:66
-"""
-    with patch("subprocess.run", side_effect=_fake_run(
-        power_state="1",
-        discoverable_state="0",
-        devices_output=devices_output
-    )):
-        result = mod.check(_make_profile())
+def test_fix_discoverable_has_no_invented_command():
+    mod, check = _check(real(disc="On", sections=""))
+    fix = mod.fix(check, Mode.MANUAL)
+    assert len(fix.actions) == 1
+    assert "defaults write" not in fix.actions[0].description
 
-    assert result.has_issues
-    assert len(result.findings) == 1
-    assert result.findings[0].data["device_count"] == 3
-    assert len(result.findings[0].data["devices"]) == 3
+
+def test_fix_paired_devices():
+    mod, check = _check()
+    fix = mod.fix(check, Mode.MANUAL)
+    assert len(fix.actions) == 1
+    assert fix.actions[0].risk_level == RiskLevel.SAFE
 
 
 def test_emitted_codes_are_declared():
