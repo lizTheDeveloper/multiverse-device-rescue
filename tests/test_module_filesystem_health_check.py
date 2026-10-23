@@ -205,7 +205,14 @@ def _fake_run_many_snapshots():
 """
         elif "diskutil apfs list" in cmd_str:
             # Create output with 60 snapshots
-            snapshot_lines = "\n".join([f"    ├─ Snapshot {i} @snapshot{i}" for i in range(60)])
+            # Real `diskutil apfs list` prints 4 lines per snapshot; only "Snapshot: <UUID>" is one snapshot
+            snapshot_lines = "\n".join([
+                f"    |   Snapshot:                  872B0305-400D-4ACE-98D5-{i:012d}\n"
+                f"    |   Snapshot Disk:             disk3s1s{i}\n"
+                f"    |   Snapshot Mount Point:      /\n"
+                f"    |   Snapshot Sealed:           Yes"
+                for i in range(60)
+            ])
             result.stdout = f"""APFS Containers (1 found)
 |
 +-- Container disk2
@@ -479,3 +486,28 @@ def test_unreadable_encryption_is_not_reported_off():
     with patch("subprocess.run", side_effect=_fake_macos26(fdesetup="", diskutil="")):
         result = mod.check(_make_laptop_profile())
     assert not any(f.data.get("check") == "unencrypted_laptop" for f in result.findings)
+
+
+def test_snapshot_count_counts_snapshots_not_lines():
+    """Regression: 4 lines per snapshot made 13 snapshots read as 52 (a false WARNING)."""
+    mod = _get_module()
+    out = "\n".join(
+        f"    |   Snapshot:                  872B0305-400D-4ACE-98D5-{i:012d}\n"
+        f"    |   Snapshot Disk:             disk3s1s{i}\n"
+        f"    |   Snapshot Mount Point:      /\n"
+        f"    |   Snapshot Sealed:           Yes"
+        for i in range(13)
+    )
+    assert mod._check_snapshots(out) == []
+
+
+def test_verify_that_returns_nothing_is_couldnt_check_not_clean():
+    mod = _get_module()
+    with patch.object(type(mod), "_run_verify_volume", lambda self: ""), \
+         patch.object(type(mod), "_get_filesystem_info", lambda self: {"type": "APFS"}), \
+         patch.object(type(mod), "_filevault_status", lambda self: "Yes"), \
+         patch.object(type(mod), "_run_apfs_list", lambda self: ""), \
+         patch.object(type(mod), "_check_inode_usage", lambda self: None):
+        result = mod.check(_make_profile())
+    assert any(f.code == "integrity.filesystem_health_check.couldnt_check" for f in result.findings)
+    assert not any(f.data.get("check") == "fs_verification_ok" for f in result.findings)
