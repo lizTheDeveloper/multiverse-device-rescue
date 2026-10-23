@@ -30,7 +30,20 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         output = self._run_fdesetup_status()
         findings = []
-        if "off" in output.lower():
+        # fdesetup prints "FileVault is On." or "FileVault is Off." (plus progress lines).
+        # Anything else (no output, an error) means the answer is unknown, not "fine".
+        lowered = output.lower()
+        if "filevault is on" not in lowered and "filevault is off" not in lowered:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read whether FileVault disk encryption is on "
+                    "(the fdesetup command failed or gave an unexpected answer)."
+                ),
+            )
+        if "filevault is off" in lowered:
             findings.append(
                 Finding(
                     title="Your Mac's disk encryption is off",
@@ -72,9 +85,16 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _run_fdesetup_status(self) -> str:
-        result = subprocess.run(
-            ["fdesetup", "status"],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                ["fdesetup", "status"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if result.returncode != 0:
+            return ""
         return result.stdout
