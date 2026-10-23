@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from datetime import datetime, timedelta
 from typing import Optional
@@ -26,6 +27,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_display_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -37,14 +40,15 @@ class Module(ModuleBase):
                     title="We couldn't check your display settings",
                     description=(
                         "The checkup tried to look at your screen settings but the system "
-                        "didn't give us the information. This means we can't tell if your "
-                        "display is healthy, but it does not mean something is wrong. "
-                        "This is not the same as 'everything is fine.'\n\n"
+                        "didn't give us the information, so your display was not checked. "
+                        "That does not mean something is wrong, and it is not the same "
+                        "as 'everything is fine.'\n\n"
                         "What to do: Nothing right now. If you are seeing visual glitches, "
                         "try running the checkup again."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_display_check.couldnt_check",
                     data={"check": "display_info_failed"},
                 )
             )
@@ -57,7 +61,7 @@ class Module(ModuleBase):
         # Check for outdated display drivers
         outdated_drivers = []
         for display in displays:
-            if display.get("is_outdated_driver"):
+            if display.get("is_outdated_driver") and not _is_inbox_adapter(display.get("name", "")):
                 outdated_drivers.append(display)
 
         if outdated_drivers:
@@ -67,7 +71,7 @@ class Module(ModuleBase):
                         title=f"Your screen driver is old: {driver['name']}",
                         description=(
                             f"The software that controls your screen ({driver['name']}) "
-                            f"is from {driver['driver_date']} (version {driver['driver_version']}). "
+                            f"is dated {driver['driver_date']} (version {driver['driver_version']}). "
                             "Old drivers can cause flickering or slow performance, but "
                             "they are usually not a security risk. This is a routine "
                             "maintenance item.\n\n"
@@ -75,7 +79,7 @@ class Module(ModuleBase):
                             "updates, or visit your computer manufacturer's website for "
                             "a newer driver."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "outdated_driver",
@@ -88,22 +92,23 @@ class Module(ModuleBase):
 
         # Check for high DPI scaling
         dpi_info = self._get_dpi_scaling()
-        if dpi_info and dpi_info.get("dpi_level") and dpi_info["dpi_level"] > 120:
+        if dpi_info and dpi_info.get("scale_percent") and dpi_info["scale_percent"] > 125:
             findings.append(
                 Finding(
-                    title=f"Your screen is zoomed in a lot ({dpi_info['dpi_level']}%)",
+                    title=f"Your screen scaling is set to {dpi_info['scale_percent']}%",
                     description=(
-                        f"Your display is set to {dpi_info['dpi_level']}% scaling. This "
+                        f"Your display is set to {dpi_info['scale_percent']}% scaling. This "
                         "is normal for high-resolution screens, but it can make some "
                         "older apps look blurry.\n\n"
                         "What to do: If apps look fuzzy, open Settings > System > Display "
                         "and lower the 'Scale' slider."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "high_dpi_scaling",
-                        "dpi_level": dpi_info["dpi_level"],
+                        "dpi_level": dpi_info["scale_percent"],
+                        "dpi": dpi_info["dpi_level"],
                     },
                 )
             )
@@ -115,16 +120,17 @@ class Module(ModuleBase):
                 for d in displays
                 if d.get("resolution")
             ]
-            resolution_summary = ", ".join(resolution_list) if resolution_list else "Unknown"
+            resolution_summary = (
+                ", ".join(resolution_list) if resolution_list else "not reported by Windows"
+            )
 
             findings.append(
                 Finding(
                     title="Display configuration",
                     description=(
                         f"Display adapters: {len(displays)}. "
-                        f"Connected monitors: {monitor_count if monitor_count else 'Unknown'}. "
-                        f"Resolution(s): {resolution_summary}. "
-                        "All display adapters and monitors are detected and configured."
+                        + (f"Monitors Windows lists: {monitor_count}. " if monitor_count else "")
+                        + f"Resolution(s): {resolution_summary}."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -218,62 +224,91 @@ class Module(ModuleBase):
     def _get_display_info(self) -> Optional[dict]:
         """Get display information from PowerShell Get-CimInstance."""
         try:
-            # PowerShell command to get video controller information
             ps_cmd = (
                 "Get-CimInstance Win32_VideoController | "
                 "Select-Object Name, VideoModeDescription, CurrentHorizontalResolution, "
-                "CurrentVerticalResolution, CurrentRefreshRate, DriverVersion, DriverDate, AdapterRAM | "
-                "ConvertTo-Json"
+                "CurrentVerticalResolution, CurrentRefreshRate, DriverVersion, "
+                "@{N='DriverDate';E={if ($_.DriverDate) { $_.DriverDate.ToString('yyyy-MM-dd') }}}, "
+                "AdapterRAM | ConvertTo-Json"
             )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
+            if result.returncode != 0 or not result.stdout.strip():
                 return None
-
             return _parse_display_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
 
     def _get_monitor_count(self) -> Optional[int]:
-        """Get count of connected monitors."""
+        """Number of monitors Windows lists (Win32_DesktopMonitor), or None."""
         try:
-            ps_cmd = "Get-CimInstance Win32_DesktopMonitor | Measure-Object | Select-Object Count"
+            ps_cmd = "@(Get-CimInstance Win32_DesktopMonitor).Count"
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
-
             return _parse_monitor_count(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
 
     def _get_dpi_scaling(self) -> Optional[dict]:
-        """Get display DPI scaling from registry."""
+        """Get display DPI scaling from registry (HKCU LogPixels; 96 = 100%)."""
         try:
-            ps_cmd = 'reg query "HKCU\\Control Panel\\Desktop" /v LogPixels'
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["reg", "query", "HKCU\\Control Panel\\Desktop", "/v", "LogPixels"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
-
             return _parse_dpi_scaling(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
 
 
-def _parse_display_info(json_output: str) -> dict:
+def _is_inbox_adapter(name: str) -> bool:
+    """Windows' own generic adapters carry old driver dates by design."""
+    n = name.lower()
+    return n.startswith("microsoft") or "remote" in n or "virtual" in n
+
+
+def _parse_driver_date(value) -> Optional[datetime]:
+    """Understand the date shapes PowerShell/WMI emit.
+
+    ``2023-11-01``, WMI ``20231101000000.000000+000``, and Windows PowerShell 5.1's
+    ConvertTo-Json form ``/Date(1698796800000)/``.
+    """
+    if not value:
+        return None
+    text = str(value)
+    m = re.search(r"Date\((-?\d+)", text)
+    if m:
+        try:
+            return datetime(1970, 1, 1) + timedelta(milliseconds=int(m.group(1)))
+        except (OverflowError, OSError, ValueError):
+            return None
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", text) or re.match(r"(\d{4})(\d{2})(\d{2})", text)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_display_info(json_output: str) -> Optional[dict]:
     """Parse PowerShell JSON output from Get-CimInstance Win32_VideoController."""
     info = {"displays": []}
 
@@ -287,8 +322,8 @@ def _parse_display_info(json_output: str) -> dict:
             data = [data]
 
         for display in data:
-            name = display.get("Name", "Unknown")
-            driver_version = display.get("DriverVersion", "Unknown")
+            name = display.get("Name") or "an unnamed display adapter"
+            driver_version = display.get("DriverVersion") or "not reported"
             driver_date = display.get("DriverDate", None)
             adapter_ram = display.get("AdapterRAM", 0)
 
@@ -302,23 +337,12 @@ def _parse_display_info(json_output: str) -> dict:
                 if refresh_rate:
                     resolution += f" @ {refresh_rate}Hz"
             else:
-                resolution = "Unknown"
+                resolution = ""
 
-            # Check if driver is outdated (> 2 years old)
-            is_outdated = False
-            if driver_date:
-                try:
-                    # PowerShell returns date as a string like "20210315000000.000000+000"
-                    date_str = str(driver_date)
-                    if len(date_str) >= 8:
-                        year = int(date_str[:4])
-                        month = int(date_str[4:6])
-                        day = int(date_str[6:8])
-                        driver_dt = datetime(year, month, day)
-                        cutoff_date = datetime.now() - timedelta(days=730)  # 2 years
-                        is_outdated = driver_dt < cutoff_date
-                except (ValueError, TypeError):
-                    is_outdated = False
+            # Outdated = more than 2 years old
+            driver_dt = _parse_driver_date(driver_date)
+            is_outdated = bool(driver_dt) and driver_dt < datetime.now() - timedelta(days=730)
+            driver_date = driver_dt.date().isoformat() if driver_dt else None
 
             info["displays"].append(
                 {
@@ -332,22 +356,16 @@ def _parse_display_info(json_output: str) -> dict:
             )
 
         return info
-    except (json.JSONDecodeError, ValueError, KeyError):
-        return info
+    except (json.JSONDecodeError, ValueError, KeyError, AttributeError, TypeError):
+        return None
 
 
-def _parse_monitor_count(output: str) -> int:
-    """Extract monitor count from PowerShell Measure-Object output."""
-    try:
-        for line in output.split("\n"):
-            if "count" in line.lower():
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-        return 0
-    except (ValueError, IndexError):
-        return 0
+def _parse_monitor_count(output: str) -> Optional[int]:
+    """Read the count (a bare integer line, or ``Count / ----- / N``); None if absent."""
+    for line in (output or "").splitlines():
+        if line.strip().isdigit():
+            return int(line.strip())
+    return None
 
 
 def _parse_dpi_scaling(output: str) -> Optional[dict]:
@@ -360,7 +378,13 @@ def _parse_dpi_scaling(output: str) -> Optional[dict]:
                 for i, part in enumerate(parts):
                     if "0x" in part.lower():
                         hex_value = int(part, 16)
-                        return {"dpi_level": hex_value}
+                        if hex_value <= 0:
+                            return None
+                        # LogPixels is dots per inch; 96 is 100% scaling.
+                        return {
+                            "dpi_level": hex_value,
+                            "scale_percent": round(hex_value * 100 / 96),
+                        }
         return None
     except (ValueError, IndexError):
         return None

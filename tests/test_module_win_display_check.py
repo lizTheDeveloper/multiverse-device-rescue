@@ -43,8 +43,8 @@ def _make_run_result(
 
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
-        # PowerShell commands
-        if "powershell" in cmd_str:
+        # PowerShell commands and the direct `reg query`
+        if "powershell" in cmd_str or cmd_str.startswith("reg query"):
             # Get-CimInstance Win32_VideoController
             if "Win32_VideoController" in cmd_str:
                 if display_fail:
@@ -68,8 +68,9 @@ def _make_run_result(
                     ]
                     result.stdout = json.dumps(default_display)
             # Get-CimInstance Win32_DesktopMonitor
-            elif "Win32_DesktopMonitor" in cmd_str and "Measure-Object" in cmd_str:
-                result.stdout = f"Count             : {monitor_count}\n"
+            elif "Win32_DesktopMonitor" in cmd_str:
+                # `@(...).Count` prints a bare integer
+                result.stdout = f"{monitor_count}\r\n"
             # reg query for LogPixels
             elif "reg query" in cmd_str and "LogPixels" in cmd_str:
                 if dpi_level:
@@ -138,7 +139,7 @@ def test_win_display_check_outdated_driver():
     assert result.has_issues
     assert any(f.data.get("check") == "outdated_driver" for f in result.findings)
     outdated = [f for f in result.findings if f.data.get("check") == "outdated_driver"]
-    assert outdated[0].severity == Severity.WARNING
+    assert outdated[0].severity == Severity.INFO
 
 
 def test_win_display_check_high_dpi_scaling():
@@ -163,7 +164,8 @@ def test_win_display_check_high_dpi_scaling():
     assert result.has_issues
     assert any(f.data.get("check") == "high_dpi_scaling" for f in result.findings)
     dpi_finding = [f for f in result.findings if f.data.get("check") == "high_dpi_scaling"]
-    assert dpi_finding[0].severity == Severity.WARNING
+    assert dpi_finding[0].severity == Severity.INFO  # 150% is a normal laptop default
+    assert dpi_finding[0].data["dpi_level"] == 150  # LogPixels 144 / 96
 
 
 def test_win_display_check_multiple_monitors():
@@ -218,10 +220,10 @@ def test_win_display_check_display_query_fails():
     fake_run = _make_run_result(display_fail=True)
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
-    assert result.has_issues
     assert any(f.data.get("check") == "display_info_failed" for f in result.findings)
     failed = [f for f in result.findings if f.data.get("check") == "display_info_failed"]
-    assert failed[0].severity == Severity.WARNING
+    assert failed[0].severity == Severity.INFO
+    assert failed[0].code == "integrity.win_display_check.couldnt_check"
 
 
 def test_win_display_check_fix_outdated_driver():
@@ -344,3 +346,52 @@ def test_win_display_check_multiple_displays_and_outdated():
     outdated = [f for f in result.findings if f.data.get("check") == "outdated_driver"]
     assert len(outdated) == 1  # Only Intel driver is outdated
     assert "Intel HD Graphics 630" in outdated[0].data.get("adapter_name")
+
+
+def _one(name, date):
+    return [{
+        "Name": name, "VideoModeDescription": "x", "CurrentHorizontalResolution": 1920,
+        "CurrentVerticalResolution": 1080, "CurrentRefreshRate": 60,
+        "DriverVersion": "1.0", "DriverDate": date, "AdapterRAM": 1,
+    }]
+
+
+def test_ps51_json_date_is_understood():
+    """Windows PowerShell 5.1 ConvertTo-Json writes DateTime as /Date(ms)/ (2020-03-15)."""
+    mod = _get_module()
+    fake_run = _make_run_result(displays=_one("Intel HD Graphics 620", "/Date(1584230400000)/"), monitor_count=1)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "outdated_driver" for f in result.findings)
+
+
+def test_monitor_count_is_read_from_bare_integer():
+    mod = _get_module()
+    fake_run = _make_run_result(displays=_one("NVIDIA GeForce RTX 3070", "2025-11-01"), monitor_count=3)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    cfg = [f for f in result.findings if f.data.get("check") == "display_config"][0]
+    assert cfg.data["monitor_count"] == 3
+
+
+def test_windows_inbox_display_adapter_is_not_outdated():
+    mod = _get_module()
+    fake_run = _make_run_result(displays=_one("Microsoft Basic Display Adapter", "2006-06-21"), monitor_count=1)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "outdated_driver" for f in result.findings)
+
+
+def test_garbled_display_output_is_not_clean():
+    mod = _get_module()
+    fake_run = _make_run_result()
+
+    def run(cmd, **kw):
+        r = fake_run(cmd, **kw)
+        if "Win32_VideoController" in " ".join(cmd):
+            r.stdout = "not json at all"
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert any(f.code == "integrity.win_display_check.couldnt_check" for f in result.findings)
