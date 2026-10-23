@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from pathlib import Path
@@ -52,12 +53,19 @@ class Module(ModuleBase):
         seven_days_ago = now - (DAYS_TO_CHECK * 24 * 60 * 60)
 
         crashes_by_app = defaultdict(list)
+        launch_failures = defaultdict(list)
         total_recent_crashes = 0
 
         for crash_file in crash_files:
             mtime = os.path.getmtime(crash_file)
             if mtime >= seven_days_ago:
                 app_name = self._parse_app_name(crash_file)
+                # A program that macOS stopped at launch because a library it
+                # needs is gone (often right after an upgrade) never ran, so it
+                # did not crash.
+                if self._is_launch_failure(crash_file):
+                    launch_failures[app_name].append(crash_file)
+                    continue
                 crashes_by_app[app_name].append(crash_file)
                 total_recent_crashes += 1
 
@@ -97,6 +105,32 @@ class Module(ModuleBase):
                         "app_name": app_name,
                         "crash_count": crash_count,
                         "most_recent_date": most_recent_date,
+                    },
+                )
+            )
+
+        for app_name, files in sorted(
+            launch_failures.items(), key=lambda x: len(x[1]), reverse=True
+        ):
+            findings.append(
+                Finding(
+                    title=f"{app_name} could not start {len(files)} times in the last 7 days",
+                    description=(
+                        f"Your Mac recorded {len(files)} times in the past week when "
+                        f"{app_name} was stopped as it started, because a library it "
+                        "needs was missing. That is not a crash of the app itself. It "
+                        "usually happens when the app and the tools it depends on get "
+                        "out of step, for example in the middle of an update.\n\n"
+                        "What to do: If the app works now, nothing. If it does not, "
+                        "reinstall or update it (with the same tool you installed it "
+                        "with, such as Homebrew)."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "check": "launch_failures",
+                        "app_name": app_name,
+                        "count": len(files),
                     },
                 )
             )
@@ -179,6 +213,21 @@ class Module(ModuleBase):
     def _reports_dir(self) -> Path:
         """Return the path to DiagnosticReports directory. Can be patched in tests."""
         return Path.home() / "Library" / "Logs" / "DiagnosticReports"
+
+    @staticmethod
+    def _is_launch_failure(crash_file: Path) -> bool:
+        """True for a .ips report whose body says the dynamic linker stopped the
+        program at launch (termination namespace DYLD, e.g. "Library missing")."""
+        if Path(crash_file).suffix != ".ips":
+            return False
+        try:
+            with open(crash_file, "r", errors="replace") as f:
+                f.readline()  # one-line JSON header
+                body = json.loads(f.read(512 * 1024))
+        except (OSError, ValueError):
+            return False
+        termination = body.get("termination") if isinstance(body, dict) else None
+        return isinstance(termination, dict) and termination.get("namespace") == "DYLD"
 
     def _parse_app_name(self, crash_file: Path) -> str:
         """Parse application name from crash filename.
