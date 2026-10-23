@@ -24,33 +24,26 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "20s"
 
+    emits_codes = ["integrity.win_startup_repair.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Check boot configuration
         boot_config = self._get_boot_config()
         if not boot_config:
-            findings.append(
-                Finding(
-                    title="We could not check your Windows startup settings",
-                    description=(
-                        "We tried to read your computer's startup instructions (called "
-                        "the boot configuration) but the tool needed to do that didn't "
-                        "work. This means we can't confirm if your startup settings are "
-                        "normal.\n\n"
-                        "What to do: Nothing right now. If you are worried, try running "
-                        "the checkup again. If it fails again, you can ignore it for now."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "boot_config_failed"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows' boot settings could not be read (bcdedit needs "
+                    "administrator rights), so nothing was checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Check if recovery sequence is available
-        recovery_status = boot_config.get("recovery_enabled", False)
-        if not recovery_status:
+        recovery_status = boot_config.get("recovery_enabled")
+        if recovery_status is False:
             findings.append(
                 Finding(
                     title="Windows recovery mode is turned off",
@@ -74,14 +67,13 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=(
-                        f"Unusual items found in your startup list ({len(unusual_entries)})"
+                        f"Risky switches are on in your startup settings ({len(unusual_entries)})"
                     ),
                     description=(
-                        f"We found {len(unusual_entries)} entries in your startup settings "
-                        f"that look unusual: {', '.join(unusual_entries[:3])}{'...' if len(unusual_entries) > 3 else ''}. "
-                        "These are instructions your computer follows when it turns on. "
-                        "Sometimes these appear due to software updates or errors, but "
-                        "they can also be signs that someone changed your settings. This "
+                        f"Your startup settings have {len(unusual_entries)} switch(es) that "
+                        f"loosen Windows' protections: {'; '.join(unusual_entries[:3])}{'...' if len(unusual_entries) > 3 else ''}. "
+                        "Developers and repair tools sometimes turn these on, and they "
+                        "can also be signs that someone changed your settings. This "
                         "is not a confirmed hack, but it is worth a closer look.\n\n"
                         "What to do: Check if you recently installed new software. If "
                         "you don't recognize these items, take a screenshot for a tech "
@@ -98,22 +90,36 @@ class Module(ModuleBase):
 
         # Check boot performance diagnostics
         boot_degradation = self._get_boot_degradation()
-        if boot_degradation:
+        if boot_degradation is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read the start-up performance log",
+                    description=(
+                        "The Windows start-up performance log could not be read, so slow "
+                        "starts were not checked. That is not the same as none."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_startup_repair.couldnt_check",
+                    data={"check": "boot_degradation_unreadable"},
+                )
+            )
+        elif boot_degradation["event_count"] > 0:
             findings.append(
                 Finding(
                     title=(
-                        f"Your computer is taking longer to start up ({boot_degradation['event_count']} "
-                        "events)"
+                        f"Windows logged {boot_degradation['event_count']} slow-start "
+                        "entries in the last 30 days"
                     ),
                     description=(
-                        f"We noticed {boot_degradation['event_count']} instances where "
-                        "your computer started up slower than usual. This often happens "
-                        "when a program or driver is taking too long to load.\n\n"
+                        f"Windows' own start-up log recorded {boot_degradation['event_count']} "
+                        "entries in the last 30 days where an app, service or driver made "
+                        "start-up slower than usual. A few are normal.\n\n"
                         "What to do: Open the Task Manager (press Ctrl+Shift+Esc) and "
                         "open Startup apps to see which apps are slowing you "
                         "down."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "boot_degradation",
@@ -143,16 +149,18 @@ class Module(ModuleBase):
 
         # Add informational finding about boot status
         if not findings or all(f.severity != Severity.CRITICAL for f in findings):
-            boot_timeout = boot_config.get("boot_timeout", "unknown")
-            boot_device = boot_config.get("boot_device", "unknown")
+            boot_timeout = boot_config.get("boot_timeout")
+            boot_device = boot_config.get("boot_device")
+            recovery_text = {True: "enabled", False: "disabled", None: "not reported"}[recovery_status]
             findings.append(
                 Finding(
                     title="Your boot settings",
                     description=(
-                        f"Boot configuration: {boot_entries} entries, "
-                        f"timeout={boot_timeout}s, "
-                        f"recovery={'enabled' if recovery_status else 'disabled'}, "
-                        f"device={boot_device}."
+                        f"Boot configuration: {boot_entries} operating system entr"
+                        f"{'y' if boot_entries == 1 else 'ies'}, "
+                        f"menu timeout {boot_timeout + 's' if boot_timeout is not None else 'not reported'}, "
+                        f"recovery {recovery_text}, "
+                        f"boot device {boot_device if boot_device else 'not reported'}."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -278,167 +286,128 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_boot_config(self) -> Optional[dict]:
-        """Get boot configuration from bcdedit."""
+    def _run(self, cmd, timeout=30):
         try:
-            config = {
-                "recovery_enabled": False,
-                "boot_entry_count": 0,
-                "boot_timeout": "unknown",
-                "boot_device": "unknown",
-                "unusual_entries": [],
-            }
-
-            # Get current boot configuration
-            result = subprocess.run(
-                ["bcdedit", "/enum", "{current}"],
+            return subprocess.run(
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            # Parse current boot config
-            current_config = _parse_bcdedit_output(result.stdout)
-            if "device" in current_config:
-                config["boot_device"] = current_config["device"]
-            if "timeout" in current_config:
-                config["boot_timeout"] = current_config["timeout"]
-
-            # Check recovery sequence
-            result = subprocess.run(
-                ["bcdedit", "/enum", "{recoverysequence}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                config["recovery_enabled"] = True
-
-            # Get boot manager timeout
-            result = subprocess.run(
-                ["bcdedit", "/enum", "{bootmgr}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                bootmgr_config = _parse_bcdedit_output(result.stdout)
-                if "timeout" in bootmgr_config:
-                    config["boot_timeout"] = bootmgr_config["timeout"]
-
-            # Count boot entries
-            result = subprocess.run(
-                ["bcdedit", "/enum"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                boot_entries = _count_boot_entries(result.stdout)
-                config["boot_entry_count"] = boot_entries
-
-                # Check for unusual entries
-                unusual = _find_unusual_entries(result.stdout)
-                if unusual:
-                    config["unusual_entries"] = unusual
-
-            return config
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+
+    def _get_boot_config(self) -> Optional[dict]:
+        """Get boot configuration from bcdedit (needs administrator rights)."""
+        config = {
+            "recovery_enabled": None,
+            "boot_entry_count": 0,
+            "boot_timeout": None,
+            "boot_device": None,
+            "unusual_entries": [],
+        }
+
+        result = self._run(["bcdedit", "/enum", "{current}"])
+        if result is None or result.returncode != 0 or not result.stdout.strip():
+            return None
+        current_text = result.stdout
+        current = _parse_bcdedit_output(current_text)
+        config["boot_device"] = current.get("device")
+        # `recoveryenabled Yes` / `No` is listed for the running Windows entry
+        recovery = current.get("recoveryenabled")
+        if recovery is not None:
+            config["recovery_enabled"] = recovery.lower() == "yes"
+
+        result = self._run(["bcdedit", "/enum", "{bootmgr}"])
+        if result is not None and result.returncode == 0:
+            timeout = _parse_bcdedit_output(result.stdout).get("timeout")
+            if timeout is not None and timeout.isdigit():
+                config["boot_timeout"] = timeout
+
+        all_text = ""
+        result = self._run(["bcdedit", "/enum"])
+        if result is not None and result.returncode == 0:
+            all_text = result.stdout
+            config["boot_entry_count"] = _count_boot_entries(all_text)
+        config["unusual_entries"] = _find_unusual_entries(current_text + "\n" + all_text)
+        return config
 
     def _get_boot_degradation(self) -> Optional[dict]:
-        """Check for boot performance degradation events."""
-        try:
-            # PowerShell command to get boot performance diagnostics
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; "
-                "ID=100} -MaxEvents 5 -ErrorAction SilentlyContinue | Measure-Object | Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
+        """Count start-up degradation events logged in the last 30 days (None if unreadable).
 
-            # Parse output to extract count
-            event_count = _parse_event_count(result.stdout)
-            if event_count and event_count > 0:
-                return {"event_count": event_count}
+        Microsoft-Windows-Diagnostics-Performance event 100 is logged at every
+        boot; 101-110 are the "this app / driver / service slowed start-up"
+        records, so only those are counted.
+        """
+        ps_cmd = (
+            "try { "
+            "$e = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; "
+            "Id=101,102,103,106,109,110; StartTime=(Get-Date).AddDays(-30)} -ErrorAction Stop); $e.Count "
+            "} catch { "
+            "if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { exit 1 } "
+            "}"
+        )
+        result = self._run(["powershell", "-NoProfile", "-Command", ps_cmd], 120)
+        if result is None or result.returncode != 0 or not result.stdout.strip().isdigit():
             return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        return {"event_count": int(result.stdout.strip())}
+
+
+_SECTION_TITLES = (
+    "windows boot manager", "windows boot loader", "firmware boot manager",
+    "windows legacy os loader", "resume from hibernate", "windows memory tester",
+    "real-mode boot sector",
+)
 
 
 def _parse_bcdedit_output(output: str) -> dict:
-    """Parse bcdedit output to extract key-value pairs."""
+    """First value of each `key<spaces>value` line, keys lower-cased (first section wins)."""
     config = {}
-    for line in output.split("\n"):
-        line = line.strip()
-        if not line:
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or set(line) == {"-"} or line.lower() in _SECTION_TITLES:
             continue
-        # Look for lines with format "key    value"
-        if "device" in line.lower():
-            parts = line.split(None, 1)
-            if len(parts) > 1:
-                config["device"] = parts[1]
-        elif "timeout" in line.lower():
-            parts = line.split()
-            for i, part in enumerate(parts):
-                if part.isdigit():
-                    config["timeout"] = part
-                    break
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() not in config:
+            config[parts[0].lower()] = parts[1].strip()
     return config
 
 
 def _count_boot_entries(bcdedit_output: str) -> int:
-    """Count number of boot entries in bcdedit output."""
-    count = 0
-    for line in bcdedit_output.split("\n"):
-        line = line.strip()
-        # Look for Windows Boot Loader entries
-        if line.startswith("identifier") or "Windows Boot Loader" in line:
-            count += 1
-    return count
+    """Number of operating systems in the boot menu (Windows Boot Loader sections)."""
+    return sum(
+        1 for line in bcdedit_output.splitlines()
+        if line.strip().lower() in ("windows boot loader", "windows legacy os loader")
+    )
 
 
 def _find_unusual_entries(bcdedit_output: str) -> list:
-    """Find unusual or suspicious entries in boot configuration."""
+    """Switches that weaken boot protections, from `key<spaces>value` lines.
+
+    Ordinary lines such as `recoverysequence {guid}`, `recoveryenabled Yes` or
+    `description Windows 11` are not flagged.
+    """
     unusual = []
-    # Look for entries with suspicious or unusual names
-    suspicious_keywords = [
-        "debug",
-        "safeboot",
-        "custom",
-        "backup",
-        "recovery",
-    ]
-    lines = bcdedit_output.split("\n")
-    for line in lines:
-        lower_line = line.lower()
-        for keyword in suspicious_keywords:
-            if keyword in lower_line and "identifier" not in lower_line:
-                # Avoid duplicate entries
-                entry = line.strip()
-                if entry and entry not in unusual:
-                    unusual.append(entry[:60])  # Truncate for readability
-                break
+    for raw in bcdedit_output.splitlines():
+        parts = raw.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, value = parts[0].lower(), parts[1].strip()
+        on = value.lower() in ("yes", "on", "true")
+        msg = None
+        if key == "testsigning" and on:
+            msg = "testsigning Yes (accepts unsigned drivers)"
+        elif key == "nointegritychecks" and on:
+            msg = "nointegritychecks Yes (driver signature checks off)"
+        elif key == "debug" and on:
+            msg = "debug Yes (kernel debugging on)"
+        elif key == "bootstatuspolicy" and value.lower() == "ignoreallfailures":
+            msg = "bootstatuspolicy IgnoreAllFailures (automatic repair off)"
+        elif key == "safeboot":
+            msg = f"safeboot {value} (starts in Safe Mode)"
+        elif key == "loadoptions" and "disable_integrity_checks" in value.lower():
+            msg = "loadoptions DISABLE_INTEGRITY_CHECKS"
+        if msg and msg not in unusual:
+            unusual.append(msg)
     return unusual
-
-
-def _parse_event_count(output: str) -> int:
-    """Extract count from PowerShell Measure-Object output."""
-    try:
-        for line in output.split("\n"):
-            if "count" in line.lower():
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-        return 0
-    except (ValueError, IndexError):
-        return 0

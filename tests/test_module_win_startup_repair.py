@@ -11,8 +11,8 @@ from rescue.registry import discover_modules
 def _make_profile():
     return SystemProfile(
         platform=Platform.WIN32,
-        os_name="Windows 10",
-        os_version="10.0.19045",
+        os_name="Windows 11",
+        os_version="10.0.22621",
         architecture="AMD64",
         cpu_model="Intel(R) Core(TM) i7-9700K",
         cpu_cores=8,
@@ -26,107 +26,73 @@ def _get_module():
     return next(m for m in modules if m.name == "win_startup_repair")
 
 
-def _make_run_result(
-    boot_config=None,
-    recovery_sequence=None,
-    boot_manager=None,
-    boot_degradation=None,
-    expect_clean=False,
-):
-    """Create a fake subprocess.run that returns appropriate boot config results."""
+# Real `bcdedit /enum` (single-OS Windows 11); note the ordinary `recovery...` and `description` lines
+BCD_BOOTMGR = """Windows Boot Manager
+--------------------
+identifier              {bootmgr}
+device                  partition=\\Device\\HarddiskVolume1
+path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi
+description             Windows Boot Manager
+default                 {current}
+displayorder            {current}
+timeout                 30
+"""
+BCD_LOADER = """Windows Boot Loader
+-------------------
+identifier              {current}
+device                  partition=C:
+path                    \\WINDOWS\\system32\\winload.efi
+description             Windows 11
+locale                  en-US
+inherit                 {bootloadersettings}
+recoverysequence        {66666666-7777-8888-9999-000000000000}
+recoveryenabled         Yes
+allowedinmemorysettings 0x15000075
+osdevice                partition=C:
+systemroot              \\WINDOWS
+nx                      OptIn
+bootmenupolicy          Standard
+"""
+BCD_ENUM = BCD_BOOTMGR + "\n" + BCD_LOADER
+BCD_RECOVERY_OFF = BCD_LOADER.replace("recoveryenabled         Yes", "recoveryenabled         No")
+BCD_TESTSIGNING = BCD_LOADER + "testsigning             Yes\n"
 
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
 
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # bcdedit /enum {current}
-        if "bcdedit" in cmd_str and "{current}" in cmd_str:
-            if boot_config:
-                result.stdout = boot_config
-            elif expect_clean:
-                result.stdout = (
-                    "Windows Boot Loader\n"
-                    "identifier              {default}\n"
-                    "device                  partition=C:\n"
-                    "timeout                 30\n"
-                )
+def _fake_run(current=BCD_LOADER, enum=BCD_ENUM, bootmgr=BCD_BOOTMGR, events="0\n", events_rc=0, bcd_rc=0):
+    def fake(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "bcdedit":
+            r.returncode = bcd_rc
+            if bcd_rc:
+                r.stderr = "Access is denied."
+            elif "{current}" in cmd_str:
+                r.stdout = current
+            elif "{bootmgr}" in cmd_str:
+                r.stdout = bootmgr
             else:
-                result.stdout = (
-                    "Windows Boot Loader\n"
-                    "identifier              {default}\n"
-                    "device                  partition=C:\n"
-                    "timeout                 30\n"
-                )
-
-        # bcdedit /enum {recoverysequence}
-        elif "bcdedit" in cmd_str and "{recoverysequence}" in cmd_str:
-            if recovery_sequence is not None:
-                result.stdout = recovery_sequence
-                result.returncode = 0 if recovery_sequence else 1
-            elif not expect_clean:
-                result.returncode = 1
-                result.stderr = "No such entry"
-            else:
-                result.stdout = (
-                    "Windows Recovery Environment\n"
-                    "identifier              {recovery}\n"
-                )
-
-        # bcdedit /enum {bootmgr}
-        elif "bcdedit" in cmd_str and "{bootmgr}" in cmd_str:
-            if boot_manager:
-                result.stdout = boot_manager
-            elif expect_clean:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n"
-                    "timeout                 30\n"
-                )
-            else:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n"
-                    "timeout                 30\n"
-                )
-
-        # bcdedit /enum (all entries)
-        elif "bcdedit" in cmd_str and "/enum" in cmd_str:
-            if expect_clean:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n\n"
-                    "Windows Boot Loader\n"
-                    "identifier              {default}\n"
-                )
-            else:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n\n"
-                    "Windows Boot Loader\n"
-                    "identifier              {default}\n"
-                    "description             Windows 10\n"
-                    "device                  partition=C:\n"
-                )
-
-        # PowerShell Get-WinEvent for boot degradation
-        elif "powershell" in cmd_str and "Diagnostics-Performance" in cmd_str:
-            if boot_degradation is not None:
-                result.stdout = boot_degradation
-            elif expect_clean:
-                result.stdout = "Count : 0\n"
-            else:
-                result.stdout = "Count : 0\n"
-
-        return result
-
-    return fake_run
+                r.stdout = enum
+        elif cmd[0] == "powershell":
+            r.stdout, r.returncode = events, events_rc
+        else:
+            raise AssertionError(f"unexpected {cmd}")
+        return r
+    return fake
 
 
-def test_win_startup_repair_discovered():
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_startup_repair"
     assert mod.category == "integrity"
@@ -134,274 +100,93 @@ def test_win_startup_repair_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_startup_repair_clean_boot():
-    """Test when boot configuration is clean."""
+def test_clean_windows_11_has_no_warnings_and_no_unusual_items():
+    result = _check()
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+    assert "unusual_entries" not in _checks(result)
+    status = next(f for f in result.findings if f.data["check"] == "boot_status")
+    assert status.data["boot_entries"] == 1
+    assert status.data["boot_timeout"] == "30"
+    assert status.data["recovery_enabled"] is True
+
+
+def test_recoverysequence_lines_alone_are_not_suspicious():
+    # `recoverysequence {guid}` and `recoveryenabled Yes` used to match the keyword "recovery"
+    assert "unusual_entries" not in _checks(_check(enum=BCD_ENUM, current=BCD_LOADER))
+
+
+def test_recovery_disabled_comes_from_recoveryenabled_no():
+    result = _check(current=BCD_RECOVERY_OFF)
+    f = next(f for f in result.findings if f.data["check"] == "recovery_missing")
+    assert f.severity == Severity.WARNING
+
+
+def test_recovery_not_listed_is_not_called_disabled():
+    current = "\n".join(l for l in BCD_LOADER.splitlines() if "recovery" not in l)
+    result = _check(current=current)
+    assert "recovery_missing" not in _checks(result)
+    status = next(f for f in result.findings if f.data["check"] == "boot_status")
+    assert status.data["recovery_enabled"] is None
+    assert "not reported" in status.description
+
+
+def test_testsigning_is_flagged_as_an_unusual_switch():
+    result = _check(current=BCD_TESTSIGNING, enum=BCD_BOOTMGR + "\n" + BCD_TESTSIGNING)
+    f = next(f for f in result.findings if f.data["check"] == "unusual_entries")
+    assert f.severity == Severity.WARNING
+    assert f.data["entries"] == ["testsigning Yes (accepts unsigned drivers)"]
+
+
+def test_boot_entries_count_only_boot_loaders():
+    dual = BCD_ENUM + "\nWindows Boot Loader\n-------------------\nidentifier {x}\ndescription Windows 10\n"
+    result = _check(enum=dual)
+    f = next(f for f in result.findings if f.data["check"] == "multiple_boot_entries")
+    assert f.data["boot_entries"] == 2
+
+
+def test_degradation_counts_only_slow_start_events():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_run(events="4\n")(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        result = _get_module().check(_make_profile())
+    q = next(c for c in seen if "Diagnostics-Performance" in c)
+    assert "Id=101,102,103,106,109,110" in q and "Id=100" not in q
+    f = next(f for f in result.findings if f.data["check"] == "boot_degradation")
+    assert f.data["event_count"] == 4
+    assert f.severity == Severity.INFO
+
+
+def test_degradation_log_unreadable_is_couldnt_check():
+    result = _check(events="", events_rc=1)
+    f = next(f for f in result.findings if f.code == "integrity.win_startup_repair.couldnt_check")
+    assert f.severity == Severity.INFO
+    assert "boot_degradation" not in _checks(result)
+
+
+def test_bcdedit_denied_is_unsupported_not_clean():
+    result = _check(bcd_rc=1)
+    assert result.supported is False
+
+
+def test_subprocess_error_is_unsupported():
+    def boom(cmd, **kw):
+        raise OSError("x")
+
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert result.supported is False
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    fake_run = _make_run_result(expect_clean=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should have INFO finding about boot status
-    assert result.has_issues
-    assert any(f.data.get("check") == "boot_status" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-
-
-def test_win_startup_repair_recovery_missing():
-    """Test detection of missing recovery sequence."""
-    mod = _get_module()
-    fake_run = _make_run_result(recovery_sequence=None, expect_clean=False)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "recovery_missing" for f in result.findings)
-    recovery_finding = [f for f in result.findings if f.data.get("check") == "recovery_missing"]
-    assert recovery_finding[0].severity == Severity.WARNING
-
-
-def test_win_startup_repair_recovery_available():
-    """Test when recovery sequence is available."""
-    mod = _get_module()
-    recovery_output = (
-        "Windows Recovery Environment\n"
-        "identifier              {recovery}\n"
-        "device                  ramdisk=[boot]\\Recovery\\x.sys\n"
-    )
-    fake_run = _make_run_result(recovery_sequence=recovery_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should not have recovery_missing finding
-    assert not any(f.data.get("check") == "recovery_missing" for f in result.findings)
-
-
-def test_win_startup_repair_multiple_boot_entries():
-    """Test detection of multiple boot entries."""
-    mod = _get_module()
-
-    def custom_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        if "bcdedit" in cmd_str and "/enum" in cmd_str and "{" not in cmd_str:
-            # Return multiple boot entries
-            result.stdout = (
-                "Windows Boot Manager\n"
-                "identifier              {bootmgr}\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "description             Windows 10\n"
-                "device                  partition=C:\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {ubuntu}\n"
-                "description             Ubuntu 20.04\n"
-                "device                  partition=D:\n"
-            )
-        elif "bcdedit" in cmd_str and "{current}" in cmd_str:
-            result.stdout = (
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "device                  partition=C:\n"
-            )
-        elif "bcdedit" in cmd_str and "{recoverysequence}" in cmd_str:
-            result.returncode = 0
-            result.stdout = "Windows Recovery Environment\n"
-        elif "bcdedit" in cmd_str and "{bootmgr}" in cmd_str:
-            result.stdout = "Windows Boot Manager\n"
-        elif "powershell" in cmd_str:
-            result.stdout = "Count : 0\n"
-        else:
-            result.stdout = ""
-
-        return result
-
-    with patch("subprocess.run", side_effect=custom_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "multiple_boot_entries" for f in result.findings)
-    multi_boot = [f for f in result.findings if f.data.get("check") == "multiple_boot_entries"]
-    assert multi_boot[0].severity == Severity.INFO
-
-
-def test_win_startup_repair_boot_degradation():
-    """Test detection of boot degradation events."""
-    mod = _get_module()
-    fake_run = _make_run_result(boot_degradation="Count : 3\n")
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "boot_degradation" for f in result.findings)
-    degradation = [f for f in result.findings if f.data.get("check") == "boot_degradation"]
-    assert degradation[0].severity == Severity.WARNING
-    assert degradation[0].data.get("event_count") == 3
-
-
-def test_win_startup_repair_unusual_entries():
-    """Test detection of unusual boot entries."""
-    mod = _get_module()
-
-    def custom_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        if "bcdedit" in cmd_str and "/enum" in cmd_str and "{" not in cmd_str:
-            # Return boot config with unusual entries
-            result.stdout = (
-                "Windows Boot Manager\n"
-                "identifier              {bootmgr}\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "description             Windows 10\n"
-                "device                  partition=C:\n"
-                "debug                   Yes\n"
-                "debugtype               Serial\n"
-            )
-        elif "bcdedit" in cmd_str and "{current}" in cmd_str:
-            result.stdout = (
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "device                  partition=C:\n"
-            )
-        elif "bcdedit" in cmd_str and "{recoverysequence}" in cmd_str:
-            result.returncode = 0
-            result.stdout = "Windows Recovery Environment\n"
-        elif "bcdedit" in cmd_str and "{bootmgr}" in cmd_str:
-            result.stdout = "Windows Boot Manager\n"
-        elif "powershell" in cmd_str:
-            result.stdout = "Count : 0\n"
-        else:
-            result.stdout = ""
-
-        return result
-
-    with patch("subprocess.run", side_effect=custom_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "unusual_entries" for f in result.findings)
-    unusual = [f for f in result.findings if f.data.get("check") == "unusual_entries"]
-    assert unusual[0].severity == Severity.WARNING
-
-
-def test_win_startup_repair_boot_config_failed():
-    """Test when bcdedit command fails."""
-    mod = _get_module()
-
-    def error_run(cmd, **kwargs):
-        raise OSError("Command failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "boot_config_failed" for f in result.findings)
-    failed = [f for f in result.findings if f.data.get("check") == "boot_config_failed"]
-    assert failed[0].severity == Severity.WARNING
-
-
-def test_win_startup_repair_fix_recovery_missing():
-    """Test fix recommendation for missing recovery."""
-    mod = _get_module()
-    fake_run = _make_run_result(recovery_sequence=None, expect_clean=False)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("recovery" in a.title.lower() for a in fix.actions)
-
-
-def test_win_startup_repair_fix_boot_degradation():
-    """Test fix recommendation for boot degradation."""
-    mod = _get_module()
-    fake_run = _make_run_result(boot_degradation="Count : 5\n")
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    degradation_action = [a for a in fix.actions if "boot" in a.title.lower()]
-    assert len(degradation_action) > 0
-    assert degradation_action[0].success
-
-
-def test_win_startup_repair_fix_multiple_entries():
-    """Test fix recommendation for multiple boot entries."""
-    mod = _get_module()
-
-    def custom_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        if "bcdedit" in cmd_str and "/enum" in cmd_str and "{" not in cmd_str:
-            result.stdout = (
-                "Windows Boot Manager\n"
-                "identifier              {bootmgr}\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "description             Windows 10\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {ubuntu}\n"
-                "description             Ubuntu\n"
-            )
-        elif "bcdedit" in cmd_str:
-            result.stdout = "Windows Boot Manager\nidentifier {bootmgr}\n"
-        elif "powershell" in cmd_str:
-            result.stdout = "Count : 0\n"
-        else:
-            result.stdout = ""
-
-        return result
-
-    with patch("subprocess.run", side_effect=custom_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    multi_action = [a for a in fix.actions if "multiple" in a.title.lower()]
-    assert len(multi_action) > 0
-
-
-def test_win_startup_repair_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-
-    def custom_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        if "bcdedit" in cmd_str and "{recoverysequence}" in cmd_str:
-            result.returncode = 1
-            result.stderr = "No such entry"
-        elif "bcdedit" in cmd_str and "/enum" in cmd_str and "{" not in cmd_str:
-            result.stdout = (
-                "Windows Boot Manager\n"
-                "identifier              {bootmgr}\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {default}\n"
-                "debug                   Yes\n\n"
-                "Windows Boot Loader\n"
-                "identifier              {backup}\n"
-            )
-        elif "bcdedit" in cmd_str:
-            result.stdout = "Windows Boot Manager\nidentifier {bootmgr}\n"
-        elif "powershell" in cmd_str and "Diagnostics-Performance" in cmd_str:
-            result.stdout = "Count : 2\n"
-        else:
-            result.stdout = ""
-
-        return result
-
-    with patch("subprocess.run", side_effect=custom_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    checks = [f.data.get("check") for f in result.findings]
-    # Should have multiple issues
-    assert len(checks) > 1
-    # Should not be just the boot_status info
-    assert any(check != "boot_status" for check in checks)
+    for kw in ({}, {"current": BCD_RECOVERY_OFF}, {"events": "5\n"},
+               {"current": BCD_TESTSIGNING, "enum": BCD_TESTSIGNING}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check = mod.check(_make_profile())
+            fix = mod.fix(check, Mode.AUTO)
+        assert len(fix.actions) > 0
+        assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
