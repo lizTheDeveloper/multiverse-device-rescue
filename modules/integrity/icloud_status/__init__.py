@@ -1,5 +1,7 @@
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from rescue.models import (
@@ -54,37 +56,42 @@ class Module(ModuleBase):
             )
         )
 
-        # Check Desktop & Documents sync status
-        sync_enabled = self._is_desktop_documents_sync_enabled()
-        if sync_enabled:
+        # Check Desktop & Documents sync status (Finder's own settings)
+        desktop_on, documents_on = self._desktop_documents_sync()
+        if desktop_on or documents_on:
+            both = desktop_on and documents_on
+            what = "Desktop & Documents" if both else ("Desktop" if desktop_on else "Documents")
             findings.append(
                 Finding(
-                    title="Desktop & Documents sync is enabled",
-                    description="iCloud Desktop & Documents sync is currently enabled.",
+                    title=f"{what} sync is enabled",
+                    description=f"iCloud sync is turned on for your {what} folder(s).",
                     severity=Severity.INFO,
                     category=self.category,
-                    data={"check": "sync_enabled", "sync_enabled": True},
+                    data={"check": "sync_enabled", "sync_enabled": True,
+                          "desktop": desktop_on, "documents": documents_on},
                 )
             )
 
-            # Check for .icloud placeholder files which indicate incomplete sync
-            icloud_files = self._count_icloud_placeholder_files()
+            # Check for .icloud placeholder files (older macOS) which mean files
+            # are still online-only
+            icloud_files, complete = self._count_icloud_placeholder_files()
             if icloud_files > 0:
+                at_least = "" if complete else "at least "
                 findings.append(
                     Finding(
-                        title=f"Found {icloud_files} unfinished iCloud downloads",
+                        title=f"Found {at_least}{icloud_files} iCloud placeholder files",
                         description=(
-                            f"Your Mac has {icloud_files} files that are still downloading "
-                            "from iCloud. These are temporary placeholders, not errors. "
-                            "It usually means your Mac is busy syncing your Desktop and "
-                            "Documents folders.\n\n"
-                            "What to do: Nothing right now. If you need a specific file "
-                            "immediately, wait for the download to finish or check your "
-                            "internet connection."
+                            f"Your Mac has {at_least}{icloud_files} files that are stored in iCloud "
+                            "and not yet downloaded. These are placeholders, not errors. "
+                            "Your Mac keeps them online until you open them."
+                            + ("" if complete else " Counting stopped early, so there may be more.")
+                            + "\n\nWhat to do: Nothing. If you need a specific file "
+                            "immediately, open it and check your internet connection."
                         ),
-                        severity=Severity.WARNING if icloud_files > 20 else Severity.INFO,
+                        severity=Severity.INFO,
                         category=self.category,
-                        data={"check": "icloud_files", "count": icloud_files},
+                        data={"check": "icloud_files", "count": icloud_files,
+                              "complete": complete},
                     )
                 )
         else:
@@ -99,13 +106,17 @@ class Module(ModuleBase):
             )
 
         # Check iCloud Drive cache size
-        cache_size_bytes = self._get_icloud_cache_size()
+        cache_size_bytes, cache_complete = self._get_icloud_cache_size()
         if cache_size_bytes > 0:
             cache_size_gb = cache_size_bytes / (1024**3)
+            at_least = "" if cache_complete else "at least "
             findings.append(
                 Finding(
-                    title=f"Local iCloud cache: {cache_size_gb:.2f} GB",
-                    description=f"Total size of ~/Library/Mobile Documents/ (iCloud local cache): {cache_size_gb:.2f} GB.",
+                    title=f"Local iCloud cache: {at_least}{cache_size_gb:.2f} GB",
+                    description=(
+                        f"Size of ~/Library/Mobile Documents/ (iCloud local cache): {at_least}{cache_size_gb:.2f} GB."
+                        + ("" if cache_complete else " Counting stopped early, so the real size is larger.")
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "cache_size", "size_bytes": cache_size_bytes, "size_gb": cache_size_gb},
@@ -216,6 +227,8 @@ class Module(ModuleBase):
                 ["defaults", "read", "MobileMeAccounts", "Accounts"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             if result.returncode != 0:
                 return None
@@ -230,99 +243,51 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError):
             return None
 
-    def _is_desktop_documents_sync_enabled(self) -> bool:
-        """Check if Desktop & Documents sync is enabled."""
-        try:
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    "com.apple.iCloud.plist",
-                    "Enabled",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
+    def _desktop_documents_sync(self) -> tuple[bool, bool]:
+        """(Desktop synced, Documents synced) from Finder's FXICloudDrive* settings."""
+        def flag(key: str) -> bool:
+            try:
+                result = subprocess.run(
+                    ["defaults", "read", "com.apple.finder", key],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
                 return False
+            return result.returncode == 0 and result.stdout.strip() == "1"
 
-            # Check for various iCloud Drive sync keys
-            # Try alternate key names
-            try:
-                result2 = subprocess.run(
-                    [
-                        "defaults",
-                        "read",
-                        "~/Library/Preferences/com.apple.iCloud.plist",
-                        "ForceSyncEnabled",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    shell=False,
-                )
-            except Exception:
-                pass
+        return flag("FXICloudDriveDesktop"), flag("FXICloudDriveDocuments")
 
-            # Most reliable: check if the iCloudDriveEnabled key is set
-            try:
-                result3 = subprocess.run(
-                    [
-                        "defaults",
-                        "read",
-                        "com.apple.iCloud.plist",
-                        "iCloudDrive",
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-                if result3.returncode == 0:
-                    value = result3.stdout.strip()
-                    return value == "1"
-            except Exception:
-                pass
+    def _count_icloud_placeholder_files(self, budget_seconds: float = 8.0) -> tuple[int, bool]:
+        """Count .icloud placeholder files in Desktop and Documents.
 
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    def _count_icloud_placeholder_files(self) -> int:
-        """Count .icloud placeholder files in Desktop and Documents."""
+        Returns (count, complete); complete is False if the time budget ran out.
+        """
         count = 0
-        try:
-            home = Path.home()
-            # Check both Desktop and Documents
-            for folder in ["Desktop", "Documents"]:
-                folder_path = home / folder
-                if folder_path.exists() and folder_path.is_dir():
-                    # Find all .icloud files
-                    count += len(list(folder_path.glob("**/*.icloud")))
-        except Exception:
-            pass
+        deadline = time.monotonic() + budget_seconds
+        home = Path.home()
+        for folder in ("Desktop", "Documents"):
+            for _root, _dirs, files in os.walk(home / folder, followlinks=False):
+                count += sum(1 for f in files if f.endswith(".icloud"))
+                if time.monotonic() > deadline:
+                    return count, False
+        return count, True
 
-        return count
-
-    def _get_icloud_cache_size(self) -> int:
-        """Get the size of ~/Library/Mobile Documents/ directory."""
-        try:
-            cache_path = Path.home() / "Library" / "Mobile Documents"
-            if cache_path.exists() and cache_path.is_dir():
-                return self._get_dir_size(cache_path)
-        except Exception:
-            pass
-
-        return 0
-
-    def _get_dir_size(self, path: Path) -> int:
-        """Recursively calculate directory size in bytes."""
+    def _get_icloud_cache_size(self, budget_seconds: float = 10.0) -> tuple[int, bool]:
+        """Size of ~/Library/Mobile Documents/ in bytes, and whether the count finished."""
+        deadline = time.monotonic() + budget_seconds
         total = 0
-        try:
-            for entry in path.rglob("*"):
+        base = Path.home() / "Library" / "Mobile Documents"
+        for root, _dirs, files in os.walk(base, followlinks=False):
+            for name in files:
+                entry = Path(root) / name
                 if is_file_nofollow(entry):
                     try:
                         total += entry.stat().st_size
                     except (OSError, ValueError):
                         pass
-        except Exception:
-            pass
-
-        return total
+            if time.monotonic() > deadline:
+                return total, False
+        return total, True
