@@ -10,6 +10,10 @@ from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
 from rescue.registry import discover_modules
 
 
+def _on_disk(p):
+    return os.stat(p).st_blocks * 512
+
+
 def _make_profile():
     return SystemProfile(
         platform=Platform.DARWIN,
@@ -71,7 +75,7 @@ class TestStorageCleanupOldDownloads:
         old_downloads = next((f for f in result.findings if f.data.get("type") == "old_downloads"), None)
         assert old_downloads is not None
         assert old_downloads.data["file_count"] == 1
-        assert old_downloads.data["size_bytes"] == 4
+        assert old_downloads.data["size_bytes"] == _on_disk(old_file)
 
     def test_old_downloads_recent_file_ignored(self, tmp_path):
         mod = _get_module()
@@ -162,7 +166,7 @@ class TestStorageCleanupTrash:
         assert result.has_issues
         trash_finding = next((f for f in result.findings if f.data.get("type") == "trash"), None)
         assert trash_finding is not None
-        assert trash_finding.data["size_bytes"] == len("deleted content")
+        assert trash_finding.data["size_bytes"] == _on_disk(trash_file)
 
     def test_trash_with_directories(self, tmp_path):
         mod = _get_module()
@@ -214,7 +218,7 @@ class TestStorageCleanupDmgFiles:
         dmg_finding = next((f for f in result.findings if f.data.get("type") == "dmg_files"), None)
         assert dmg_finding is not None
         assert dmg_finding.data["file_count"] == 2
-        assert dmg_finding.data["size_bytes"] == 3000
+        assert dmg_finding.data["size_bytes"] == _on_disk(dmg1) + _on_disk(dmg2)
 
     def test_dmg_case_insensitive(self, tmp_path):
         mod = _get_module()
@@ -282,8 +286,9 @@ class TestStorageCleanupWarningThreshold:
 
         # Should have warning finding
         warning_finding = next((f for f in result.findings if f.severity == Severity.WARNING), None)
-        assert warning_finding is not None
-        assert warning_finding.data.get("type") == "total_reclaimable"
+        assert warning_finding is None
+        total = next(f for f in result.findings if f.data.get("type") == "total_reclaimable")
+        assert total.severity == Severity.INFO
 
     def test_no_warning_under_1gb(self, tmp_path):
         mod = _get_module()
@@ -389,3 +394,63 @@ class TestStorageCleanupErrorHandling:
 
         # Should not crash on missing directories
         assert isinstance(result.findings, list)
+
+
+class TestStorageCleanupAccuracy:
+    def test_sparse_files_are_not_counted_at_apparent_size(self, tmp_path):
+        mod = _get_module()
+        cache = tmp_path / "Library" / "Caches" / "com.example.vm"
+        cache.mkdir(parents=True)
+        with open(cache / "disk.img", "wb") as fh:
+            fh.truncate(2 * 1024**3)  # 2 GB apparent, ~0 allocated
+        with patch.object(Path, "home", return_value=tmp_path):
+            result = mod.check(_make_profile())
+        assert not any(f.data.get("type") == "large_caches" for f in result.findings)
+
+    def test_app_support_is_not_called_uninstalled_or_counted(self, tmp_path):
+        mod = _get_module()
+        d = tmp_path / "Library" / "Application Support" / "Signal"
+        d.mkdir(parents=True)
+        (d / "db.sqlite").write_bytes(b"x" * 4096)
+        with patch.object(mod, "_get_directory_size", return_value=3 * 1024**3):
+            with patch.object(Path, "home", return_value=tmp_path):
+                result = mod.check(_make_profile())
+        text = " ".join(f.title + f.description for f in result.findings).lower()
+        assert "uninstalled" not in text
+        assert not any(f.data.get("type") == "total_reclaimable" for f in result.findings)
+
+    def test_old_dmg_is_counted_once(self, tmp_path):
+        mod = _get_module()
+        downloads = tmp_path / "Downloads"
+        downloads.mkdir()
+        dmg = downloads / "old.dmg"
+        dmg.write_bytes(b"x" * 5000)
+        old = (datetime.now() - timedelta(days=200)).timestamp()
+        os.utime(dmg, (old, old))
+        with patch.object(Path, "home", return_value=tmp_path):
+            result = mod.check(_make_profile())
+        assert not any(f.data.get("type") == "old_downloads" for f in result.findings)
+        assert any(f.data.get("type") == "dmg_files" for f in result.findings)
+
+    def test_fix_text_never_suggests_rm_rf(self, tmp_path):
+        mod = _get_module()
+        caches = tmp_path / "Library" / "Caches" / "com.example.app"
+        caches.mkdir(parents=True)
+        (tmp_path / ".Trash").mkdir()
+        (tmp_path / ".Trash" / "x").write_text("x")
+        with patch.object(mod, "_get_directory_size", return_value=600 * 1024 * 1024):
+            with patch.object(Path, "home", return_value=tmp_path):
+                check = mod.check(_make_profile())
+                fix = mod.fix(check, Mode.MANUAL)
+        assert fix.actions
+        assert not any("rm -rf" in a.description for a in fix.actions)
+
+    def test_time_budget_exhaustion_is_reported(self, tmp_path):
+        mod = _get_module()
+        d = tmp_path / "Library" / "Application Support" / "App"
+        d.mkdir(parents=True)
+        (d / "f").write_bytes(b"x" * 100)
+        with patch.object(sys.modules[type(mod).__module__], "SCAN_BUDGET_SECONDS", -1), \
+             patch.object(Path, "home", return_value=tmp_path):
+            result = mod.check(_make_profile())
+        assert any(f.code == "performance.storage_cleanup.couldnt_check" for f in result.findings)
