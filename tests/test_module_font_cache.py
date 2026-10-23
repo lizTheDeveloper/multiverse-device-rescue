@@ -140,8 +140,9 @@ def test_font_cache_fix_cache_reset_suggestion():
                 check = mod.check(_make_profile())
                 fix = mod.fix(check, Mode.MANUAL)
 
-    # Should suggest atsutil reset command
-    assert any("atsutil databases -remove" in a.description for a in fix.actions)
+    # atsutil databases -remove is dead advice on current macOS; restart / Safe Mode instead
+    assert not any("atsutil" in a.description for a in fix.actions)
+    assert any("Safe Mode" in a.description for a in fix.actions)
     # Command should be informational only (not executed)
     assert fix.all_succeeded
 
@@ -248,6 +249,7 @@ def test_font_cache_is_atsutil_not_running(tmp_path):
         mock_run.return_value = MagicMock(returncode=1)
         result = mod._is_atsutil_running()
         assert result is False
+        assert mock_run.call_args[0][0] == ["pgrep", "-x", "fontd"]
 
 
 def test_font_cache_is_atsutil_subprocess_error(tmp_path):
@@ -256,7 +258,8 @@ def test_font_cache_is_atsutil_subprocess_error(tmp_path):
 
     with patch("subprocess.run", side_effect=Exception("Command failed")):
         result = mod._is_atsutil_running()
-        assert result is False
+        # could not check: not the same as "not running"
+        assert result is None
 
 
 def test_font_cache_directory_size_calculation(tmp_path):
@@ -340,3 +343,27 @@ def test_font_cache_all_actions_have_required_fields():
         assert action.description
         assert action.risk_level in [RiskLevel.SAFE, RiskLevel.MODERATE, RiskLevel.DESTRUCTIVE]
         assert isinstance(action.success, bool)
+
+
+def test_font_service_that_cannot_be_checked_is_not_reported_not_running(tmp_path):
+    mod = _get_module()
+    with patch.object(mod, "_count_installed_fonts", return_value=10):
+        with patch.object(mod, "_find_font_cache", return_value=(None, 0)):
+            with patch.object(mod, "_is_atsutil_running", return_value=None):
+                result = mod.check(_make_profile())
+    assert not any("not running" in f.title for f in result.findings)
+    assert any(f.code == "performance.font_cache.couldnt_check" for f in result.findings)
+
+
+def test_system_fonts_are_not_counted(tmp_path):
+    mod = _get_module()
+    seen = []
+    real_exists = Path.exists
+
+    def fake_exists(self):
+        seen.append(str(self))
+        return False
+
+    with patch("pathlib.Path.exists", fake_exists):
+        mod._count_installed_fonts()
+    assert "/System/Library/Fonts" not in seen
