@@ -274,22 +274,45 @@ def test_beacon_familiar_name_in_tmp_is_not_hidden_by_allowlist():
     assert f[0].severity == Severity.WARNING
 
 
-def test_beacon_unknown_binary_location_is_not_called_unusual():
-    # Real case on macOS: Claude Code was updated while an old session ran, so the old
-    # binary (versions/2.1.301) was deleted and proc_pidpath fails (errno 2). lsof names
-    # the process "2.1.301". An unreadable path is not evidence of an odd folder.
-    mod, hits = _beacon_hits([_rec("2.1.301", 3328, "160.79.104.10")], None)
-    assert hits[0]["odd_location"] is False
-    assert hits[0]["location_unknown"] is True
+def _beacon_hits_state(records, binary, state):
+    mod = _get_module()
+    with patch.object(mod, "_get_connection_records", return_value=records), \
+         patch("time.sleep"), \
+         patch.object(mod, "_resolve_binary_path", return_value=binary), \
+         patch.object(mod, "_missing_binary_state", return_value=state):
+        return mod, mod._check_beaconing(_make_profile())
+
+
+def test_beacon_program_deleted_after_launch_is_warning_with_neutral_wording():
+    # Real case: Claude Code updated while an old session ran; lsof names the process
+    # "2.1.301", proc_pidpath fails with ENOENT because versions/2.1.301 was deleted.
+    mod, hits = _beacon_hits_state([_rec("2.1.301", 3328, "160.79.104.10")], None, "deleted")
+    assert hits[0]["program_deleted"] is True
     f = _beacon_findings(hits, mod)
-    assert len(f) == 1
-    assert f[0].severity == Severity.INFO
-    text = (f[0].title + f[0].description).lower()
-    assert "unusual folder" not in text
-    assert "unknown server" not in text
-    assert "regular intervals" not in text
-    assert "couldn't" in text or "could not" in text  # says the location couldn't be read
-    assert "2.1.301" in f[0].description
+    assert len(f) == 1 and f[0].severity == Severity.WARNING
+    text = f[0].description.lower()
+    assert "no longer on disk" in text
+    assert "restarting it clears this" in text
+    assert "suspicious" in text
+    assert "unusual folder" not in text and "regular intervals" not in text
+
+
+def test_beacon_lookup_failure_stays_visible_not_info_steady_connection():
+    mod, hits = _beacon_hits_state([_rec("mystery", 9, "160.79.104.10")], None, "unreadable")
+    assert hits[0]["location_unknown"] is True and not hits[0]["program_deleted"]
+    with patch.object(mod, "_check_beaconing", return_value=hits), \
+         patch("subprocess.run") as run:
+        run.return_value = MagicMock(stdout="", returncode=0)
+        result = mod.check(_make_profile())
+    f = [x for x in result.findings if x.code.endswith("couldnt_check")]
+    assert len(f) == 1 and "mystery" in f[0].description
+    assert not any(x.data.get("check") == "beaconing_detected" for x in result.findings)
+
+
+def test_beacon_hit_without_location_info_is_still_strong():
+    mod = _get_module()
+    f = _beacon_findings([{"process": "x", "pid": 1, "dest": "a:1", "interval_seconds": 5}], mod)
+    assert f[0].severity == Severity.WARNING
 
 
 def test_beacon_warning_does_not_claim_regular_intervals():

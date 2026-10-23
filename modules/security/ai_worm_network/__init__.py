@@ -129,6 +129,7 @@ class Module(ModuleBase):
             )
 
         familiar_hits = []
+        unreadable = []
         for hit in self._check_beaconing(profile):
             if hit.get("familiar"):
                 familiar_hits.append(hit)
@@ -139,6 +140,41 @@ class Module(ModuleBase):
             # or download folder. A location that could not be read (for example
             # the program was updated or deleted while it kept running) is not
             # evidence of anything, so it is reported neutrally, never hidden.
+            if hit.get("program_deleted"):
+                name = hit.get("process")
+                findings.append(
+                    Finding(
+                        title=f"{name} is running, but its program file is gone",
+                        description=(
+                            f"{name} is still running and has a connection open to "
+                            f"{hit.get('dest')}, but its program file is no longer on disk. "
+                            "This usually happens when an app updates itself while it is "
+                            "open; restarting it clears this. If you don't recognise "
+                            f"{name}, treat it as suspicious.\n\n"
+                            "If you think someone close to you may have put monitoring "
+                            "software on this computer, removing it can alert them. Talk to "
+                            "an advocate first (US National Domestic Violence Hotline: "
+                            "1-800-799-7233, or text START to 88788)."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.ai_worm_network.beaconing_detected",
+                        data={
+                            "check": "beaconing_detected",
+                            "confidence": "medium",
+                            "pid": hit.get("pid"),
+                            "process": name,
+                            "dest": hit.get("dest"),
+                            "binary": None,
+                            "program_deleted": True,
+                            "interval_seconds": hit.get("interval_seconds"),
+                        },
+                    )
+                )
+                continue
+            if hit.get("location_unknown"):
+                unreadable.append(hit)
+                continue
             strong = hit.get("odd_location", True)
             if strong:
                 findings.append(
@@ -181,14 +217,7 @@ class Module(ModuleBase):
                     )
                 )
             else:
-                if hit.get("location_unknown"):
-                    where = (
-                        "This check couldn't read where the program is stored (it may have "
-                        "been updated or removed while it was still running), so it can't "
-                        "say more about it. "
-                    )
-                else:
-                    where = "Nothing else about this program looks unusual. "
+                where = "Nothing else about this program looks unusual. "
                 findings.append(
                     Finding(
                         title=f"Steady connection: {hit.get('process')} to {hit.get('dest')}",
@@ -212,7 +241,6 @@ class Module(ModuleBase):
                             "dest": hit.get("dest"),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
-                            "location_unknown": bool(hit.get("location_unknown")),
                         },
                     )
                 )
@@ -262,6 +290,29 @@ class Module(ModuleBase):
                         "pid": hit.get("pid"),
                         "process": hit.get("process"),
                         "command": hit.get("command"),
+                    },
+                )
+            )
+
+        if unreadable:
+            names = sorted({f"{h.get('process')} (to {h.get('dest')})" for h in unreadable})
+            findings.append(
+                Finding(
+                    title="Couldn't look up where some connected programs are stored",
+                    description=(
+                        "These programs kept a connection open, but this check couldn't "
+                        "find where each one is stored on disk, so it couldn't judge them: "
+                        + ", ".join(names)
+                        + ". That is not the same as them being fine. If you don't "
+                        "recognise a name, look it up before doing anything else."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.ai_worm_network.couldnt_check",
+                    data={
+                        "check": "couldnt_check",
+                        "not_read": ["program location"],
+                        "processes": sorted({str(h.get("process")) for h in unreadable}),
                     },
                 )
             )
@@ -568,6 +619,34 @@ class Module(ModuleBase):
             pass
         return None
 
+    def _missing_binary_state(self, pid: int) -> str:
+        """Why no program path was found: 'deleted' if the process is still running but
+        its program file is gone (an app updated itself while open, or malware removed
+        itself), otherwise 'unreadable' (the lookup failed, so nothing is known)."""
+        try:
+            os.kill(int(pid), 0)
+        except PermissionError:
+            pass  # exists, owned by someone else
+        except (OSError, ValueError):
+            return "unreadable"
+        try:
+            target = os.readlink(f"/proc/{int(pid)}/exe")
+            if target.endswith(" (deleted)"):
+                return "deleted"
+        except (OSError, ValueError):
+            pass
+        try:
+            lib = ctypes.CDLL(
+                ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib", use_errno=True
+            )
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(int(pid), buf, ctypes.c_uint32(len(buf)))
+            if n <= 0 and ctypes.get_errno() == 2:  # ENOENT for a live pid: file is gone
+                return "deleted"
+        except Exception:
+            pass
+        return "unreadable"
+
     _ODD_LOCATION_MARKERS = (
         "/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/",
         "/var/folders/", "/Downloads/", "/dev/shm/",
@@ -613,11 +692,13 @@ class Module(ModuleBase):
                     continue  # talking to itself, not the network
                 binary = self._resolve_binary_path(r["pid"])
                 odd = self._is_odd_location(binary)
-                location_unknown = binary is None
+                missing = self._missing_binary_state(r["pid"]) if binary is None else None
+                location_unknown = missing == "unreadable"
+                program_deleted = missing == "deleted"
                 # A familiar name or install folder is chosen by the program, so
                 # it can lower the concern (info) but never hides the connection,
                 # and never overrides a temp/download location.
-                familiar = (not odd) and (not location_unknown) and self._is_allowlisted_beacon(
+                familiar = (not odd) and (binary is not None) and self._is_allowlisted_beacon(
                     r["process"], r["pid"], binary
                 )
                 hits.append(
@@ -628,6 +709,7 @@ class Module(ModuleBase):
                         "binary": binary,
                         "odd_location": odd,
                         "location_unknown": location_unknown,
+                        "program_deleted": program_deleted,
                         "familiar": familiar,
                         "interval_seconds": _BEACON_GAP_SECONDS,
                     }
