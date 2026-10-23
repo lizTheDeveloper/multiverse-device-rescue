@@ -66,24 +66,25 @@ def _make_run_result(
         # PowerShell commands
         elif "powershell" in cmd_str:
             # System errors query
-            if "Get-WinEvent -LogName System" in cmd_str and "Where-Object" in cmd_str:
-                result.stdout = f"Count : {system_errors}\n"
+            # Real output: `(...).Count` prints a bare integer line.
+            if "LogName='System'; Level=1,2" in cmd_str:
+                result.stdout = f"{system_errors}\r\n"
 
             # BSOD events (Event ID 1001)
             elif "Id=1001" in cmd_str:
-                result.stdout = f"Count : {bsod_events}\n"
+                result.stdout = f"{bsod_events}\r\n"
 
             # Unexpected shutdown (Event ID 41)
             elif "Id=41" in cmd_str:
-                result.stdout = f"Count : {shutdown_events}\n"
+                result.stdout = f"{shutdown_events}\r\n"
 
             # Service crashes (Event ID 7031,7034)
             elif "Id=7031,7034" in cmd_str:
-                result.stdout = f"Count : {service_crashes}\n"
+                result.stdout = f"{service_crashes}\r\n"
 
             # Security failures
-            elif "Get-WinEvent -LogName Security" in cmd_str:
-                result.stdout = f"Count : {security_failures}\n"
+            elif "LogName='Security'" in cmd_str:
+                result.stdout = f"{security_failures}\r\n"
 
             # Log sizes query
             elif "Get-WinEvent -ListLog" in cmd_str and "ConvertTo-Json" in cmd_str:
@@ -159,7 +160,7 @@ def test_win_event_log_health_system_errors():
     assert result.has_issues
     assert any(f.data.get("check") == "system_errors" for f in result.findings)
     system_err = [f for f in result.findings if f.data.get("check") == "system_errors"]
-    assert system_err[0].severity == Severity.WARNING
+    assert system_err[0].severity == Severity.INFO  # routine on every PC
     assert system_err[0].data.get("error_count") == 5
 
 
@@ -211,7 +212,7 @@ def test_win_event_log_health_security_failures():
     assert result.has_issues
     assert any(f.data.get("check") == "security_failures" for f in result.findings)
     security = [f for f in result.findings if f.data.get("check") == "security_failures"]
-    assert security[0].severity == Severity.WARNING
+    assert security[0].severity == Severity.INFO  # a few failed sign-ins are normal
     assert security[0].data.get("count") == 3
 
 
@@ -237,7 +238,7 @@ def test_win_event_log_health_logs_full():
     assert result.has_issues
     assert any(f.data.get("check") == "log_full" for f in result.findings)
     full_logs = [f for f in result.findings if f.data.get("check") == "log_full"]
-    assert full_logs[0].severity == Severity.WARNING
+    assert full_logs[0].severity == Severity.INFO  # circular logs at capacity are normal
     assert full_logs[0].data.get("log_name") == "System"
     assert full_logs[0].data.get("capacity_percent") == 95
 
@@ -389,9 +390,9 @@ def test_win_event_log_health_handles_subprocess_error():
         result = mod.check(_make_profile())
     # Should still complete without crashing
     assert isinstance(result.findings, list)
-    # When service check fails, it treats it as stopped (critical)
-    assert len(result.findings) > 0
-    assert result.findings[0].data.get("check") == "event_log_service_stopped"
+    # Couldn't read the service state: not clean, not "stopped"
+    assert result.supported is False
+    assert not result.findings
 
 
 def test_win_event_log_health_handles_timeout():
@@ -423,3 +424,51 @@ def test_win_event_log_health_no_zero_counts():
     # Should only have the health_good finding
     assert len(result.findings) == 1
     assert result.findings[0].data.get("check") == "log_health_good"
+
+
+def test_parse_event_count_real_formats():
+    from importlib import import_module
+    import sys
+    mod = sys.modules[type(_get_module()).__module__]
+    # `(...).Count` prints a bare number
+    assert mod._parse_event_count("7\r\n") == 7
+    # `Measure-Object | Select-Object Count` prints a table (header, dashes, number)
+    assert mod._parse_event_count("\r\nCount\r\n-----\r\n    5\r\n\r\n") == 5
+    assert mod._parse_event_count("") is None
+    assert mod._parse_event_count("Get-WinEvent : access denied") is None
+
+
+def test_real_table_output_is_counted_not_zeroed():
+    """Regression: 'Count / ----- / N' used to parse as 0 -> 'health is good'."""
+    mod = _get_module()
+    base = _make_run_result(service_running=True)
+
+    def fake_run(cmd, **kw):
+        r = base(cmd, **kw)
+        if "Id=1001" in " ".join(cmd):
+            r.stdout = "\r\nCount\r\n-----\r\n    4\r\n\r\n"
+        return r
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    bsod = [f for f in result.findings if f.data.get("check") == "bsod_events"]
+    assert bsod and bsod[0].data["count"] == 4
+
+
+def test_unreadable_log_is_not_reported_as_good():
+    mod = _get_module()
+    base = _make_run_result(service_running=True)
+
+    def fake_run(cmd, **kw):
+        r = base(cmd, **kw)
+        if "LogName='Security'" in " ".join(cmd):
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "Attempted to perform an unauthorized operation."
+        return r
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "log_health_good" for f in result.findings)
+    cc = [f for f in result.findings if f.code == "integrity.win_event_log_health.couldnt_check"]
+    assert cc and "failed sign-ins" in cc[0].description

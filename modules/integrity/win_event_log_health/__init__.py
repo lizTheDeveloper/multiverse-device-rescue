@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from typing import Optional
 
@@ -25,11 +26,23 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_event_log_health.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Check if Event Log service is running
         service_running = self._check_event_log_service()
+        if service_running is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not say whether the Event Log service is "
+                    "running, so the activity logs were not checked."
+                ),
+            )
+        not_checked: list[str] = []
         if not service_running:
             findings.append(
                 Finding(
@@ -55,13 +68,16 @@ class Module(ModuleBase):
 
         # Get critical/error events from System log
         system_errors = self._get_system_errors()
+        if system_errors is None:
+            not_checked.append("system errors")
         if system_errors and system_errors.get("error_count", 0) > 0:
             findings.append(
                 Finding(
-                    title=f"Windows recorded {system_errors['error_count']} system errors",
+                    title=f"Windows logged {system_errors['error_count']} system errors in the last 7 days",
                     description=(
                         f"Your computer's activity log shows {system_errors['error_count']} "
-                        "recent errors. These are usually caused by a driver glitch, "
+                        "errors or critical entries in the last 7 days. Every Windows "
+                        "computer logs some of these; most are harmless. They are usually caused by a driver glitch, "
                         "a piece of hardware acting up, or a program crashing. A few "
                         "errors are normal and often fix themselves, but a large number "
                         "might mean a part of your computer is failing.\n\n"
@@ -70,7 +86,7 @@ class Module(ModuleBase):
                         "errors. If you see the same error repeating, search for that "
                         "specific error code online to see if a driver update is needed."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "system_errors",
@@ -81,12 +97,14 @@ class Module(ModuleBase):
 
         # Check for BSODs (Event ID 1001)
         bsod_events = self._get_bsod_events()
+        if bsod_events is None:
+            not_checked.append("blue screens")
         if bsod_events and bsod_events.get("count", 0) > 0:
             findings.append(
                 Finding(
-                    title=f"Your computer crashed {bsod_events['count']} times recently",
+                    title=f"Your computer crashed {bsod_events['count']} times in the last 30 days",
                     description=(
-                        f"We found {bsod_events['count']} records of your computer crashing "
+                        f"We found {bsod_events['count']} records, in the last 30 days, of your computer crashing "
                         "with a 'Blue Screen of Death'. This happens when Windows hits "
                         "a problem it can't fix and shuts down to protect your data. "
                         "\n\n"
@@ -106,11 +124,13 @@ class Module(ModuleBase):
 
         # Check for unexpected shutdown events (Event ID 41)
         shutdown_events = self._get_unexpected_shutdown_events()
+        if shutdown_events is None:
+            not_checked.append("unexpected shutdowns")
         if shutdown_events and shutdown_events.get("count", 0) > 0:
             findings.append(
                 Finding(
                     title=(
-                        f"Your computer shut down unexpectedly {shutdown_events['count']} times"
+                        f"Your computer shut down unexpectedly {shutdown_events['count']} times in the last 30 days"
                     ),
                     description=(
                         f"Your computer recorded {shutdown_events['count']} times when "
@@ -132,13 +152,15 @@ class Module(ModuleBase):
 
         # Check for service crash events (Event ID 7031, 7034)
         service_crashes = self._get_service_crashes()
+        if service_crashes is None:
+            not_checked.append("crashed background programs")
         if service_crashes and service_crashes.get("count", 0) > 0:
             findings.append(
                 Finding(
-                    title=f"{service_crashes['count']} background programs stopped working",
+                    title=f"{service_crashes['count']} background program crashes in the last 30 days",
                     description=(
-                        f"Windows noticed that {service_crashes['count']} background programs "
-                        "stopped responding or crashed. These are usually small helper "
+                        f"Windows logged {service_crashes['count']} times in the last 30 days that "
+                        "a background program stopped responding or crashed. These are usually small helper "
                         "programs that run quietly in the background. If they crash, "
                         "some features might not work until you restart the computer, "
                         "but this is rarely a security risk.\n\n"
@@ -146,7 +168,7 @@ class Module(ModuleBase):
                         "happening, check if any recently installed apps are causing "
                         "issues and consider uninstalling them."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.WARNING if service_crashes["count"] >= 3 else Severity.INFO,
                     category=self.category,
                     data={
                         "check": "service_crashes",
@@ -157,13 +179,15 @@ class Module(ModuleBase):
 
         # Check security audit failures
         security_failures = self._get_security_failures()
+        if security_failures is None:
+            not_checked.append("failed sign-ins (the Security log needs administrator rights)")
         if security_failures and security_failures.get("count", 0) > 0:
             findings.append(
                 Finding(
-                    title=f"Windows recorded {security_failures['count']} security warnings",
+                    title=f"Windows recorded {security_failures['count']} failed sign-in attempts in the last 7 days",
                     description=(
                         f"Your computer's security log shows {security_failures['count']} "
-                        "warnings. These often appear when a password is typed incorrectly "
+                        "failed sign-ins in the last 7 days. These often appear when a password is typed incorrectly "
                         "or when a program tries to access a protected area. A few of "
                         "these are normal, but a sudden large increase could mean someone "
                         "is trying to guess passwords.\n\n"
@@ -172,7 +196,7 @@ class Module(ModuleBase):
                         "password to a strong, unique one and make sure your antivirus "
                         "is up to date."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.WARNING if security_failures["count"] >= 10 else Severity.INFO,
                     category=self.category,
                     data={
                         "check": "security_failures",
@@ -183,6 +207,8 @@ class Module(ModuleBase):
 
         # Check event log sizes
         log_sizes = self._get_event_log_sizes()
+        if log_sizes is None:
+            not_checked.append("log sizes")
         if log_sizes:
             for log_name, size_info in log_sizes.items():
                 capacity_pct = size_info.get("capacity_percent", 0)
@@ -200,7 +226,7 @@ class Module(ModuleBase):
                                 "in Event Viewer, but for most people, letting Windows "
                                 "manage it is fine."
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             data={
                                 "check": "log_full",
@@ -212,14 +238,30 @@ class Module(ModuleBase):
                         )
                     )
 
+        if not_checked:
+            what = ", ".join(not_checked)
+            findings.append(
+                Finding(
+                    title="Some activity-log checks could not run",
+                    description=(
+                        f"These could not be read, so they were not checked: {what}. "
+                        "That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_event_log_health.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
+
         # Add informational finding about event log health if no issues found
         if not findings:
             findings.append(
                 Finding(
                     title="Event Log health is good",
                     description=(
-                        "Event Log service is running normally. No critical events, BSODs, service crashes, "
-                        "or full logs detected. Event log health is satisfactory."
+                        "Event Log service is running normally. In the recent past, no blue screens, "
+                        "unexpected shutdowns, service crashes, many failed sign-ins or nearly full logs were found."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -379,129 +421,83 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _check_event_log_service(self) -> bool:
-        """Check if Event Log service is running."""
+    def _check_event_log_service(self) -> Optional[bool]:
+        """True if the Event Log service is running, False if stopped,
+        None if the state could not be read."""
         try:
             result = subprocess.run(
                 ["sc", "query", "EventLog"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                # Check if status shows RUNNING (state 4)
-                return "STATE        : 4  RUNNING" in result.stdout or "RUNNING" in result.stdout
-            return False
         except (OSError, subprocess.SubprocessError, TimeoutError):
-            return False
+            return None
+        if result.returncode != 0:
+            return None
+        out = result.stdout or ""
+        # `sc query` prints "STATE : 4  RUNNING" / "STATE : 1  STOPPED"; match the
+        # numeric state so it works on any display language.
+        m = re.search(r"STATE\s*:\s*(\d+)", out)
+        if not m:
+            return None
+        return m.group(1) == "4"
+
+    def _count_events(self, filter_expr: str) -> Optional[int]:
+        """Count events matching a Get-WinEvent filter hashtable, or None if the
+        log could not be read (access denied, timeout, etc.).
+
+        The command prints a bare integer. "No events found" is a normal
+        zero, not an error.
+        """
+        ps_cmd = (
+            "try { "
+            f"@(Get-WinEvent -FilterHashtable {filter_expr} -MaxEvents 1000 -ErrorAction Stop).Count"
+            " } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } "
+            "else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError, TimeoutError):
+            return None
+        if result.returncode != 0:
+            return None
+        return _parse_event_count(result.stdout)
 
     def _get_system_errors(self) -> Optional[dict]:
-        """Get count of critical/error events from System log."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -LogName System -MaxEvents 50 -ErrorAction SilentlyContinue | "
-                "Where-Object {$_.Level -le 2} | Measure-Object | Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                count = _parse_event_count(result.stdout)
-                if count > 0:
-                    return {"error_count": count}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        """Critical/error entries in the System log in the last 7 days."""
+        count = self._count_events("@{LogName='System'; Level=1,2; StartTime=(Get-Date).AddDays(-7)}")
+        return None if count is None else {"error_count": count}
 
     def _get_bsod_events(self) -> Optional[dict]:
-        """Check for Event ID 1001 (BugCheck/BSOD)."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001} "
-                "-MaxEvents 10 -ErrorAction SilentlyContinue | Measure-Object | "
-                "Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                count = _parse_event_count(result.stdout)
-                if count > 0:
-                    return {"count": count}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        """Event ID 1001 (BugCheck / blue screen) in the last 30 days."""
+        count = self._count_events("@{LogName='System'; Id=1001; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; StartTime=(Get-Date).AddDays(-30)}")
+        return None if count is None else {"count": count}
 
     def _get_unexpected_shutdown_events(self) -> Optional[dict]:
-        """Check for Event ID 41 (unexpected shutdown/power loss)."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; Id=41} "
-                "-MaxEvents 10 -ErrorAction SilentlyContinue | Measure-Object | "
-                "Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                count = _parse_event_count(result.stdout)
-                if count > 0:
-                    return {"count": count}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        """Event ID 41 (Kernel-Power: restarted without a clean shutdown), last 30 days."""
+        count = self._count_events("@{LogName='System'; Id=41; StartTime=(Get-Date).AddDays(-30)}")
+        return None if count is None else {"count": count}
 
     def _get_service_crashes(self) -> Optional[dict]:
-        """Check for Event ID 7031, 7034 (service crashes)."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; Id=7031,7034} "
-                "-MaxEvents 10 -ErrorAction SilentlyContinue | Measure-Object | "
-                "Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                count = _parse_event_count(result.stdout)
-                if count > 0:
-                    return {"count": count}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        """Event IDs 7031, 7034 (service terminated unexpectedly), last 30 days."""
+        count = self._count_events("@{LogName='System'; Id=7031,7034; StartTime=(Get-Date).AddDays(-30)}")
+        return None if count is None else {"count": count}
 
     def _get_security_failures(self) -> Optional[dict]:
-        """Get count of security audit failure events from Security log."""
-        try:
-            ps_cmd = (
-                "Get-WinEvent -LogName Security -MaxEvents 50 -ErrorAction SilentlyContinue | "
-                "Where-Object {$_.Level -le 2} | Measure-Object | Select-Object Count"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                count = _parse_event_count(result.stdout)
-                if count > 0:
-                    return {"count": count}
-            return None
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        """Event ID 4625 (failed sign-in) in the Security log, last 7 days.
+
+        Needs administrator rights; returns None when it can't be read.
+        """
+        count = self._count_events("@{LogName='Security'; Id=4625; StartTime=(Get-Date).AddDays(-7)}")
+        return None if count is None else {"count": count}
 
     def _get_event_log_sizes(self) -> Optional[dict]:
         """Check event log sizes and capacity."""
@@ -512,10 +508,11 @@ class Module(ModuleBase):
                 "ConvertTo-Json"
             )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return _parse_log_sizes(result.stdout)
@@ -524,18 +521,23 @@ class Module(ModuleBase):
             return None
 
 
-def _parse_event_count(output: str) -> int:
-    """Extract count from PowerShell Measure-Object output."""
-    try:
-        for line in output.split("\n"):
-            if "count" in line.lower():
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-        return 0
-    except (ValueError, IndexError):
-        return 0
+def _parse_event_count(output: str) -> Optional[int]:
+    """Read a count from PowerShell output.
+
+    Accepts a bare integer (what ``(...).Count`` prints) or the table that
+    ``Measure-Object | Select-Object Count`` prints::
+
+        Count
+        -----
+            5
+
+    Returns None when no number is there (not 0).
+    """
+    for line in (output or "").splitlines():
+        stripped = line.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
 
 
 def _parse_log_sizes(json_output: str) -> dict:
@@ -543,7 +545,7 @@ def _parse_log_sizes(json_output: str) -> dict:
     sizes = {}
 
     if not json_output.strip():
-        return sizes
+        return None
 
     try:
         data = json.loads(json_output)
