@@ -93,6 +93,18 @@ def test_sonoma_apple_silicon():
     version_findings = [f for f in result.findings if f.data.get("check") == "version_info"]
     assert len(version_findings) == 1
     assert version_findings[0].severity == Severity.INFO
+    # With macOS 27 out, Sonoma (14) is the oldest version Apple may still patch.
+    assert [f.severity for f in result.findings if f.data.get("check") == "limited_updates"] == [Severity.WARNING]
+
+
+def test_tahoe_and_macos_27_are_supported_without_warnings():
+    mod = _get_module()
+    for version in ("26.3.1\n", "27.0.1\n"):
+        with patch("subprocess.run", side_effect=_make_subprocess_mock(
+            version, "25D771280a\n", "Mac15,9", "MacBook Pro", "arm64\n"
+        )):
+            result = mod.check(_make_profile())
+        assert not [f for f in result.findings if f.severity != Severity.INFO]
 
 
 def test_ventura_intel():
@@ -110,23 +122,21 @@ def test_ventura_intel():
     assert len(version_findings) == 1
     assert len(intel_findings) == 1
     assert intel_findings[0].severity == Severity.WARNING
+    unsupported = [f for f in result.findings if f.data.get("check") == "unsupported_version"]
+    assert [f.severity for f in unsupported] == [Severity.CRITICAL]
 
 
-def test_monterey_limited_support():
-    """Test macOS Monterey (12) - limited security updates only."""
+def test_monterey_is_unsupported():
+    """macOS Monterey (12) no longer gets security updates."""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_make_subprocess_mock(
         "12.7\n", "22G720\n", "iMac21,2", "iMac (24-inch, 2021)", "arm64\n"
     )):
         result = mod.check(_make_profile())
 
-    # Should have version info and limited updates warning
-    version_findings = [f for f in result.findings if f.data.get("check") == "version_info"]
-    limited_findings = [f for f in result.findings if f.data.get("check") == "limited_updates"]
-
-    assert len(version_findings) == 1
-    assert len(limited_findings) == 1
-    assert limited_findings[0].severity == Severity.WARNING
+    unsupported = [f for f in result.findings if f.data.get("check") == "unsupported_version"]
+    assert len(unsupported) == 1
+    assert unsupported[0].severity == Severity.CRITICAL
 
 
 def test_big_sur_unsupported():
@@ -193,18 +203,17 @@ def test_fix_sequoia():
     assert all(a.success for a in fix.actions)
 
 
-def test_fix_monterey():
-    """Test fix for Monterey limited updates."""
+def test_fix_sonoma_limited():
+    """Test fix for Sonoma limited updates."""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_make_subprocess_mock(
-        "12.7\n", "22G720\n", "iMac21,2", "iMac", "arm64\n"
+        "14.6\n", "23G80\n", "MacBookAir13,20", "MacBook Air", "arm64\n"
     )):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
 
     assert fix.all_succeeded
-    # Should have actions for version info and upgrade guidance
-    limited_actions = [a for a in fix.actions if "macOS Monterey" in a.title or "upgrade" in a.description.lower()]
+    limited_actions = [a for a in fix.actions if "Sonoma" in a.description]
     assert len(limited_actions) > 0
 
 
