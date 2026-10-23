@@ -15,6 +15,14 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 
+_KIND_NAMES = {
+    "cmio": "camera",
+    "driver_extension": "hardware driver",
+    "network_extension": "network",
+    "endpoint_security": "security monitoring",
+}
+
+
 class Module(ModuleBase):
     name = "system_extensions"
     category = "security"
@@ -34,31 +42,41 @@ class Module(ModuleBase):
 
         extensions = self._list_system_extensions()
         if extensions is None:
-            # systemextensionsctl not available (older macOS)
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "macOS did not let this check list your system extensions "
+                    "(the systemextensionsctl tool failed or its answer could not "
+                    "be read), so none were checked."
+                ),
+            )
 
         for ext in extensions:
-            team_id = ext.get("team_id", "unknown")
-            name = ext.get("name", "unknown")
-            state = ext.get("state", "unknown").lower()
-            category = ext.get("category", "unknown")
-            version = ext.get("version", "unknown")
+            team_id = ext.get("team_id", "")
+            name = ext.get("name") or ext.get("bundle_id", "an unnamed extension")
+            state = ext.get("state", "").lower()
+            category = ext.get("category", "")
+            version = ext.get("version", "")
+            where = f"Team ID: {team_id}. " if team_id else ""
+            vers = f"Version: {version}. " if version else ""
+            kind_name = _KIND_NAMES.get(category, category.replace("_", " "))
+            kind = f"Type: {kind_name}. " if category else ""
 
-            # Unusual states warrant a WARNING
-            if "waiting" in state or "approved" not in state and "activated" not in state:
+            if "waiting for user" in state:
                 findings.append(
                     Finding(
                         title=(
                             f"A piece of software called {name} is waiting for your approval"
                         ),
                         description=(
-                            f"A background tool named '{name}' (developer ID: {team_id}) "
-                            f"is installed but paused. It is currently in a '{state}' "
-                            f"state. Type: {category}. Version: {version}. It just means "
-                            "the software is waiting for you to allow it to run.\n\n"
+                            f"A background tool named '{name}' is installed but paused, "
+                            f"waiting for you to allow it. {where}{kind}{vers}\n\n"
                             "What to do: If you don't recognize the name, don't approve "
                             "it; look it up first. If you do, open System Settings > "
-                            "Privacy & Security and click Allow next to its message."
+                            "General > Login Items & Extensions (or Privacy & Security) "
+                            "and allow it there."
                         ),
                         severity=Severity.WARNING,
                         category=self.category,
@@ -72,25 +90,49 @@ class Module(ModuleBase):
                         },
                     )
                 )
-            # Active extensions are reported as INFO
-            elif "activated" in state:
+            elif state.startswith("activated") and "enabled" in state:
                 findings.append(
                     Finding(
                         title=f"Active system extension: {name}",
                         description=(
-                            f"The system extension '{name}' (Team ID: {team_id}) "
-                            f"is activated. Version: {version}. "
-                            f"Category: {category}. "
-                            "This extension is actively running and has system-level privileges. "
-                            f"Ensure you trust this extension and understand its purpose. "
-                            "If you no longer need it, you can disable it in "
-                            "System Settings > General > Login Items > Allow in the More Secure Enclave."
+                            f"The system extension '{name}' is installed and running. "
+                            f"{where}{vers}{kind}"
+                            "System extensions run with more access than ordinary apps, "
+                            "and most come from apps you installed yourself (camera, "
+                            "VPN, security or hardware tools). If you don't recognize "
+                            "it, look up the app that installed it. You can manage "
+                            "extensions in System Settings > General > Login Items & Extensions."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
                         code="security.system_extensions.active_extension",
                         data={
                             "check": "active_extension",
+                            "team_id": team_id,
+                            "name": name,
+                            "state": state,
+                            "category": category,
+                        },
+                    )
+                )
+            else:
+                # Turned off, or leftover from an uninstalled app. Worth a note, not an alarm.
+                findings.append(
+                    Finding(
+                        title=f"System extension not running: {name}",
+                        description=(
+                            f"The system extension '{name}' is installed but is not "
+                            f"running (macOS reports: '{state}'). {where}{kind}{vers}"
+                            "This is usually left over from an app that was removed or "
+                            "an extension that was switched off, and it is not "
+                            "active. You can review it in System Settings > General > "
+                            "Login Items & Extensions."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="security.system_extensions.unusual_state",
+                        data={
+                            "check": "unusual_state",
                             "team_id": team_id,
                             "name": name,
                             "state": state,
@@ -115,7 +157,7 @@ class Module(ModuleBase):
                         description=(
                             f"The system extension '{name}' is currently activated. "
                             "To manage this extension, open System Settings > "
-                            "General > Login Items > Allow in the More Secure Enclave. "
+                            "General > Login Items & Extensions. "
                             "Review the extension and disable it if you no longer need it."
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -130,7 +172,7 @@ class Module(ModuleBase):
                         description=(
                             f"The system extension '{name}' is in state '{state}'. "
                             "To resolve this, open System Settings > "
-                            "General > Login Items > Allow in the More Secure Enclave and "
+                            "General > Login Items & Extensions and "
                             "approve the extension. If you don't trust this extension, "
                             "reject it or contact your system administrator."
                         ),
@@ -145,55 +187,67 @@ class Module(ModuleBase):
     def _list_system_extensions(self) -> list[dict] | None:
         """List all system extensions via systemextensionsctl.
 
-        Returns list of dicts with keys: team_id, name, version, state, category.
-        Returns None if systemextensionsctl is not available (older macOS).
+        Returns a list of dicts (team_id, bundle_id, name, version, state,
+        category). Returns None if the tool failed or its output could not be
+        read, so the caller never reports "none installed" for a failed read.
         """
         try:
             result = subprocess.run(
                 ["systemextensionsctl", "list"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                # Command failed or not found
-                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
 
-            extensions = []
-            for line in result.stdout.strip().split("\n"):
-                if not line.strip():
-                    continue
-                ext = self._parse_extension_line(line)
-                if ext:
-                    extensions.append(ext)
-            return extensions
-        except (OSError, FileNotFoundError):
-            # systemextensionsctl not available
+        extensions = []
+        category = ""
+        stated_count = None
+        for line in result.stdout.split("\n"):
+            m = re.match(r"\s*(\d+) extension\(s\)", line)
+            if m:
+                stated_count = int(m.group(1))
+                continue
+            m = re.match(r"---\s+com\.apple\.system_extension\.(\S+)", line)
+            if m:
+                category = m.group(1)
+                continue
+            ext = self._parse_extension_line(line)
+            if ext:
+                ext["category"] = category
+                extensions.append(ext)
+
+        if stated_count is None and result.stdout.strip():
             return None
-        except Exception:
-            # Any other error
+        if stated_count is not None and stated_count != len(extensions):
+            # macOS said there are N extensions but we could read a different number.
             return None
+        return extensions
 
     def _parse_extension_line(self, line: str) -> dict | None:
-        """Parse a single line of systemextensionsctl list output.
+        """Parse one row of `systemextensionsctl list`.
 
-        Expected format:
-        [TEAM_ID] bundle.id - version X.X - state [Category]
-
-        Example:
-        [com.apple.ABCD1234] com.apple.networkext - version 1.0 - activated [Network Extension]
+        Real format (tab separated; the first two columns are `*` or blank):
+        *\t*\tTEAMID\tcom.vendor.bundle (1.0/42)\tDisplay Name\t[activated enabled]
         """
-        # Pattern to match the format
-        # [TEAM_ID] bundle.id - version X.X - state [Category]
-        pattern = r"\[([^\]]+)\]\s+([^\s]+)\s+-\s+version\s+([^\s]+)\s+-\s+(.+?)\s+\[([^\]]+)\]"
-        match = re.match(pattern, line.strip())
-
-        if match:
-            team_id, bundle_id, version, state, category = match.groups()
-            return {
-                "team_id": team_id,
-                "name": bundle_id,
-                "version": version,
-                "state": state.strip(),
-                "category": category.strip(),
-            }
-        return None
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) < 6:
+            return None
+        team_id, bundle_ver, name, state = (f.strip() for f in fields[-4:])
+        if team_id == "teamID":
+            return None  # the column header row
+        m = re.match(r"^(\S+)\s+\(([^)]*)\)$", bundle_ver)
+        sm = re.match(r"^\[(.*)\]$", state)
+        if not m or not sm:
+            return None  # header row or something else
+        return {
+            "team_id": team_id,
+            "bundle_id": m.group(1),
+            "name": name or m.group(1),
+            "version": m.group(2),
+            "state": sm.group(1).strip(),
+        }
