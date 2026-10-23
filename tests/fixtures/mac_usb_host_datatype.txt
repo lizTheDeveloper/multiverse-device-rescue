@@ -1,0 +1,163 @@
+USB:
+
+    USB 3.1 Bus:
+
+      Location ID: 0x00000000
+      Connection Type: Built-in
+      Driver: AppleT8122USBXHCI
+
+        Opal C1:
+
+          Location ID: 0x00200000
+          Connection Type: Removable
+          Manufacturer: Opal
+          Serial Number: REDACTED
+          Link Speed: 5 Gb/s
+          USB Vendor ID: 0x03e7
+          USB Product ID: 0xf63d
+          USB Product Version: 0x0410
+          Power Allocated: 4.48 W (896 mA)
+
+    USB 3.1 Bus:
+
+      Location ID: 0x02000000
+      Connection Type: Built-in
+      Driver: AppleT8122USBXHCI
+
+        USB3.2 Hub:
+
+          Location ID: 0x02200000
+          Connection Type: Removable
+          Manufacturer: GenesysLogic
+          Serial Number: Not Provided
+          Link Speed: 10 Gb/s
+          USB Vendor ID: 0x05e3
+          USB Product ID: 0x0625
+          USB Product Version: 0x9406
+
+            AX88179B:
+
+              Location ID: 0x02210000
+              Connection Type: Removable
+              Manufacturer: ASIX
+              Serial Number: REDACTED
+              Link Speed: 5 Gb/s
+              USB Vendor ID: 0x0b95
+              USB Product ID: 0x1790
+              USB Product Version: 0x0200
+              Power Allocated: 0.92 W (184 mA)
+
+        USB2.1 Hub:
+
+          Location ID: 0x02100000
+          Connection Type: Removable
+          Manufacturer: GenesysLogic
+          Serial Number: Not Provided
+          Link Speed: 480 Mb/s
+          USB Vendor ID: 0x05e3
+          USB Product ID: 0x0610
+          USB Product Version: 0x9406
+
+            USB 2.0 Hub:
+
+              Location ID: 0x02110000
+              Connection Type: Removable
+              Serial Number: Not Provided
+              Link Speed: 480 Mb/s
+              USB Vendor ID: 0x1a40
+              USB Product ID: 0x0801
+              USB Product Version: 0x0100
+
+                USB2.0 Hub:
+
+                  Location ID: 0x02114000
+                  Connection Type: Removable
+                  Serial Number: Not Provided
+                  Link Speed: 480 Mb/s
+                  USB Vendor ID: 0x05e3
+                  USB Product ID: 0x0618
+                  USB Product Version: 0x8754
+
+                    USB Storage:
+
+                      Location ID: 0x02114100
+                      Connection Type: Non-removable
+                      Manufacturer: Generic
+                      Serial Number: Not Provided
+                      Link Speed: 480 Mb/s
+                      USB Vendor ID: 0x05e3
+                      USB Product ID: 0x0752
+                      USB Product Version: 0x0233
+
+                    KB800 Kinesis Freestyle:
+
+                      Location ID: 0x02114400
+                      Connection Type: Removable
+                      Manufacturer: KINESIS FREESTYLE KB800
+                      Serial Number: Not Provided
+                      Link Speed: 1.5 Mb/s
+                      USB Vendor ID: 0x058f
+                      USB Product ID: 0x9410
+                      USB Product Version: 0x0122
+
+                USB Gaming Mouse:
+
+                  Location ID: 0x02112000
+                  Connection Type: Removable
+                  Manufacturer: E-Signal
+                  Serial Number: Not Provided
+                  Link Speed: 12 Mb/s
+                  USB Vendor ID: 0x1017
+                  USB Product ID: 0x900a
+                  USB Product Version: 0x0142
+
+            CP2102 USB to UART Bridge Controller:
+
+              Location ID: 0x02120000
+              Connection Type: Removable
+              Manufacturer: Silicon Labs
+              Serial Number: REDACTED
+              Link Speed: 12 Mb/s
+              USB Vendor ID: 0x10c4
+              USB Product ID: 0xea60
+              USB Product Version: 0x0100
+
+            USB 2.0 Hub:
+
+              Location ID: 0x02130000
+              Connection Type: Removable
+              Serial Number: Not Provided
+              Link Speed: 12 Mb/s
+              USB Vendor ID: 0x1a40
+              USB Product ID: 0x0801
+              USB Product Version: 0x0100
+
+                HyperX QuadCast S:
+
+                  Location ID: 0x02131000
+                  Connection Type: Removable
+                  Manufacturer: Kingston
+                  Serial Number: REDACTED
+                  Link Speed: 12 Mb/s
+                  USB Vendor ID: 0x0951
+                  USB Product ID: 0x171d
+                  USB Product Version: 0x0100
+
+                HyperX QuadCast S:
+
+                  Location ID: 0x02134000
+                  Connection Type: Removable
+                  Manufacturer: Kingston
+                  Serial Number: Not Provided
+                  Link Speed: 12 Mb/s
+                  USB Vendor ID: 0x0951
+                  USB Product ID: 0x171f
+                  USB Product Version: 0x6100
+                  Power Allocated: 2.5 W (500 mA)
+
+    USB 3.1 Bus:
+
+      Location ID: 0x01000000
+      Connection Type: Built-in
+      Driver: AppleT8122USBXHCI
+

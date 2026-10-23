@@ -199,7 +199,8 @@ def test_usb_device_audit_unknown_vendor():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert any(f.data.get("check") == "no_vendor_devices" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.severity == Severity.INFO for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
 
 
 def test_usb_device_audit_multiple_hubs():
@@ -230,3 +231,48 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.usb_device_audit.") for c in declared)
+
+
+# --- Real macOS 26 output (system_profiler SPUSBHostDataType; SPUSBDataType prints nothing) ---
+_FIXTURE = Path(__file__).parent / "fixtures" / "mac_usb_host_datatype.txt"
+
+
+def _fake_run_macos26(*, host=True, rc=0):
+    def fake_run(cmd, **kwargs):
+        if "SPUSBHostDataType" in cmd and host:
+            return _make_subprocess_result(stdout=_FIXTURE.read_text(), returncode=rc)
+        return _make_subprocess_result(stdout="", returncode=rc)
+    return fake_run
+
+
+def test_usb_device_audit_reads_macos26_host_format():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_macos26()):
+        result = mod.check(_make_profile())
+    assert result.supported
+    devices = next(f for f in result.findings if f.data.get("check") == "usb_devices").data["devices"]
+    names = [d["name"] for d in devices]
+    assert "Opal C1" in names and "AX88179B" in names and "KB800 Kinesis Freestyle" in names
+    assert not any(n.endswith("Bus") for n in names)
+    hubs = next(f for f in result.findings if f.data.get("check") == "usb_hubs").data["hubs"]
+    assert len(hubs) == 5
+    storage = [f for f in result.findings if f.data.get("check") == "storage_devices"]
+    assert storage and storage[0].data["device_count"] == 1
+
+
+def test_usb_device_audit_hub_without_maker_is_not_warned():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_macos26()):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    flagged = [f for f in result.findings if f.data.get("check") == "no_vendor_devices"]
+    for f in flagged:
+        assert not any("hub" in d["name"].lower() for d in f.data["devices"])
+
+
+def test_usb_device_audit_empty_output_is_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_macos26(host=False)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason

@@ -35,6 +35,15 @@ class Module(ModuleBase):
 
         # Get USB devices
         usb_devices = self._get_usb_devices()
+        if usb_devices is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read the list of USB devices from this Mac "
+                    "(system_profiler gave no answer), so nothing was checked."
+                ),
+            )
         device_count = len(usb_devices)
 
         # Count USB hubs
@@ -42,7 +51,10 @@ class Module(ModuleBase):
         hub_count = len(hubs)
 
         # Find devices with no vendor info
-        no_vendor_devices = [d for d in usb_devices if not d.get("vendor")]
+        # (Hubs rarely carry a maker name, so they are not listed here.)
+        no_vendor_devices = [
+            d for d in usb_devices if not d.get("vendor") and not d.get("is_hub")
+        ]
 
         # Find storage devices
         storage_devices = [d for d in usb_devices if d.get("is_storage")]
@@ -50,7 +62,7 @@ class Module(ModuleBase):
         # Flag INFO for total USB devices count
         if device_count > 0:
             device_list = ", ".join(
-                f"{d.get('name', 'Unknown')} ({d.get('vendor', 'Unknown Vendor')})"
+                f"{d.get('name') or 'unnamed device'} ({d.get('vendor') or 'maker not listed'})"
                 for d in usb_devices
             )
             findings.append(
@@ -83,17 +95,13 @@ class Module(ModuleBase):
                     ),
                     description=(
                         f"Your computer sees {len(no_vendor_devices)} USB device(s) that "
-                        f"don't list a maker: {no_vendor_list}. This usually means the "
-                        "device is cheap, broken, or from a small company, but it can "
-                        "also happen if a device is trying to hide its identity. If you "
-                        "recognize these items (like a cheap charger or a USB stick you "
-                        "bought), they are likely fine. If you do not recognize them, "
-                        "unplug them and do not use them again.\n\n"
-                        "What to do: Unplug any USB devices you do not recognize. If "
-                        "you are unsure, leave them unplugged and ask a trusted tech-savvy "
-                        "friend to check them."
+                        f"don't list a maker: {no_vendor_list}. This is common for "
+                        "cheap or small-company accessories such as mice, keyboards and "
+                        "adapters, and is not a sign of a problem by itself. If you "
+                        "recognize these items, they are fine. If you do not recognize "
+                        "one, unplug it and ask someone you trust to look at it."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.usb_device_audit.no_vendor_devices",
                     data={
@@ -107,7 +115,7 @@ class Module(ModuleBase):
         # Flag INFO for USB storage devices
         if storage_devices:
             storage_list = ", ".join(
-                f"{d.get('name', 'Unknown')} ({d.get('vendor', 'Unknown Vendor')})"
+                f"{d.get('name') or 'unnamed device'} ({d.get('vendor') or 'maker not listed'})"
                 for d in storage_devices
             )
             findings.append(
@@ -136,8 +144,8 @@ class Module(ModuleBase):
                     title=f"USB hubs: {hub_count} found",
                     description=(
                         f"USB hubs detected: {hub_list}. "
-                        "Multiple daisy-chained hubs can cause power and stability issues on older Macs. "
-                        "Consider using a powered hub if experiencing connectivity problems."
+                        "Hubs are normal. If a device connected through a hub keeps "
+                        "disconnecting, a powered hub can help."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -222,19 +230,73 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_usb_devices(self) -> list[dict]:
-        """Get list of USB devices using system_profiler."""
-        devices = []
+    def _run_profiler(self, datatype: str) -> str | None:
         try:
             result = subprocess.run(
-                ["system_profiler", "SPUSBDataType"],
+                ["system_profiler", datatype],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                devices = self._parse_usb_output(result.stdout)
-        except OSError:
-            pass
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return result.stdout
+
+    def _get_usb_devices(self) -> list[dict] | None:
+        """Get USB devices, or None if the list couldn't be read.
+
+        macOS 26 only answers SPUSBHostDataType (SPUSBDataType prints nothing);
+        older macOS only answers SPUSBDataType.
+        """
+        out = self._run_profiler("SPUSBHostDataType")
+        if out is None:
+            out = self._run_profiler("SPUSBDataType")
+        if out is None:
+            return None
+        if "Bus:" in out or "USB Vendor ID:" in out:
+            return self._parse_usb_host_output(out)
+        return self._parse_usb_output(out)
+
+    def _parse_usb_host_output(self, output: str) -> list[dict]:
+        """Parse system_profiler SPUSBHostDataType: buses with nested devices.
+
+        Device headers are "Name:" lines indented 8+ spaces (buses sit at 4).
+        """
+        devices: list[dict] = []
+        current: dict | None = None
+        for line in output.split("\n"):
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            text = line.strip()
+            if text.endswith(":"):
+                if indent >= 8:
+                    name = text[:-1]
+                    current = {
+                        "name": name,
+                        "vendor": None,
+                        "is_hub": "hub" in name.lower(),
+                        "is_storage": any(
+                            w in name.lower() for w in ("storage", "flash drive", "disk")
+                        ),
+                    }
+                    devices.append(current)
+                else:
+                    current = None
+                continue
+            if current is None or ": " not in text:
+                continue
+            key, value = text.split(": ", 1)
+            value = value.strip()
+            if key == "Manufacturer" and value:
+                current["vendor"] = value
+            elif key == "Serial Number" and value and value != "Not Provided":
+                current["serial"] = value
+            elif key == "USB Vendor ID":
+                current["vendor_id"] = value
         return devices
 
     def _parse_usb_output(self, output: str) -> list[dict]:
