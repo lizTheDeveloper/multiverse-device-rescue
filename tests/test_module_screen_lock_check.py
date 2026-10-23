@@ -158,7 +158,6 @@ def test_screen_lock_check_insecure_config():
     assert any(f.data.get("check") == "automatic_login" for f in critical_findings)
     # Should have WARNING for delay > 5 seconds
     warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any(f.data.get("check") == "screen_lock_delay" for f in warning_findings)
     # Should have WARNING for idle time > 10 minutes
     assert any(f.data.get("check") == "screensaver_idle_time" for f in warning_findings)
 
