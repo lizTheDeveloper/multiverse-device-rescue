@@ -1,11 +1,11 @@
 import json
 import sys
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
+from rescue.models import Mode, Platform, RiskLevel, Severity, SystemProfile
 from rescue.registry import discover_modules
 
 
@@ -27,60 +27,61 @@ def _get_module():
     return next(m for m in modules if m.name == "win_startup_programs_audit")
 
 
+def _run_key(entries):
+    """Real `reg query ...\\Run` output: indented 'Name  REG_SZ  command' lines."""
+    out = "\nHKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\n"
+    for name, command in entries:
+        out += f"    {name}    REG_SZ    {command}\n"
+    return out + "\n"
+
+
+def _result(stdout="", returncode=0, stderr=""):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = stderr
+    r.returncode = returncode
+    return r
+
+
+REG_MISSING = "ERROR: The system was unable to find the specified registry key or value.\r\n"
+
+
 def _make_run_result(
-    cim_items=None,
-    registry_user_items=None,
-    registry_system_items=None,
-    startup_folder_items=None,
-    task_scheduler_items=None,
+    hkcu=(), hklm=(), folder=None, tasks=None, fail=(),
 ):
-    """Create a fake subprocess.run that returns appropriate results."""
-
+    """Fake subprocess.run. ``fail`` names sources that exit non-zero."""
     def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # PowerShell Get-CimInstance Win32_StartupCommand
-        if "powershell" in cmd_str and "Get-CimInstance" in cmd_str:
-            if cim_items is not None:
-                result.stdout = json.dumps(cim_items)
-            else:
-                result.stdout = "[]"
-
-        # PowerShell Get-ChildItem from startup folders
-        elif "powershell" in cmd_str and "GetFolderPath" in cmd_str:
-            if startup_folder_items is not None:
-                result.stdout = json.dumps(startup_folder_items)
-            else:
-                result.stdout = "[]"
-
-        # reg query commands
-        elif cmd[0] == "reg" and "query" in cmd_str:
-            if "HKCU" in cmd_str:
-                if registry_user_items is not None:
-                    result.stdout = registry_user_items
-                else:
-                    result.stdout = ""
-            elif "HKLM" in cmd_str:
-                if registry_system_items is not None:
-                    result.stdout = registry_system_items
-                else:
-                    result.stdout = ""
-
-        # schtasks query
-        elif "schtasks" in cmd_str and "query" in cmd_str:
-            if task_scheduler_items is not None:
-                result.stdout = task_scheduler_items
-            else:
-                result.stdout = ""
-
-        return result
-
+        c = " ".join(cmd)
+        if cmd[0] == "reg":
+            if "HKCU" in c:
+                if "hkcu" in fail:
+                    return _result("", 1, "ERROR: Access is denied.")
+                return _result(_run_key(hkcu))
+            if "WOW6432Node" in c:
+                return _result("", 1, REG_MISSING)
+            if "hklm" in fail:
+                return _result("", 1, "ERROR: Access is denied.")
+            return _result(_run_key(hklm))
+        if "GetFolderPath" in c:
+            if "folder" in fail:
+                return _result("", 1)
+            return _result(json.dumps(folder if folder is not None else []))
+        if "Get-ScheduledTask" in c:
+            if "tasks" in fail:
+                return _result("", 1)
+            return _result(json.dumps(tasks if tasks is not None else []))
+        return _result()
     return fake_run
+
+
+def _check(**kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result(**kw)):
+        return mod, mod.check(_make_profile())
+
+
+def _pf(n):
+    return [(f"Program{i}", f"C:\\Program Files\\Program{i}\\app.exe") for i in range(n)]
 
 
 def test_win_startup_programs_audit_discovered():
@@ -91,189 +92,132 @@ def test_win_startup_programs_audit_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_startup_programs_audit_no_items():
-    """Test when no startup items are found."""
-    mod = _get_module()
-    fake_run = _make_run_result()
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "enumeration_failed" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
+def test_no_items_found_is_a_real_empty_answer():
+    _, result = _check()
+    f = [f for f in result.findings if f.data.get("check") == "startup_programs_list"]
+    assert f and f[0].data["total_count"] == 0
 
 
-def test_win_startup_programs_audit_normal_count():
-    """Test with normal number of startup items (<15)."""
+def test_every_source_failing_is_not_clean():
     mod = _get_module()
-    cim_items = [
-        {"name": "Chrome", "command": "C:\\Program Files\\Google\\Chrome\\chrome.exe", "location": "C:\\Program Files\\Google\\Chrome", "user": "USER"},
-        {"name": "Firefox", "command": "C:\\Program Files\\Mozilla Firefox\\firefox.exe", "location": "C:\\Program Files\\Mozilla Firefox", "user": "USER"},
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
+    with patch("subprocess.run", side_effect=_make_run_result(fail=("hkcu", "hklm", "folder", "tasks"))):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have INFO listing but no excessive count warning
+    assert result.supported is False
+
+
+def test_one_source_failing_is_reported_and_the_rest_kept():
+    _, result = _check(hkcu=_pf(2), fail=("tasks",))
+    assert any(f.data.get("check") == "startup_programs_list" for f in result.findings)
+    cc = [f for f in result.findings if f.code == "performance.win_startup_programs_audit.couldnt_check"]
+    assert cc and "Task Scheduler" in cc[0].description
+
+
+def test_normal_count_has_no_excessive_finding():
+    _, result = _check(hkcu=_pf(2))
     assert any(f.data.get("check") == "startup_programs_list" for f in result.findings)
     assert not any(f.data.get("check") == "excessive_count" for f in result.findings)
 
 
-def test_win_startup_programs_audit_excessive_count():
-    """Test when excessive startup items are detected (>15)."""
-    mod = _get_module()
-    cim_items = [
-        {"name": f"Program{i}", "command": f"C:\\Program Files\\Program{i}\\app.exe", "location": f"C:\\Program Files\\Program{i}", "user": "USER"}
-        for i in range(20)
+def test_excessive_count_is_information():
+    _, result = _check(hkcu=_pf(25))
+    f = [f for f in result.findings if f.data.get("check") == "excessive_count"]
+    assert f and f[0].severity == Severity.INFO
+
+
+def test_names_with_spaces_are_read_whole():
+    _, result = _check(hkcu=[("Microsoft Teams Classic", "C:\\Program Files\\Teams\\t.exe")])
+    items = [f for f in result.findings if f.data.get("check") == "startup_programs_list"][0].data["items"]
+    assert items[0]["name"] == "Microsoft Teams Classic"
+
+
+def test_optional_apps_are_information_and_security_software_is_never_listed():
+    """Regression: Bitdefender/Kaspersky/McAfee/Avast/Avira (and drivers) were 'bloatware to disable'."""
+    entries = [
+        ("OneDrive", "C:\\Users\\u\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe /background"),
+        ("Discord", "C:\\Users\\u\\AppData\\Local\\Discord\\Update.exe --processStart Discord.exe"),
+        ("Bitdefender Agent", "C:\\Program Files\\Bitdefender\\Bitdefender Security\\bdagent.exe"),
+        ("Kaspersky", "C:\\Program Files (x86)\\Kaspersky Lab\\avp.exe"),
+        ("McAfee", "C:\\Program Files\\McAfee\\mcuicnt.exe"),
+        ("NvBackend", "C:\\Program Files\\NVIDIA Corporation\\nvbackend.exe"),
+        ("RtkAudUService", "C:\\Windows\\System32\\RtkAudUService64.exe"),
     ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
+    _, result = _check(hkcu=entries)
+    f = [f for f in result.findings if f.data.get("check") == "bloatware_detected"][0]
+    assert f.severity == Severity.INFO
+    assert sorted(i["name"] for i in f.data["items"]) == ["Discord", "OneDrive"]
+
+
+def test_substring_names_do_not_match_apps():
+    """'amd' inside 'Samdrive' or 'teams' inside 'steamsetup' is not that app."""
+    _, result = _check(hkcu=[("Samdrive", "C:\\Program Files\\Samdrive\\s.exe")])
+    assert not any(f.data.get("check") == "bloatware_detected" for f in result.findings)
+
+
+def test_suspicious_paths():
+    entries = [
+        ("SuspiciousApp", "C:\\Users\\USER\\AppData\\Local\\Temp\\malware.exe"),
+        ("AdwareApp", "C:\\Users\\USER\\Downloads\\adware.exe"),
+        ("TemplateTool", "C:\\Program Files\\Templates\\tool.exe"),
+    ]
+    _, result = _check(hkcu=entries)
+    f = [f for f in result.findings if f.data.get("check") == "suspicious_paths"][0]
+    assert f.severity == Severity.WARNING
+    assert sorted(i["name"] for i in f.data["items"]) == ["AdwareApp", "SuspiciousApp"]
+
+
+def test_multiple_sources_are_combined():
+    folder = [{"name": "shortcut.lnk", "path": "C:\\Users\\u\\Startup\\shortcut.lnk",
+               "command": "C:\\Users\\u\\Startup\\shortcut.lnk"}]
+    tasks = [{"name": "UpdaterTask", "path": "\\", "command": "C:\\Program Files\\U\\u.exe /run"}]
+    _, result = _check(hkcu=[("OneNote", "C:\\Program Files\\OneNote.exe")], hklm=[("Hw", "C:\\Program Files\\hw.exe")],
+                       folder=folder, tasks=tasks)
+    info = [f for f in result.findings if f.data.get("check") == "startup_programs_list"][0]
+    assert info.data["total_count"] == 4
+    assert "Task Scheduler (at sign-in): 1" in info.description
+
+
+def test_single_object_json_from_powershell_is_handled():
+    """ConvertTo-Json prints a bare object, not an array, for one item."""
+    mod = _get_module()
+    base = _make_run_result()
+
+    def run(cmd, **kw):
+        if "Get-ScheduledTask" in " ".join(cmd):
+            return _result(json.dumps({"name": "Solo", "path": "\\", "command": "C:\\Program Files\\S\\s.exe"}))
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "excessive_count" for f in result.findings)
-    excessive = [f for f in result.findings if f.data.get("check") == "excessive_count"]
-    assert excessive[0].severity == Severity.WARNING
+    info = [f for f in result.findings if f.data.get("check") == "startup_programs_list"][0]
+    assert info.data["total_count"] == 1
 
 
-def test_win_startup_programs_audit_bloatware_detection():
-    """Test detection of known bloatware."""
+def test_deduplication():
+    _, result = _check(hkcu=[("Chrome", "C:\\x\\chrome.exe")], hklm=[("Chrome", "C:\\x\\chrome.exe")])
+    info = [f for f in result.findings if f.data.get("check") == "startup_programs_list"][0]
+    assert info.data["total_count"] == 1
+
+
+def test_no_command_uses_powershell_7_only_flags():
+    seen = []
+    base = _make_run_result()
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
     mod = _get_module()
-    cim_items = [
-        {"name": "Microsoft Teams", "command": "C:\\Program Files\\Microsoft\\Teams\\Teams.exe", "location": "C:\\Program Files\\Microsoft\\Teams", "user": "USER"},
-        {"name": "OneDrive", "command": "C:\\Users\\USER\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe", "location": "C:\\Users\\USER\\AppData\\Local\\Microsoft\\OneDrive", "user": "USER"},
-        {"name": "Skype", "command": "C:\\Program Files\\Skype\\Phone\\Skype.exe", "location": "C:\\Program Files\\Skype\\Phone", "user": "USER"},
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "bloatware_detected" for f in result.findings)
-    bloatware = [f for f in result.findings if f.data.get("check") == "bloatware_detected"]
-    assert bloatware[0].severity == Severity.WARNING
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    assert not any("-AsArray" in c for c in seen)
 
 
-def test_win_startup_programs_audit_suspicious_paths():
-    """Test detection of startup items in suspicious paths."""
-    mod = _get_module()
-    cim_items = [
-        {
-            "name": "SuspiciousApp",
-            "command": "C:\\Users\\USER\\AppData\\Local\\Temp\\malware.exe",
-            "location": "C:\\Users\\USER\\AppData\\Local\\Temp",
-            "user": "USER",
-        },
-        {
-            "name": "AdwareApp",
-            "command": "C:\\Users\\USER\\Downloads\\adware.exe",
-            "location": "C:\\Users\\USER\\Downloads",
-            "user": "USER",
-        },
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "suspicious_paths" for f in result.findings)
-    suspicious = [f for f in result.findings if f.data.get("check") == "suspicious_paths"]
-    assert suspicious[0].severity == Severity.WARNING
-
-
-def test_win_startup_programs_audit_multiple_sources():
-    """Test startup items from multiple sources."""
-    mod = _get_module()
-    cim_items = [
-        {"name": "Chrome", "command": "C:\\Program Files\\Google\\Chrome\\chrome.exe", "location": "C:\\Program Files\\Google\\Chrome", "user": "USER"},
-    ]
-    registry_user = 'HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\n    OneNote    REG_SZ    C:\\Program Files\\Microsoft Office\\OneNote.exe\n'
-    startup_folder = [
-        {"name": "shortcut.lnk", "path": "C:\\Users\\USER\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\shortcut.lnk", "command": "C:\\Users\\USER\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\shortcut.lnk"},
-    ]
-    fake_run = _make_run_result(
-        cim_items=cim_items,
-        registry_user_items=registry_user,
-        startup_folder_items=startup_folder,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    info = [f for f in result.findings if f.data.get("check") == "startup_programs_list"]
-    assert len(info) > 0
-    # Should have items from multiple sources
-    assert info[0].data.get("total_count") >= 2
-
-
-def test_win_startup_programs_audit_deduplication():
-    """Test that duplicate startup items are removed."""
-    mod = _get_module()
-    cim_items = [
-        {"name": "Chrome", "command": "C:\\Program Files\\Google\\Chrome\\chrome.exe", "location": "C:\\Program Files\\Google\\Chrome", "user": "USER"},
-        {"name": "Chrome", "command": "C:\\Program Files\\Google\\Chrome\\chrome.exe", "location": "C:\\Program Files\\Google\\Chrome", "user": "USER"},  # Duplicate
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    info = [f for f in result.findings if f.data.get("check") == "startup_programs_list"]
-    # Should count as 1, not 2
-    assert info[0].data.get("total_count") == 1
-
-
-def test_win_startup_programs_audit_fix_excessive_count():
-    """Test fix recommendation for excessive startup items."""
-    mod = _get_module()
-    cim_items = [
-        {"name": f"Program{i}", "command": f"C:\\Program Files\\Program{i}\\app.exe", "location": f"C:\\Program Files\\Program{i}", "user": "USER"}
-        for i in range(20)
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("reduce" in a.title.lower() or "excessive" in a.title.lower() for a in fix.actions)
-
-
-def test_win_startup_programs_audit_fix_bloatware():
-    """Test fix recommendation for bloatware."""
-    mod = _get_module()
-    cim_items = [
-        {"name": "Microsoft Teams", "command": "C:\\Program Files\\Microsoft\\Teams\\Teams.exe", "location": "C:\\Program Files\\Microsoft\\Teams", "user": "USER"},
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("disable" in a.title.lower() for a in fix.actions)
-
-
-def test_win_startup_programs_audit_fix_suspicious_paths():
-    """Test fix recommendation for suspicious paths."""
-    mod = _get_module()
-    cim_items = [
-        {
-            "name": "SuspiciousApp",
-            "command": "C:\\Users\\USER\\AppData\\Local\\Temp\\malware.exe",
-            "location": "C:\\Users\\USER\\AppData\\Local\\Temp",
-            "user": "USER",
-        },
-    ]
-    fake_run = _make_run_result(cim_items=cim_items)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("suspicious" in a.title.lower() or "malware" in a.description.lower() for a in fix.actions)
-
-
-def test_win_startup_programs_audit_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
-
-    def error_run(cmd, **kwargs):
-        raise OSError("Command failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
-    assert any(f.data.get("check") == "enumeration_failed" for f in result.findings)
+def test_fix_actions():
+    mod, check = _check(hkcu=_pf(25) + [("Evil", "C:\\Users\\u\\AppData\\Local\\Temp\\e.exe"),
+                                         ("OneDrive", "C:\\Users\\u\\OneDrive.exe")])
+    fix = mod.fix(check, Mode.MANUAL)
+    titles = " ".join(a.title.lower() for a in fix.actions)
+    assert "reduce" in titles or "excessive" in titles
+    assert "suspicious" in titles
+    assert "disable" in titles
+    assert not any("services.msc" in a.description for a in fix.actions)
