@@ -25,6 +25,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "5s"
 
+    emits_codes = ["integrity.mail_config.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -65,11 +67,19 @@ class Module(ModuleBase):
         if accounts_info is None:
             findings.append(
                 Finding(
-                    title="Could not read your Mail account list",
-                    description="Unable to read Mail account configuration from defaults.",
+                    title="Couldn't read your Mail account list",
+                    description=(
+                        "On current versions of macOS, Mail's accounts are kept in the "
+                        "Internet Accounts database, which this checkup cannot read. So "
+                        "the number of accounts, which use the older POP protocol, and "
+                        "which are turned off were not checked. That is not the same as "
+                        "having no problems there. You can look yourself in Mail > "
+                        "Settings > Accounts."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
-                    data={"check": "mail_accounts", "count": 0, "pop_count": 0, "disabled_count": 0},
+                    code="integrity.mail_config.couldnt_check",
+                    data={"check": "mail_accounts", "count": None, "pop_count": None, "disabled_count": None},
                 )
             )
         else:
@@ -178,6 +188,19 @@ class Module(ModuleBase):
                         )
                     )
 
+            elif check == "mail_accounts" and finding.data.get("count") is None:
+                actions.append(
+                    Action(
+                        title="Check your Mail accounts yourself",
+                        description=(
+                            "This checkup could not read your Mail accounts. Open Mail > "
+                            "Settings > Accounts to see them and turn off any you don't recognize."
+                        ),
+                        risk_level=RiskLevel.SAFE,
+                        success=True,
+                    )
+                )
+
             elif check == "mail_accounts":
                 count = finding.data.get("count", 0)
                 pop_count = finding.data.get("pop_count", 0)
@@ -259,6 +282,8 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.mail", "MailAccounts"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -301,6 +326,8 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.mail", "AutoFetchingEnabled"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 enabled = result.stdout.strip()
