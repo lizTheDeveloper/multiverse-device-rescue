@@ -306,3 +306,42 @@ def test_time_machine_exclusions_parse_empty_output():
     output = "(\n)"
     result = mod._parse_exclusions_output(output)
     assert len(result) == 0
+
+
+def _fake_run_no_destination():
+    """Real macOS 26 with Time Machine never set up: tmutil prints
+    'tmutil: No destinations configured.' (exit 0) and ExcludeByPath is absent."""
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "ExcludeByPath" in cmd_str:
+            return _make_subprocess_result(stdout="", returncode=1)
+        if "destinationinfo" in cmd_str:
+            return _make_subprocess_result(stdout="tmutil: No destinations configured.\n")
+        if "isexcluded" in cmd_str:
+            return _make_subprocess_result(stdout="[Included]  /Users/test/Documents\n")
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_no_backup_drive_is_not_reported_as_everything_backed_up():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_no_destination()):
+        result = mod.check(_make_profile())
+    text = " ".join(f.title + " " + f.description for f in result.findings)
+    assert "All directories are included" not in text
+    assert any(f.data.get("check") == "no_destination" for f in result.findings)
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+
+
+def test_photos_library_path_is_the_real_one():
+    mod = _get_module()
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(" ".join(cmd) if isinstance(cmd, list) else cmd)
+        return _make_subprocess_result(stdout="[Included]\n")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        mod.check(_make_profile())
+    assert any("Photos Library.photoslibrary" in c for c in seen)
+    assert not any(c.endswith("/Photos Library") for c in seen)

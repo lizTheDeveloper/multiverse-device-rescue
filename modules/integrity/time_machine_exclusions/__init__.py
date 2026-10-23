@@ -29,6 +29,23 @@ class Module(ModuleBase):
 
         # Get all exclusions from defaults
         all_exclusions = self._get_all_exclusions()
+        has_destination = self._has_backup_destination()
+        if has_destination is False:
+            findings.append(
+                Finding(
+                    title="Time Machine has no backup drive set up",
+                    description=(
+                        "Time Machine is not set up with a backup drive on this Mac, "
+                        "so nothing is being backed up by it, whatever is or is not "
+                        "excluded below.\n\n"
+                        "What to do: Plug in an external drive, or open System "
+                        "Settings > General > Time Machine and choose a backup disk."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "no_destination"},
+                )
+            )
 
         # Critical directories to check
         critical_dirs = {
@@ -39,7 +56,7 @@ class Module(ModuleBase):
         # Important directories to check
         important_dirs = {
             "~/Pictures": "Pictures folder",
-            "~/Photos Library": "Photos Library",
+            "~/Pictures/Photos Library.photoslibrary": "Photos Library",
         }
 
         # Check critical directories
@@ -120,7 +137,14 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="No Time Machine exclusions configured",
-                    description="All directories are included in Time Machine backups.",
+                    description=(
+                        "No folders are listed as excluded from Time Machine."
+                        + (
+                            " Time Machine has no backup drive, so nothing is backed up yet."
+                            if has_destination is False
+                            else ""
+                        )
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "no_exclusions"},
@@ -169,6 +193,26 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
+    def _has_backup_destination(self) -> bool | None:
+        """False when `tmutil destinationinfo` says none is configured, True
+        when it lists one, None when it could not tell."""
+        try:
+            result = subprocess.run(
+                ["tmutil", "destinationinfo"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        text = (result.stdout or "") + (result.stderr or "")
+        if "No destinations configured" in text:
+            return False
+        if "Name" in text and "ID" in text:
+            return True
+        return None
+
     def _get_all_exclusions(self) -> list[str]:
         """Get all Time Machine exclusions via defaults read."""
         try:
@@ -181,6 +225,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0 and result.stdout.strip():
                 return self._parse_exclusions_output(result.stdout)
@@ -220,6 +266,8 @@ class Module(ModuleBase):
                 ["tmutil", "isexcluded", expanded_path],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
 
             if result.returncode == 0:
