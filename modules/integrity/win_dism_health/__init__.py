@@ -30,21 +30,21 @@ class Module(ModuleBase):
 
         # Check DISM component store health
         health_status = self._check_health()
-        if health_status is None:
+        if health_status is None or health_status.get("unknown"):
+            health_status = None
             findings.append(
                 Finding(
                     title="We could not check your Windows system files",
                     description=(
                         "We tried to check the health of your Windows system files, but "
-                        "the check could not run. "
-                        "This usually happens if the app doesn't have permission to do "
-                        "a deep scan. "
+                        "the check could not run (Windows' DISM tool needs administrator "
+                        "rights and an English-language Windows). "
                         "This is not the same as saying everything is fine; it just means "
                         "we couldn't look.\n\n"
                         "What to do: Close the app, then right-click it and choose Run as "
                         "administrator, and run the checkup again."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "health_check_failed"},
                 )
@@ -56,7 +56,8 @@ class Module(ModuleBase):
                     Finding(
                         title="Your Windows system files are damaged",
                         description=(
-                            "We found damage in the core files that Windows uses to run. "
+                            "Windows reports damage in the core files that it uses to run "
+                            "and says it cannot repair them by itself. "
                             "This can stop Windows Update from working and may cause other "
                             "system issues. "
                             "This is a serious problem that usually requires a system "
@@ -73,7 +74,7 @@ class Module(ModuleBase):
             elif health_status.get("repairable"):
                 findings.append(
                     Finding(
-                        title="Your Windows system files have minor damage",
+                        title="Your Windows system files have damage that Windows can repair",
                         description=(
                             "We found some damage in your Windows system files, but it "
                             "is repairable. "
@@ -84,7 +85,7 @@ class Module(ModuleBase):
                             "What to do: Open Command Prompt as Administrator and run: "
                             "DISM /Online /Cleanup-Image /RestoreHealth. It can take a while."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={"check": "repairable"},
                     )
@@ -92,11 +93,10 @@ class Module(ModuleBase):
             elif health_status.get("healthy"):
                 findings.append(
                     Finding(
-                        title="Component store is healthy",
+                        title="Windows reports its system file store is healthy",
                         description=(
-                            f"The Windows component store is healthy with no corruption detected. "
-                            f"Component store size: {health_status.get('store_size', 'unknown')}. "
-                            "Windows Update and feature updates should function normally."
+                            "Windows reports no corruption in its component store (the "
+                            "files Windows uses to update and repair itself)."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -123,7 +123,7 @@ class Module(ModuleBase):
                         "What to do: Close the app, then right-click it and choose Run as "
                         "administrator, and run the checkup again."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "analyze_failed"},
                 )
@@ -145,7 +145,7 @@ class Module(ModuleBase):
                             "What to do: Open Command Prompt as Administrator and run: "
                             "DISM /Online /Cleanup-Image /StartComponentCleanup"
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "cleanup_recommended",
@@ -171,55 +171,12 @@ class Module(ModuleBase):
                             "What to do: If you are low on space, open Command Prompt "
                             "as Administrator and run: DISM /Online /Cleanup-Image /StartComponentCleanup"
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "exceeds_10gb",
                             "store_size": store_info.get("store_size"),
                         },
-                    )
-                )
-
-        # Check for pending repairs
-        pending_repairs = self._check_pending_repairs()
-        if pending_repairs is not None and pending_repairs.get("has_pending"):
-            findings.append(
-                Finding(
-                    title="Windows has a repair waiting to finish",
-                    description=(
-                        "Windows has a repair task that started earlier but hasn't finished yet. "
-                        "This is usually harmless, but it can sometimes cause updates to pause. "
-                        "It often resolves itself after a restart."
-                        "\n\n"
-                        "What to do: Restart your computer. After it reboots, run this "
-                        "check again to see if the repair is complete."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "pending_repairs"},
-                )
-            )
-
-        # Check if Windows Update source files are available
-        windows_update_available = self._check_windows_update_source()
-        if windows_update_available is not None:
-            if not windows_update_available.get("available"):
-                findings.append(
-                    Finding(
-                        title="Windows Update may not be working properly",
-                        description=(
-                            "We couldn't confirm that Windows Update is running correctly. "
-                            "If Windows Update is off or broken, the system cannot download "
-                            "files needed to fix other problems. "
-                            "This might be due to a temporary internet issue or a setting "
-                            "that was turned off."
-                            "\n\n"
-                            "What to do: Check your internet connection. Then go to Settings "
-                            "> Windows Update to see if it is enabled and working."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check": "no_wu_source"},
                     )
                 )
 
@@ -399,155 +356,102 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _check_health(self) -> Optional[dict]:
-        """Run DISM CheckHealth command to get component store health status."""
+    def _run_dism(self, switch: str, timeout: int) -> Optional[str]:
+        """Run `Dism.exe /Online /Cleanup-Image <switch>`; None if it did not succeed.
+
+        Without administrator rights DISM prints "Error: 740 ... Elevated
+        permissions are required" and exits non-zero.
+        """
         try:
             result = subprocess.run(
-                ["Dism.exe", "/Online", "/Cleanup-Image", "/CheckHealth"],
+                ["Dism.exe", "/Online", "/Cleanup-Image", switch],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
             )
-            output = result.stdout + result.stderr
-            return _parse_health_output(output)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        return (result.stdout or "") + (result.stderr or "")
+
+    def _check_health(self) -> Optional[dict]:
+        """Run DISM /CheckHealth. None if it could not run."""
+        output = self._run_dism("/CheckHealth", 300)
+        return _parse_health_output(output) if output is not None else None
 
     def _analyze_component_store(self) -> Optional[dict]:
-        """Run DISM AnalyzeComponentStore to get component store size and cleanup status."""
-        try:
-            result = subprocess.run(
-                ["Dism.exe", "/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            output = result.stdout + result.stderr
-            return _parse_analyze_output(output)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Run DISM /AnalyzeComponentStore. None if it could not run."""
+        output = self._run_dism("/AnalyzeComponentStore", 600)
+        if output is None:
             return None
-
-    def _check_pending_repairs(self) -> Optional[dict]:
-        """Check if there are pending repairs in the component store."""
-        try:
-            # Query Windows event log for DISM pending repairs
-            ps_cmd = (
-                "Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='DISM'} "
-                "-MaxEvents 20 -ErrorAction SilentlyContinue | "
-                "Select-Object @{N='Message';E={$_.Message}} | "
-                "ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            output = result.stdout
-            return _parse_pending_repairs(output)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
-
-    def _check_windows_update_source(self) -> Optional[dict]:
-        """Check if Windows Update source files are available for repair."""
-        try:
-            # Check if Windows Update service is running and accessible
-            ps_cmd = "Get-Service wuauserv | Select-Object -ExpandProperty Status"
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return {"available": False}
-
-            status = result.stdout.strip().lower()
-            available = "running" in status or "stopped" in status  # Service exists
-            return {"available": available}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
+        info = _parse_analyze_output(output)
+        return None if info.get("unknown") else info
 
 
 def _parse_health_output(output: str) -> dict:
-    """Parse DISM /CheckHealth output to determine component store health."""
+    """Parse DISM /CheckHealth output (English).
+
+    Real strings: "No component store corruption detected.",
+    "The component store is repairable.", "The component store is not repairable."
+    ("unknown" is set when none of them appears, for example non-English Windows.)
+    """
     result = {
         "healthy": False,
         "repairable": False,
         "corrupted": False,
-        "store_size": "unknown",
+        "unknown": False,
     }
-
-    if not output.strip():
-        return result
-
-    output_lower = output.lower()
-
-    # Check health status messages
-    if "the component store is healthy" in output_lower:
+    lowered = " ".join(output.lower().split())
+    if "no component store corruption detected" in lowered:
         result["healthy"] = True
-    elif "the component store is repairable" in output_lower:
-        result["repairable"] = True
-    elif "the component store is corrupted" in output_lower:
+    elif "not repairable" in lowered or "component store is corrupt" in lowered:
         result["corrupted"] = True
-
-    # Try to extract store size if available
-    size_match = re.search(r"(\d+(?:,\d+)*)\s*(?:MB|GB|KB)", output, re.IGNORECASE)
-    if size_match:
-        result["store_size"] = size_match.group(0)
-
+    elif "component store is repairable" in lowered:
+        result["repairable"] = True
+    else:
+        result["unknown"] = True
     return result
 
 
 def _parse_analyze_output(output: str) -> dict:
-    """Parse DISM /AnalyzeComponentStore output for size and cleanup status."""
+    """Parse DISM /AnalyzeComponentStore output.
+
+    Real layout::
+
+        Windows Explorer Reported Size of Component Store : 7.12 GB
+        Actual Size of Component Store : 6.52 GB
+        ...
+        Component Store Cleanup Recommended : Yes
+
+    The "Explorer reported" size counts hard links twice, so only the actual
+    size is used.
+    """
     result = {
         "store_size": "unknown",
         "cleanup_recommended": False,
         "exceeds_10gb": False,
+        "unknown": False,
     }
-
-    if not output.strip():
+    m = re.search(
+        r"Actual Size of Component Store\s*:\s*([\d.,]+)\s*(KB|MB|GB|TB)",
+        output,
+        re.IGNORECASE,
+    )
+    cleanup = re.search(r"Component Store Cleanup Recommended\s*:\s*(\w+)", output, re.IGNORECASE)
+    if not m and not cleanup:
+        result["unknown"] = True
         return result
-
-    output_lower = output.lower()
-
-    # Look for cleanup recommendation
-    if "component cleanup is recommended" in output_lower or "cleanup is recommended" in output_lower:
-        result["cleanup_recommended"] = True
-
-    # Try to extract component store size
-    size_match = re.search(r"(\d+(?:,\d+)*\.?\d*)\s*(?:MB|GB|KB)", output, re.IGNORECASE)
-    if size_match:
-        size_str = size_match.group(0)
-        result["store_size"] = size_str
-
-        # Check if it exceeds 10GB
-        if "gb" in size_str.lower():
-            try:
-                size_num = float(size_str.split()[0].replace(",", ""))
-                if size_num > 10:
-                    result["exceeds_10gb"] = True
-            except (ValueError, IndexError):
-                pass
-
-    return result
-
-
-def _parse_pending_repairs(output: str) -> dict:
-    """Parse event log for pending DISM repairs."""
-    result = {"has_pending": False}
-
-    if not output.strip():
-        return result
-
-    output_lower = output.lower()
-
-    # Check for pending repair indicators
-    if "pending" in output_lower or "scheduled" in output_lower:
-        result["has_pending"] = True
-
+    if cleanup:
+        result["cleanup_recommended"] = cleanup.group(1).lower() == "yes"
+    if m:
+        number, unit = m.group(1), m.group(2).upper()
+        result["store_size"] = f"{number} {unit}"
+        try:
+            gb = float(number.replace(",", ""))
+            gb = {"KB": gb / 1024**2, "MB": gb / 1024, "GB": gb, "TB": gb * 1024}[unit]
+            result["exceeds_10gb"] = gb > 10
+        except ValueError:
+            pass
     return result

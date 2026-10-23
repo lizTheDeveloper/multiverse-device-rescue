@@ -26,145 +26,84 @@ def _get_module():
     return next(m for m in modules if m.name == "win_dism_health")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+_BANNER = """
+Deployment Image Servicing and Management tool
+Version: 10.0.22621.1
+
+Image Version: 10.0.22621.2428
+
+"""
+
+# Strings from DISM /CheckHealth (Microsoft docs / real runs)
+CHECK_HEALTHY = _BANNER + "No component store corruption detected.\nThe operation completed successfully.\n"
+CHECK_REPAIRABLE = _BANNER + "The component store is repairable.\nThe operation completed successfully.\n"
+CHECK_NOT_REPAIRABLE = _BANNER + "The component store is not repairable.\nThe operation completed successfully.\n"
+# Not elevated: exit code 740
+CHECK_NOT_ELEVATED = (
+    "\nDeployment Image Servicing and Management tool\nVersion: 10.0.22621.1\n\n"
+    "Error: 740\n\nElevated permissions are required to run DISM.\n"
+    "Use an elevated command prompt to complete these tasks.\n"
+)
 
 
-def _dism_output_healthy():
-    """DISM output showing healthy component store."""
-    return "The component store is healthy."
+def _analyze(explorer, actual, recommended):
+    return _BANNER + f"""[==========================100.0%==========================]
+
+Component Store (WinSxS) information:
+
+Windows Explorer Reported Size of Component Store : {explorer}
+
+Actual Size of Component Store : {actual}
+
+    Shared with Windows : 5.32 GB
+    Backups and Disabled Features : 1.07 GB
+    Cache and Temporary Data : 125.10 MB
+
+Date of Last Cleanup : 2023-03-01 14:28:54
+
+Number of Reclaimable Packages : 1
+Component Store Cleanup Recommended : {recommended}
+
+The operation completed successfully.
+"""
 
 
-def _dism_output_repairable():
-    """DISM output showing repairable corruption."""
-    return "The component store is repairable."
+ANALYZE_NORMAL = _analyze("7.12 GB", "6.52 GB", "No")
+ANALYZE_CLEANUP = _analyze("9.50 GB", "8.10 GB", "Yes")
+# Explorer reports >10 GB because hard links are counted twice; actual size is normal.
+ANALYZE_HARDLINKS = _analyze("12.40 GB", "7.00 GB", "No")
+ANALYZE_BIG = _analyze("16.00 GB", "15.50 GB", "No")
 
 
-def _dism_output_corrupted():
-    """DISM output showing corrupted component store."""
-    return "The component store is corrupted."
+def _result(stdout="", returncode=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = ""
+    r.returncode = returncode
+    return r
 
 
-def _dism_analyze_output_healthy_5gb():
-    """DISM analyze output showing healthy 5GB store."""
-    return """Component Store Cleanup Analysis
-
-    Component store size: 5000 MB
-    """
-
-
-def _dism_analyze_output_cleanup_8gb():
-    """DISM analyze output recommending cleanup at 8GB."""
-    return """Component Store Cleanup Analysis
-
-    Component store size: 8192 MB
-    Component cleanup is recommended.
-    """
+def _fake_run(check=CHECK_HEALTHY, analyze=ANALYZE_NORMAL, check_rc=0, analyze_rc=0):
+    def fake(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "CheckHealth" in cmd_str:
+            return _result(check, check_rc)
+        if "AnalyzeComponentStore" in cmd_str:
+            return _result(analyze, analyze_rc)
+        raise AssertionError(f"unexpected command {cmd}")
+    return fake
 
 
-def _dism_analyze_output_large_15gb():
-    """DISM analyze output showing large 15GB store."""
-    return """Component Store Cleanup Analysis
-
-    Component store size: 15.5 GB
-    """
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
 
 
-def _powershell_wu_service_running():
-    """Windows Update service is running."""
-    return "Running"
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
 
 
-def _powershell_wu_service_stopped():
-    """Windows Update service is stopped."""
-    return "Stopped"
-
-
-def _fake_run_healthy_5gb():
-    """DISM reports healthy store with 5GB size."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "CheckHealth" in cmd_str:
-                return _make_subprocess_result(_dism_output_healthy())
-            elif "AnalyzeComponentStore" in cmd_str:
-                return _make_subprocess_result(_dism_analyze_output_healthy_5gb())
-            elif "powershell" in cmd_str and "wuauserv" in cmd_str:
-                return _make_subprocess_result(_powershell_wu_service_running())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_repairable_8gb():
-    """DISM reports repairable corruption with 8GB store, cleanup recommended."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "CheckHealth" in cmd_str:
-                return _make_subprocess_result(_dism_output_repairable())
-            elif "AnalyzeComponentStore" in cmd_str:
-                return _make_subprocess_result(_dism_analyze_output_cleanup_8gb())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_corrupted():
-    """DISM reports corrupted component store."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "CheckHealth" in cmd_str:
-                return _make_subprocess_result(_dism_output_corrupted())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_large_store_15gb():
-    """DISM reports healthy but large 15GB store."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "CheckHealth" in cmd_str:
-                return _make_subprocess_result(_dism_output_healthy())
-            elif "AnalyzeComponentStore" in cmd_str:
-                return _make_subprocess_result(_dism_analyze_output_large_15gb())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_dism_error():
-    """DISM commands fail."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "Dism.exe" in cmd_str:
-                return _make_subprocess_result(stderr="Error", returncode=1)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_with_pending_repairs():
-    """DISM reports pending repairs."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "CheckHealth" in cmd_str:
-                return _make_subprocess_result(_dism_output_healthy())
-            elif "AnalyzeComponentStore" in cmd_str:
-                return _make_subprocess_result(_dism_analyze_output_healthy_5gb())
-            elif "powershell" in cmd_str and "wuauserv" in cmd_str:
-                return _make_subprocess_result(_powershell_wu_service_running())
-            elif "Get-WinEvent" in cmd_str:
-                return _make_subprocess_result('["Pending repair scheduled"]')
-        return _make_subprocess_result()
-    return fake_run
-
-
-def test_win_dism_health_discovered():
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_dism_health"
     assert mod.category == "integrity"
@@ -172,109 +111,89 @@ def test_win_dism_health_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_dism_health_healthy_5gb():
-    """Healthy component store at 5GB - no issues."""
+def test_healthy_store_is_reported_healthy():
+    result = _check()
+    assert _checks(result) == ["healthy"]
+    assert result.findings[0].severity == Severity.INFO
+
+
+def test_repairable_is_warning_not_critical():
+    result = _check(check=CHECK_REPAIRABLE)
+    f = next(f for f in result.findings if f.data["check"] == "repairable")
+    assert f.severity == Severity.WARNING
+    assert "repair" in f.title.lower()
+
+
+def test_not_repairable_is_critical_damage():
+    result = _check(check=CHECK_NOT_REPAIRABLE)
+    f = next(f for f in result.findings if f.data["check"] == "corrupted")
+    assert f.severity == Severity.CRITICAL
+    assert "damaged" in f.title.lower()
+
+
+def test_not_elevated_is_couldnt_check_not_silence():
+    result = _check(check=CHECK_NOT_ELEVATED, check_rc=740,
+                    analyze=CHECK_NOT_ELEVATED, analyze_rc=740)
+    assert _checks(result) == ["health_check_failed", "analyze_failed"]
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    assert "healthy" not in " ".join(f.title.lower() for f in result.findings)
+
+
+def test_unrecognised_output_is_couldnt_check():
+    # e.g. a non-English Windows: exit 0 but none of the English phrases
+    result = _check(check=_BANNER + "Es wurde keine Beschädigung gefunden.\n")
+    assert "health_check_failed" in _checks(result)
+    assert "healthy" not in _checks(result)
+
+
+def test_cleanup_recommended_parsed_from_real_line():
+    result = _check(analyze=ANALYZE_CLEANUP)
+    f = next(f for f in result.findings if f.data["check"] == "cleanup_recommended")
+    assert f.data["store_size"] == "8.10 GB"
+    assert f.severity == Severity.INFO
+
+
+def test_explorer_reported_size_with_hard_links_is_not_large():
+    result = _check(analyze=ANALYZE_HARDLINKS)
+    assert "exceeds_10gb" not in _checks(result)
+    assert "cleanup_recommended" not in _checks(result)
+
+
+def test_actual_size_over_10gb_is_info():
+    result = _check(analyze=ANALYZE_BIG)
+    f = next(f for f in result.findings if f.data["check"] == "exceeds_10gb")
+    assert f.severity == Severity.INFO
+
+
+def test_no_unrelated_wmi_or_event_queries():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    assert all("Dism.exe" in c for c in seen)
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy_5gb()):
-        result = mod.check(_make_profile())
-    # Should have at least one INFO finding
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    # Should mention healthy status
-    finding_strs = [f.description for f in result.findings]
-    assert any("healthy" in s.lower() for s in finding_strs)
+    for kw in ({}, {"check": CHECK_REPAIRABLE, "analyze": ANALYZE_CLEANUP},
+               {"check": CHECK_NOT_REPAIRABLE}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check_result = mod.check(_make_profile())
+        fix_result = mod.fix(check_result, Mode.AUTO)
+        assert len(fix_result.actions) > 0
+        for action in fix_result.actions:
+            assert action.risk_level == RiskLevel.SAFE
+            assert action.success is True
 
 
-def test_win_dism_health_repairable_with_cleanup():
-    """Repairable corruption with cleanup recommended - CRITICAL + WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_repairable_8gb()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have CRITICAL for repairable corruption
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    # Should have WARNING for cleanup recommended
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
+def test_subprocess_error_is_couldnt_check():
+    def boom(cmd, **kw):
+        raise OSError("missing")
 
-
-def test_win_dism_health_corrupted():
-    """Corrupted component store - CRITICAL."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_corrupted()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    assert "damaged" in critical_findings[0].title.lower()
-
-
-def test_win_dism_health_large_store_15gb():
-    """Healthy store but exceeds 10GB - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_large_store_15gb()):
-        result = mod.check(_make_profile())
-    # Should have INFO for healthy status but also WARNING for size
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(info_findings) > 0
-    if len(warning_findings) > 0:
-        assert any("10gb" in f.title.lower() or "larger" in f.title.lower() for f in warning_findings)
-
-
-def test_win_dism_health_dism_error():
-    """DISM commands fail."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_dism_error()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-
-
-def test_win_dism_health_fix_healthy():
-    """Fix action for healthy component store."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy_5gb()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_dism_health_fix_repairable():
-    """Fix action for repairable corruption."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_repairable_8gb()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_dism_health_fix_corrupted():
-    """Fix action for corrupted component store."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_corrupted()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_dism_health_multiple_checks():
-    """Running check multiple times produces consistent results."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy_5gb()):
-        result1 = mod.check(_make_profile())
-    with patch("subprocess.run", side_effect=_fake_run_healthy_5gb()):
-        result2 = mod.check(_make_profile())
-    assert len(result1.findings) == len(result2.findings)
-    if result1.findings and result2.findings:
-        assert result1.findings[0].severity == result2.findings[0].severity
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert _checks(result) == ["health_check_failed", "analyze_failed"]
