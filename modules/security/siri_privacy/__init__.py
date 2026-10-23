@@ -30,6 +30,7 @@ class Module(ModuleBase):
         "security.siri_privacy.siri_analytics",
         "security.siri_privacy.lockscreen_siri",
         "security.siri_privacy.siri_config_status",
+        "security.siri_privacy.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -59,7 +60,7 @@ class Module(ModuleBase):
             )
 
         # Check Hey Siri listening
-        hey_siri = self._read_defaults("com.apple.assistant.support", "Dictation Enabled")
+        hey_siri = self._read_defaults("com.apple.Siri", "VoiceTriggerUserEnabled")
         if hey_siri == "1":
             findings.append(
                 Finding(
@@ -73,9 +74,7 @@ class Module(ModuleBase):
             )
 
         # Check Siri Suggestions in Spotlight
-        siri_suggestions = self._read_defaults(
-            "com.apple.assistant.support", "Siri Data Collection Opt-In"
-        )
+        siri_suggestions = self._read_defaults("com.apple.Siri", "SuggestionsEnabled")
         if siri_suggestions == "1":
             findings.append(
                 Finding(
@@ -89,8 +88,9 @@ class Module(ModuleBase):
             )
 
         # Check Siri analytics/data sharing
+        # 1 means the person opted in to sharing Siri audio/data with Apple, 2 means declined.
         siri_analytics = self._read_defaults(
-            "com.apple.assistant.support", "Siri Analytics Opt-In"
+            "com.apple.assistant.support", "Siri Data Sharing Opt-In Status"
         )
         if siri_analytics == "1":
             findings.append(
@@ -128,12 +128,46 @@ class Module(ModuleBase):
                 )
             )
 
+        # Say which settings this Mac did not give an answer for.
+        unread = [
+            label
+            for label, value in (
+                ("whether Siri is on", siri_enabled),
+                ("'Hey Siri' listening", hey_siri),
+                ("Siri Suggestions", siri_suggestions),
+                ("Siri data sharing", siri_analytics),
+                ("Siri on the lock screen", lockscreen_siri),
+            )
+            if value is None
+        ]
+        if unread:
+            findings.append(
+                Finding(
+                    title="Some Siri settings could not be read",
+                    description=(
+                        "This Mac did not give an answer for: "
+                        + ", ".join(unread)
+                        + ". They were not checked, which is not the same as "
+                        "being off. You can see them in System Settings > Siri "
+                        "(Apple Intelligence & Siri on newer Macs)."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.siri_privacy.couldnt_check",
+                    data={"check": "couldnt_check", "unread": unread},
+                )
+            )
+
         # Report configuration status when no findings
-        if not findings:
+        if not [f for f in findings if f.data.get("check") != "couldnt_check"]:
             findings.append(
                 Finding(
                     title="Siri privacy configuration",
-                    description="Siri privacy settings are not currently enabled or accessible.",
+                    description=(
+                        "None of the Siri settings this check could read are turned on."
+                        if len(unread) < 5
+                        else "None of the Siri settings could be read."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.siri_privacy.siri_config_status",
@@ -223,7 +257,7 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _read_defaults(self, domain: str, key: str) -> str:
+    def _read_defaults(self, domain: str, key: str) -> str | None:
         """Read a macOS defaults value.
 
         Args:
@@ -231,18 +265,20 @@ class Module(ModuleBase):
             key: The preference key to read
 
         Returns:
-            The value as a string, or empty string if not found or error occurs
+            The value as a string, or None if it could not be read
         """
         try:
             result = subprocess.run(
                 ["defaults", "read", domain, key],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
-            # Key not found or domain doesn't exist - return empty
-            return ""
-        except OSError:
-            # Command not found or permission denied
-            return ""
+            # Key not found or domain doesn't exist
+            return None
+        except (OSError, subprocess.SubprocessError):
+            # Command not found, permission denied, or timed out
+            return None
