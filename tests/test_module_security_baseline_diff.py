@@ -291,3 +291,56 @@ def test_fix_does_not_tell_users_to_delete_unrecognised_entries(mod):
     fix = mod.fix(check, Mode.AUTO)
     action = next(a for a in fix.actions if a.data.get("check") == "new_persistence")
     assert "Identify first" in action.description
+
+
+# Real `netstat -an` output from macOS 26 (addresses are all local/wildcard).
+_NETSTAT_MAC = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  10.202.0.2.58018       17.253.4.223.443       ESTABLISHED
+tcp46      0      0  *.8765                 *.*                    LISTEN
+tcp4       0      0  127.0.0.1.9330         *.*                    LISTEN
+tcp6       0      0  *.62628                *.*                    LISTEN
+tcp4       0      0  *.62628                *.*                    LISTEN
+tcp46      0      0  *.52703                *.*                    LISTEN
+Active Internet connections (including servers)
+Active UNIX domain sockets
+Address          Type   Recv-Q Send-Q            Inode             Conn             Refs          Nextref Addr
+98b6268d29d9761f stream      0      0 e75961ebd3b527d2                0                0                0 /private/tmp/com.apple.launchd.4ArVH3dBaF/Listeners
+"""
+
+
+def test_listening_ports_ignore_unix_sockets_and_collapse_ephemeral_ports(mod):
+    def run(args, **kw):
+        if args[0] == "netstat":
+            return _Result(ok=True, stdout=_NETSTAT_MAC)
+        return _Result(ok=False)
+
+    with patch.object(_module_object(mod), "run", side_effect=run):
+        ports = mod._capture_listening_ports(_make_profile())
+    assert not any("Listeners" in p or "launchd" in p for p in ports)
+    assert "*.8765" in ports
+    # Ports above 49151 are picked fresh by the OS at each launch.
+    assert not any(p.endswith(".62628") or p.endswith(".52703") for p in ports)
+    assert len([p for p in ports if "high port" in p]) == 1
+
+
+def test_new_ephemeral_or_localhost_listener_is_not_a_new_port_finding(mod):
+    def before(args, **kw):
+        if args[0] == "netstat":
+            return _Result(ok=True, stdout="tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.52703 *.* LISTEN\n")
+        return _Result(ok=False)
+
+    def after(args, **kw):
+        if args[0] == "netstat":
+            return _Result(
+                ok=True,
+                stdout=(
+                    "tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.61111 *.* LISTEN\n"
+                    "tcp4 0 0 127.0.0.1.3000 *.* LISTEN\n"
+                ),
+            )
+        return _Result(ok=False)
+
+    _check(mod, before)
+    result = _check(mod, after)
+    assert _finding(result, "new_listening_port") is None

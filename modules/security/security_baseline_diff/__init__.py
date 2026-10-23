@@ -26,6 +26,7 @@ do not, which is how differential tools get ignored.
 """
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +74,24 @@ _WIN_EXTENSION_DIRS = [
     "~/AppData/Local/Google/Chrome/User Data/Default/Extensions",
     "~/AppData/Local/Microsoft/Edge/User Data/Default/Extensions",
 ]
+
+
+# Ports from here up are picked fresh by the operating system each time a
+# program starts (Apple's rapportd and symptomsd, for instance), so a different
+# one each run is normal and is recorded as a single "high port" entry.
+_EPHEMERAL_PORT_START = 49152
+
+
+def _normalise_listener(token: str) -> str:
+    """'*.52703' / '0.0.0.0:52703' -> '<host>.(high port)' for OS-chosen ports."""
+    port = re.split(r"[.:]", token)[-1]
+    if port.isdigit() and int(port) >= _EPHEMERAL_PORT_START:
+        return f"{token[: -len(port) - 1]}.(high port)"
+    return token
+
+
+def _is_loopback_listener(token: str) -> bool:
+    return token.startswith(("127.", "::1", "[::1]", "localhost"))
 
 
 class Module(ModuleBase):
@@ -324,21 +343,23 @@ class Module(ModuleBase):
 
     def _capture_listening_ports(self, profile: SystemProfile) -> list[str]:
         """Listening sockets, as 'address:port'. Never records process arguments."""
-        if profile.platform == Platform.WIN32:
-            result = run(["netstat", "-an"], timeout=_COMMAND_TIMEOUT)
-        else:
-            result = run(["netstat", "-an"], timeout=_COMMAND_TIMEOUT)
+        result = run(["netstat", "-an"], timeout=_COMMAND_TIMEOUT)
         if not result.ok:
             return []
 
         ports = set()
         for line in result.stdout.splitlines():
-            if "LISTEN" not in line.upper():
-                continue
             parts = line.split()
-            for token in parts:
+            # Only TCP rows whose state is exactly LISTEN (macOS/Linux) or
+            # LISTENING (Windows). Unix-socket rows (e.g. a path ending in
+            # ".../Listeners") are not network ports.
+            if len(parts) < 3 or not parts[0].lower().startswith("tcp"):
+                continue
+            if parts[-1].upper() not in ("LISTEN", "LISTENING"):
+                continue
+            for token in parts[1:]:
                 if (":" in token or "." in token) and any(c.isdigit() for c in token):
-                    ports.add(token)
+                    ports.add(_normalise_listener(token))
                     break
         return sorted(ports)
 
@@ -466,6 +487,15 @@ class Module(ModuleBase):
             code, label, severity = spec["code"], spec["label"], spec["severity"]
             before = set(previous.get(key) or [])
             after = set(current.get(key) or [])
+            if key == "listening_ports":
+                # Baselines saved before ephemeral ports were collapsed hold
+                # raw entries; compare both sides in the same form. A program
+                # listening only on this computer (localhost) cannot be reached
+                # from the network, so a new one is not reported here.
+                before = {_normalise_listener(p) for p in before}
+                after = {
+                    _normalise_listener(p) for p in after if not _is_loopback_listener(p)
+                }
             added = sorted(after - before)
             if not added:
                 continue
