@@ -1,3 +1,4 @@
+import re
 import subprocess
 from datetime import datetime
 from typing import Optional
@@ -25,6 +26,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_shadow_copies_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -34,16 +37,22 @@ class Module(ModuleBase):
         # Disabled start type stops restore points from being made.
         vss_disabled = not vss_running and self._vss_start_disabled()
 
-        # Check System Restore enabled status
-        restore_enabled = self._check_system_restore_enabled()
-
-        # Get shadow copy information
+        # Restore points and the space set aside for them. Both vssadmin
+        # commands need administrator rights; None means "couldn't read".
         shadow_info = self._get_shadow_copies()
-
-        # Get shadow copy storage information
         storage_info = self._get_shadow_storage()
 
-        # Determine critical issues
+        # System Restore is on for the system drive when Windows has space
+        # reserved for it there (or snapshots already exist).
+        if storage_info is not None:
+            restore_enabled = storage_info["system_drive_configured"] or bool(
+                shadow_info and shadow_info.get("count", 0) > 0
+            )
+        elif shadow_info is not None and shadow_info.get("count", 0) > 0:
+            restore_enabled = True
+        else:
+            restore_enabled = None  # could not be determined
+
         if vss_disabled:
             findings.append(
                 Finding(
@@ -64,64 +73,53 @@ class Module(ModuleBase):
                 )
             )
 
-        if (
-            not vss_running
-            and not restore_enabled
-            and (not shadow_info or shadow_info.get("count", 0) == 0)
-        ):
+        if restore_enabled is None:
             findings.append(
                 Finding(
-                    title="Your computer has no way to undo changes",
+                    title="Couldn't check System Restore",
                     description=(
-                        "We found that all of your computer's backup and recovery tools "
-                        "are turned off. "
-                        "This means if a file gets corrupted or deleted, you likely won't "
-                        "be able to restore it to a previous state. "
-                        "This is a serious risk because you have no safety net if something "
-                        "goes wrong with your data.\n\n"
-                        "What to do: You need to turn on System Restore. Right-click your "
-                        "main drive (usually C:) in File Explorer, select 'Properties', "
-                        "go to the 'System Protection' tab, and click 'Configure'. Turn "
-                        "on system protection and allocate some space (5-10% is good)."
+                        "The list of restore points and the space reserved for them "
+                        "could not be read (Windows' vssadmin tool needs administrator "
+                        "rights), so System Restore was not checked. That is not the same "
+                        "as it being off."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.INFO,
                     category=self.category,
-                    data={"check": "no_recovery_capability"},
+                    code="integrity.win_shadow_copies_check.couldnt_check",
+                    data={"check": "restore_unknown"},
                 )
             )
-
-        # Check System Restore status
-        if not restore_enabled:
+        elif restore_enabled is False:
             findings.append(
                 Finding(
                     title="System Restore is turned off",
                     description=(
-                        "System Restore is currently disabled. This feature allows you "
-                        "to roll back your computer to a previous state if something goes "
-                        "wrong. "
-                        "Without it, you can't easily undo accidental changes or recover "
-                        "from software issues. "
-                        "It is a helpful safety net that is usually on by default.\n\n"
+                        "No space is reserved for restore points on your main drive, so "
+                        "System Restore is off for it. Some new Windows PCs ship this way. "
+                        "With it on you can roll your computer back to an earlier state "
+                        "if something goes wrong; it does not replace backups.\n\n"
                         "What to do: Right-click your main drive (C:) in File Explorer, "
                         "select 'Properties', go to the 'System Protection' tab, and click "
                         "'Configure'. Select 'Turn on system protection' and click OK."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "restore_disabled"},
                 )
             )
 
         # Check shadow copy storage allocation
-        if storage_info:
+        if storage_info and storage_info.get("percent_allocated") is not None:
             percent_allocated = storage_info.get("percent_allocated", 0)
-            if 0 < percent_allocated < 5:
+            # Windows' own default maximum is a few percent, so only a
+            # sliver is worth mentioning.
+            if percent_allocated == 0:  # Windows prints (0%) below half a percent
                 findings.append(
                     Finding(
                         title="Backup storage space is very low",
                         description=(
-                            f"Your computer is only using {percent_allocated}% of its "
-                            "disk space for backup snapshots. "
+                            f"Windows is allowed to use only {percent_allocated}% of the drive "
+                            "for backup snapshots. "
                             "This is a very small amount. It means Windows can only keep "
                             "a few recent restore points before it has to delete the oldest "
                             "ones to make room. "
@@ -132,7 +130,7 @@ class Module(ModuleBase):
                             "click 'Configure'. Drag the slider to allocate at least 5-10% "
                             "of your disk space, then click OK."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "small_storage_allocation",
@@ -143,7 +141,7 @@ class Module(ModuleBase):
                 )
 
         # Add informational findings about restore points and shadow copies
-        if shadow_info:
+        if shadow_info is not None and shadow_info.get("count", 0) > 0:
             count = shadow_info.get("count", 0)
             oldest = shadow_info.get("oldest_date")
             newest = shadow_info.get("newest_date")
@@ -151,11 +149,8 @@ class Module(ModuleBase):
             info_msg = f"Found {count} shadow copy/restore point(s). "
             if oldest and newest:
                 info_msg += f"Oldest: {oldest}, Newest: {newest}. "
-            if storage_info:
-                info_msg += (
-                    f"Storage allocated: {storage_info.get('allocated_human', 'unknown')} "
-                    f"({storage_info.get('percent_allocated', 'unknown')}% of disk)."
-                )
+            if storage_info and storage_info.get("max_human"):
+                info_msg += f"Space Windows may use: {storage_info['max_human']}."
 
             findings.append(
                 Finding(
@@ -172,20 +167,30 @@ class Module(ModuleBase):
                     },
                 )
             )
-
-        # If no critical issues but also no findings, add a success message
-        if not findings:
+        elif restore_enabled and not any(f.severity != Severity.INFO for f in findings):
             findings.append(
                 Finding(
-                    title="System recovery tools are working",
+                    title="System Restore is set up",
                     description=(
-                        "Volume Shadow Copy Service is running and System Restore is enabled. "
-                        "Your system has recovery capability configured."
+                        "Windows has space reserved for restore points on your main "
+                        "drive. No restore points exist yet."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "vss_healthy"},
                 )
+            )
+
+        if restore_enabled is None and not any(
+            f.data.get("check") == "vss_disabled" for f in findings
+        ):
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows' restore-point tools could not be read (they need "
+                    "administrator rights), so nothing was checked."
+                ),
             )
 
         return CheckResult(module_name=self.name, findings=findings)
@@ -208,25 +213,6 @@ class Module(ModuleBase):
                             "This will allow Windows to create shadow copies for backups and recovery. "
                             "Note: If a ransomware attack disabled this, investigate the system thoroughly "
                             "before enabling it again."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
-            elif check == "no_recovery_capability":
-                actions.append(
-                    Action(
-                        title="Restore recovery capability",
-                        description=(
-                            "Your system has no recovery capability. "
-                            "Steps to restore: (1) Enable VSS: Open Services (services.msc) as Administrator, "
-                            "find 'Volume Shadow Copy', right-click and select Start, set Startup Type to Automatic. "
-                            "(2) Enable System Restore: Right-click C: drive > Properties > System Protection tab > "
-                            "Select drive and click Configure > adjust slider to allocate space for restore points > click OK. "
-                            "(3) Create a manual restore point: Type 'Create a restore point' in Windows Search > "
-                            "click Create button. "
-                            "If you suspect ransomware, scan the system thoroughly before enabling these features."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -341,36 +327,15 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return False
 
-    def _check_system_restore_enabled(self) -> bool:
-        """Check if System Restore is enabled via registry query."""
-        try:
-            result = subprocess.run(
-                [
-                    "reg",
-                    "query",
-                    "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore",
-                    "/v",
-                    "RPSessionInterval",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode != 0:
-                return False
-            # If registry key exists, System Restore is enabled
-            return True
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return False
-
     def _get_shadow_copies(self) -> Optional[dict]:
-        """Get shadow copy information via 'vssadmin list shadows'."""
+        """Get restore-point information via 'vssadmin list shadows' (needs admin)."""
         try:
             result = subprocess.run(
                 ["vssadmin", "list", "shadows"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -380,13 +345,14 @@ class Module(ModuleBase):
             return None
 
     def _get_shadow_storage(self) -> Optional[dict]:
-        """Get shadow copy storage information via 'vssadmin list shadowstorage'."""
+        """Get reserved space via 'vssadmin list shadowstorage' (needs admin)."""
         try:
             result = subprocess.run(
                 ["vssadmin", "list", "shadowstorage"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -397,84 +363,90 @@ class Module(ModuleBase):
 
 
 def _parse_shadow_copies(output: str) -> Optional[dict]:
-    """Parse output from 'vssadmin list shadows'."""
+    r"""Parse 'vssadmin list shadows'.
+
+    Real output has one block per snapshot::
+
+        Contents of shadow copy set ID: {...}
+           Contained 1 shadow copies at creation time: 10/23/2026 10:15:12 AM
+              Shadow Copy ID: {...}
+                 Original Volume: (C:)\\?\Volume{...}\
+                 Shadow Copy Volume: \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1
+
+    and "No items found that satisfy the query." when there are none.
+    The creation time is written in the PC's own date format.
+    """
     info = {"count": 0, "oldest_date": None, "newest_date": None}
 
     if not output.strip():
+        return None
+    if "no items found" in output.lower():
         return info
 
-    lines = output.split("\n")
-    shadow_count = 0
+    # Each snapshot has exactly one "Shadow Copy ID:" line ("Shadow Copy Volume:" is the same snapshot).
+    info["count"] = len(re.findall(r"^\s*Shadow Copy ID:", output, re.MULTILINE | re.IGNORECASE))
+
     dates = []
-
-    for line in lines:
-        # Try to get count from "Number of shadow copies on this system:" line
-        if "Number of shadow copies on this system:" in line:
+    for m in re.finditer(r"at creation time:\s*(.+)$", output, re.MULTILINE | re.IGNORECASE):
+        text = m.group(1).strip()
+        parsed = None
+        for fmt in ("%m/%d/%Y %I:%M:%S %p", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y %H:%M:%S"):
             try:
-                count_str = line.split(":", 1)[-1].strip()
-                shadow_count = int(count_str)
-            except (ValueError, IndexError):
-                pass
-        # Count shadows as fallback
-        elif "Shadow Copy ID:" in line or "Shadow Copy Volume:" in line:
-            shadow_count += 1
-        # Extract creation date
-        if "Creation time:" in line:
-            date_str = line.split("Creation time:", 1)[-1].strip()
-            if date_str:
-                dates.append(date_str)
-                try:
-                    # Try to parse the date for sorting
-                    parsed = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                    dates[-1] = (date_str, parsed)
-                except (ValueError, AttributeError):
-                    dates[-1] = (date_str, None)
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        dates.append((text, parsed))
 
-    info["count"] = shadow_count
-
-    # Sort dates and get oldest/newest
-    valid_dates = [d for d in dates if isinstance(d, tuple) and d[1] is not None]
-    if valid_dates:
-        valid_dates.sort(key=lambda x: x[1])
-        info["oldest_date"] = valid_dates[0][0]
-        info["newest_date"] = valid_dates[-1][0]
-    elif dates:
-        # If no parsed dates, use string representation
-        info["oldest_date"] = dates[0][0] if isinstance(dates[0], tuple) else dates[0]
-        info["newest_date"] = dates[-1][0] if isinstance(dates[-1], tuple) else dates[-1]
+    if dates:
+        if all(p is not None for _, p in dates):
+            ordered = sorted(dates, key=lambda d: d[1])
+            info["oldest_date"], info["newest_date"] = ordered[0][0], ordered[-1][0]
+        else:
+            info["oldest_date"], info["newest_date"] = dates[0][0], dates[-1][0]
 
     return info
 
 
 def _parse_shadow_storage(output: str) -> Optional[dict]:
-    """Parse output from 'vssadmin list shadowstorage'."""
-    info = {"allocated": 0, "allocated_human": "unknown", "percent_allocated": 0}
+    r"""Parse 'vssadmin list shadowstorage'.
+
+    Real output (one association per drive)::
+
+        Shadow Copy Storage association
+           For volume: (C:)\\?\Volume{...}\
+           Shadow Copy Storage volume: (C:)\\?\Volume{...}\
+           Used Shadow Copy Storage space: 1.234 GB (0%)
+           Allocated Shadow Copy Storage space: 1.5 GB (0%)
+           Maximum Shadow Copy Storage space: 24.99 GB (5%)
+
+    or "No items found that satisfy the query." when System Protection is off
+    everywhere. The percentages are shares of the volume's size.
+    """
+    info = {
+        "system_drive_configured": False,
+        "max_human": None,
+        "percent_allocated": None,
+        "associations": 0,
+    }
 
     if not output.strip():
+        return None
+    if "no items found" in output.lower():
         return info
 
-    lines = output.split("\n")
-
-    for line in lines:
-        # Look for allocation information
-        if "Used" in line and "out of" in line:
-            # Example: "Used: 10.20 GB out of 100.50 GB (10%)"
-            try:
-                parts = line.split("out of")
-                if len(parts) >= 2:
-                    right_part = parts[1].strip()
-                    # Extract allocated size
-                    allocated_str = right_part.split("(")[0].strip()
-                    info["allocated_human"] = allocated_str
-
-                    # Extract percentage
-                    if "(" in right_part and ")" in right_part:
-                        percent_str = right_part.split("(")[1].split(")")[0].replace("%", "").strip()
-                        try:
-                            info["percent_allocated"] = int(percent_str)
-                        except ValueError:
-                            pass
-            except (IndexError, ValueError):
-                pass
-
+    blocks = re.split(r"(?=^\s*For volume:)", output, flags=re.MULTILINE | re.IGNORECASE)
+    for block in blocks:
+        m = re.match(r"\s*For volume:\s*\(([A-Za-z]:)\)", block, re.IGNORECASE)
+        if not m:
+            continue
+        info["associations"] += 1
+        if m.group(1).upper() != "C:":
+            continue
+        info["system_drive_configured"] = True
+        mx = re.search(r"Maximum Shadow Copy Storage space:\s*([^\n(]+?)\s*(?:\((\d+)%\))?\s*$", block, re.MULTILINE | re.IGNORECASE)
+        if mx:
+            info["max_human"] = mx.group(1).strip()
+            if mx.group(2) is not None:
+                info["percent_allocated"] = int(mx.group(2))
     return info
