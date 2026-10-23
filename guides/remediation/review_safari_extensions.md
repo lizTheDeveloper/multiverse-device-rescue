@@ -8,12 +8,14 @@ remediates:
   - security.safari_extensions.extension_bloat
   - security.safari_extensions.content_blockers_enabled
   - security.safari_extensions.content_blockers_disabled
+  - security.safari_extensions.couldnt_check
 steps_for:
   security.safari_extensions.legacy_extensions: [1]
   security.safari_extensions.app_extensions: [2]
   security.safari_extensions.extension_bloat: [3]
   security.safari_extensions.content_blockers_enabled: [4]
   security.safari_extensions.content_blockers_disabled: [4]
+  security.safari_extensions.couldnt_check: [2]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4]
 monitoring_risk: true

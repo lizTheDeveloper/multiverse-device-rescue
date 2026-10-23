@@ -40,7 +40,7 @@ def _fake_run_no_extensions():
     def fake_run(cmd, **kwargs):
         # All pluginkit queries return empty (no extensions found)
         # Return returncode=1 to indicate no results found
-        return _make_subprocess_result(stdout="", returncode=1)
+        return _make_subprocess_result(stdout="")
     return fake_run
 
 
@@ -61,12 +61,12 @@ def _fake_run_with_app_extensions():
     def fake_run(cmd, **kwargs):
         if len(cmd) > 2 and "com.apple.Safari.extension" in cmd:
             return _make_subprocess_result(
-                stdout="/path/to/Adblock.app/Contents/PlugIns/Adblock.safariextension - (Safari Extension)\n"
-                       "/path/to/Privacy.app/Contents/PlugIns/Privacy.safariextension - (Safari Extension)\n"
-                       "/path/to/Speedup.app/Contents/PlugIns/Speedup.safariextension - (Safari Extension)\n"
+                stdout="     com.example.Adblock.Extension(1.0)\n"
+                       "     com.example.Privacy.Extension(1.0)\n"
+                       "     com.example.Speedup.Extension(1.0)\n"
             )
         elif len(cmd) > 2 and "com.apple.Safari.content-blocker" in cmd:
-            return _make_subprocess_result(stdout="", returncode=1)
+            return _make_subprocess_result(stdout="")
         return _make_subprocess_result(stdout="")
     return fake_run
 
@@ -77,10 +77,10 @@ def _fake_run_with_many_extensions():
         if len(cmd) > 2 and "com.apple.Safari.extension" in cmd:
             extensions = []
             for i in range(1, 8):
-                extensions.append(f"/path/to/Ext{i}.app/Contents/PlugIns/Ext{i}.safariextension - (Safari Extension)\n")
+                extensions.append(f"     com.example.Ext{i}.Extension(1.0)\n")
             return _make_subprocess_result(stdout="".join(extensions))
         elif len(cmd) > 2 and "com.apple.Safari.content-blocker" in cmd:
-            return _make_subprocess_result(stdout="", returncode=1)
+            return _make_subprocess_result(stdout="")
         return _make_subprocess_result(stdout="")
     return fake_run
 
@@ -90,8 +90,8 @@ def _fake_run_with_content_blockers():
     def fake_run(cmd, **kwargs):
         if len(cmd) > 2 and "com.apple.Safari.content-blocker" in cmd:
             return _make_subprocess_result(
-                stdout="/path/to/ContentBlocker1.app - (Content Blocker)\n"
-                       "/path/to/ContentBlocker2.app - (Content Blocker)\n"
+                stdout="+    com.example.Blocker1.ContentBlocker(1.0)\n"
+                       "     com.example.Blocker2.ContentBlocker(1.0)\n"
             )
         return _make_subprocess_result(stdout="")
     return fake_run
@@ -101,7 +101,7 @@ def _fake_run_no_content_blockers():
     """No content blockers enabled"""
     def fake_run(cmd, **kwargs):
         if len(cmd) > 2 and "com.apple.Safari.content-blocker" in cmd:
-            return _make_subprocess_result(stdout="", returncode=1)
+            return _make_subprocess_result(stdout="")
         return _make_subprocess_result(stdout="")
     return fake_run
 
@@ -195,7 +195,7 @@ def test_safari_extensions_content_blockers_disabled():
     # We need a fake that returns error for content-blocker query
     def fake_run(cmd, **kwargs):
         if len(cmd) > 2 and "com.apple.Safari.content-blocker" in cmd:
-            return _make_subprocess_result(stdout="", returncode=1)
+            return _make_subprocess_result(stdout="")
         return _make_subprocess_result(stdout="")
 
     with patch("subprocess.run", side_effect=fake_run):
@@ -256,7 +256,7 @@ def test_safari_extensions_fix_content_blockers():
     mod = _get_module()
     def fake_run(cmd, **kwargs):
         # Return empty for all queries
-        return _make_subprocess_result(stdout="", returncode=1)
+        return _make_subprocess_result(stdout="")
 
     with patch("subprocess.run", side_effect=fake_run):
         check = mod.check(_make_profile())
@@ -289,3 +289,64 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.safari_extensions.") for c in declared)
+
+
+# --- Real `pluginkit -mAD -p <kind>` output captured on macOS 26 (rc 0, empty when none) ---
+_REAL_EXT = "     org.zotero.SafariExtensionApp.SafariExtension(5.0.142)\n"
+_REAL_EXT_DISABLED = "-    com.example.Thing.SafariExtension(1.0)\n"
+
+
+def _fake_pluginkit(ext="", web="", blocker="", rc=0):
+    def fake_run(cmd, **kwargs):
+        out = {
+            "com.apple.Safari.extension": ext,
+            "com.apple.Safari.web-extension": web,
+            "com.apple.Safari.content-blocker": blocker,
+        }.get(cmd[-1], "")
+        return _make_subprocess_result(stdout=out, returncode=rc)
+    return fake_run
+
+
+def test_safari_extensions_reads_real_pluginkit_lines():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_pluginkit(ext=_REAL_EXT)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "app_extensions")
+    assert f.data["extensions"] == ["org.zotero.SafariExtensionApp.SafariExtension"]
+
+
+def test_safari_extensions_includes_web_extensions():
+    mod = _get_module()
+    web = "+    com.example.Web.Extension(2.0)\n"
+    with patch("subprocess.run", side_effect=_fake_pluginkit(ext=_REAL_EXT, web=web)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "app_extensions")
+    assert len(f.data["extensions"]) == 2
+
+
+def test_safari_extensions_turned_off_blocker_is_not_enabled():
+    mod = _get_module()
+    blocker = "-    com.example.Blocker.ContentBlocker(1.0)\n"
+    with patch("subprocess.run", side_effect=_fake_pluginkit(blocker=blocker)):
+        result = mod.check(_make_profile())
+    fs = [f for f in result.findings if f.data.get("check") == "content_blockers"]
+    assert len(fs) == 1 and fs[0].data["enabled"] is False
+    assert fs[0].severity == Severity.INFO
+
+
+def test_safari_extensions_pluginkit_failure_is_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_pluginkit(rc=1)):
+        result = mod.check(_make_profile())
+    assert result.supported is False and result.unsupported_reason
+
+
+def test_safari_extensions_partial_failure_says_so():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if cmd[-1] == "com.apple.Safari.web-extension":
+            return _make_subprocess_result(returncode=1)
+        return _make_subprocess_result(stdout=_REAL_EXT if cmd[-1].endswith("Safari.extension") else "")
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.code == "security.safari_extensions.couldnt_check" for f in result.findings)
