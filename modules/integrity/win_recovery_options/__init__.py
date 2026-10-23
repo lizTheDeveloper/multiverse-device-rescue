@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from datetime import datetime, timedelta
 from typing import Optional
@@ -26,6 +27,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_recovery_options.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -37,15 +40,17 @@ class Module(ModuleBase):
                     title="Could not check Windows Recovery Environment",
                     description=(
                         "We tried to check if your computer's built-in repair tool (WinRE) "
-                        "is working, but the check failed. This does not mean your computer "
+                        "is working, but the check failed (it needs administrator rights "
+                        "and an English-language Windows). This does not mean your computer "
                         "is broken; it just means we couldn't confirm "
                         "its status. This is not the same as saying everything is fine.\n\n"
                         "What to do: Try running the checkup again as an administrator. "
                         "If it still fails, you can manually check by searching for 'Create "
                         "a recovery drive' in the Start menu."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_recovery_options.couldnt_check",
                     data={"check": "winre_check_failed"},
                 )
             )
@@ -59,11 +64,11 @@ class Module(ModuleBase):
                             "turned off. This matters because if Windows fails to start, "
                             "you might not be able to access the tools needed to fix it. "
                             "\n\n"
-                            "What to do: Search for 'Create a recovery drive' in the Start "
-                            "menu and follow the prompts to ensure recovery options are "
-                            "enabled."
+                            "What to do: Open Command Prompt as administrator and run "
+                            "'reagentc /enable', or search for 'Create a recovery drive' in "
+                            "the Start menu to make a USB recovery drive."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={"check": "winre_disabled"},
                     )
@@ -97,8 +102,9 @@ class Module(ModuleBase):
                         "If it still fails, you can manually check by searching for 'Create "
                         "a restore point' in the Start menu."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_recovery_options.couldnt_check",
                     data={"check": "system_restore_check_failed"},
                 )
             )
@@ -108,14 +114,15 @@ class Module(ModuleBase):
                     Finding(
                         title="System Restore is disabled",
                         description=(
-                            "Your computer's System Restore feature is turned off. This "
+                            "Your computer's System Restore feature is turned off (some new "
+                            "Windows PCs ship this way). This "
                             "means you cannot roll back to a previous working state if "
                             "a bad update or new app breaks your system.\n\n"
                             "What to do: Search for 'Create a restore point' in the Start "
                             "menu, select your main drive, and click 'Configure' to turn "
                             "on System Restore."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "system_restore_disabled"},
                     )
@@ -134,8 +141,12 @@ class Module(ModuleBase):
                     )
                 )
 
-        # Check restore points
-        restore_points = self._get_restore_points()
+        # Check restore points (only meaningful when System Restore is on)
+        restore_points = (
+            self._get_restore_points()
+            if system_restore and system_restore.get("enabled")
+            else None
+        )
         if restore_points is not None:
             if len(restore_points) == 0:
                 findings.append(
@@ -143,21 +154,20 @@ class Module(ModuleBase):
                         title="No restore points available",
                         description=(
                             "System Restore is on, but there are no saved snapshots of "
-                            "your system to roll back to. If something goes wrong, you "
-                            "won't have a previous state to return to.\n\n"
-                            "What to do: Search for 'Create a restore point' in the Start "
-                            "menu, click 'Create', and name the point to save a current "
-                            "snapshot."
+                            "your system to roll back to yet. Windows creates them before "
+                            "updates and installs, so this is normal on a freshly set-up PC.\n\n"
+                            "What to do: To save one now, search for 'Create a restore point' "
+                            "in the Start menu, click 'Create', and name the point."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "no_restore_points"},
                     )
                 )
             else:
-                # Check age of most recent restore point
-                oldest_point = restore_points[-1]
-                point_age = oldest_point.get("age_days", float("inf"))
+                # restore_points is sorted newest first
+                latest_point = restore_points[0]
+                point_age = latest_point.get("age_days", 0)
 
                 if point_age > 30:
                     findings.append(
@@ -165,28 +175,26 @@ class Module(ModuleBase):
                             title=f"Latest restore point is {point_age} days old",
                             description=(
                                 f"Your most recent system snapshot is {point_age} days "
-                                f"old (created {oldest_point.get('creation_time', 'unknown')}). "
+                                f"old (created {latest_point.get('creation_time', 'unknown')}). "
                                 "If your system breaks now, rolling back would undo changes "
-                                "made in the last month, which might be too much.\n\n"
+                                "made since then.\n\n"
                                 "What to do: Search for 'Create a restore point' in the "
                                 "Start menu and create a new point to have a more recent "
                                 "backup state."
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             data={
                                 "check": "old_restore_point",
                                 "age_days": point_age,
-                                "creation_time": oldest_point.get("creation_time"),
+                                "creation_time": latest_point.get("creation_time"),
                             },
                         )
                     )
 
                 # Add info about restore points
                 summary = f"{len(restore_points)} restore point(s) available. "
-                if len(restore_points) > 0:
-                    latest = restore_points[0]
-                    summary += f"Most recent: {latest.get('creation_time', 'unknown')} ({latest.get('age_days', '?')} days old). "
+                summary += f"Most recent: {latest_point.get('creation_time', 'unknown')} ({point_age} days old). "
 
                 findings.append(
                     Finding(
@@ -204,6 +212,16 @@ class Module(ModuleBase):
                         },
                     )
                 )
+
+        if not winre_status and not system_restore:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows' recovery tools could not be read (they need "
+                    "administrator rights), so nothing was checked."
+                ),
+            )
 
         # Summary
         findings.append(
@@ -354,7 +372,8 @@ class Module(ModuleBase):
                 ["reagentc", "/info"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -364,38 +383,53 @@ class Module(ModuleBase):
             return None
 
     def _check_system_restore(self) -> Optional[dict]:
-        """Check if System Restore is enabled via vssadmin."""
+        """Whether System Restore is on for the system drive, from reserved snapshot space.
+
+        `vssadmin list shadowstorage` lists "For volume: (C:)..." when Windows
+        has space set aside for restore points there, and prints "No items
+        found" when System Protection is off everywhere. Needs administrator
+        rights; None when it can't be read.
+        """
         try:
             result = subprocess.run(
-                ["vssadmin", "list", "shadows"],
+                ["vssadmin", "list", "shadowstorage"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            # If vssadmin returns 0, System Restore is likely enabled
-            # (it would have snapshot volumes if enabled)
-            if result.returncode == 0:
-                # Check if there are any shadows listed
-                has_shadows = "Shadow Copy Volume" in result.stdout or "Shadow Copy ID" in result.stdout
-                return {"enabled": has_shadows or True}  # If command succeeds, assume enabled
-            return None
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        out = result.stdout
+        if re.search(r"For volume:\s*\(C:\)", out, re.IGNORECASE):
+            return {"enabled": True}
+        if "no items found" in out.lower() or "for volume:" in out.lower():
+            return {"enabled": False}
+        return None
 
     def _get_restore_points(self) -> Optional[list]:
-        """Get list of restore points via PowerShell Get-ComputerRestorePoint."""
+        """List restore points via Get-ComputerRestorePoint (needs admin).
+
+        CreationTime is a DMTF string ("20261023101500.123456-000"), so it is
+        converted to ISO text inside PowerShell.
+        """
+        ps_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            "ConvertTo-Json -Compress -InputObject @(Get-ComputerRestorePoint | "
+            "ForEach-Object { [pscustomobject]@{ Description = [string]$_.Description; "
+            "CreationTime = [Management.ManagementDateTimeConverter]::ToDateTime($_.CreationTime).ToString('s') } })"
+        )
         try:
-            ps_cmd = (
-                "Get-ComputerRestorePoint | Select-Object -First 10 "
-                "Description, CreationTime | ConvertTo-Json"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
+            if result.returncode != 0 or not result.stdout.strip():
                 return None
 
             return _parse_restore_points(result.stdout)
@@ -447,25 +481,32 @@ class Module(ModuleBase):
             return "Recovery status could not be fully assessed. Check admin privileges."
 
 
-def _parse_reagentc_output(output: str) -> dict:
-    """Parse reagentc /info output to determine WinRE status."""
-    info = {"enabled": False, "location": None}
+def _parse_reagentc_output(output: str) -> Optional[dict]:
+    r"""Parse English `reagentc /info` output; None when the status line is missing.
 
-    for line in output.split("\n"):
-        line = line.strip()
-        if "windows recovery environment" in line.lower():
-            # Line format: "Windows Recovery Environment (Windows RE) : Enabled" or "Disabled"
-            if "enabled" in line.lower():
+    Real layout::
+
+        Windows RE status:         Enabled
+        Windows RE location:       \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE
+    """
+    info = {"enabled": None, "location": None}
+
+    for line in output.splitlines():
+        key, sep, value = line.strip().partition(":")
+        if not sep:
+            continue
+        key_l = key.strip().lower()
+        value = value.strip()
+        if key_l == "windows re status":
+            if value.lower() == "enabled":
                 info["enabled"] = True
-            elif "disabled" in line.lower():
+            elif value.lower() == "disabled":
                 info["enabled"] = False
-        elif "recovery partition" in line.lower() or "location" in line.lower():
-            # Extract location info if present
-            if ":" in line:
-                parts = line.split(":", 1)
-                if len(parts) > 1:
-                    info["location"] = parts[1].strip()
+        elif key_l == "windows re location" and value:
+            info["location"] = value
 
+    if info["enabled"] is None:
+        return None
     return info
 
 
