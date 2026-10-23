@@ -32,6 +32,7 @@ class Module(ModuleBase):
         "security.gatekeeper_quarantine_check.quarantine_removed",
         "security.gatekeeper_quarantine_check.gatekeeper_assessment_failed",
         "security.gatekeeper_quarantine_check.gatekeeper_working",
+        "security.gatekeeper_quarantine_check.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -39,6 +40,39 @@ class Module(ModuleBase):
 
         # Check Gatekeeper status
         gatekeeper_enabled = self._check_gatekeeper_status()
+        sip_enabled = self._check_sip_status()
+        if gatekeeper_enabled is None and sip_enabled is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Neither the Gatekeeper nor the System Integrity Protection "
+                    "status could be read (spctl and csrutil failed or gave an "
+                    "unexpected answer), so nothing was checked. You can see the "
+                    "Gatekeeper setting in System Settings > Privacy & Security."
+                ),
+            )
+        not_read = []
+        if gatekeeper_enabled is None:
+            not_read.append("whether Gatekeeper is on")
+        if sip_enabled is None:
+            not_read.append("whether System Integrity Protection is on")
+        if not_read:
+            findings.append(
+                Finding(
+                    title="Couldn't check part of your Mac's protections",
+                    description=(
+                        "This check could not read " + " or ".join(not_read)
+                        + ". That is not the same as it being fine; the other "
+                        "findings cover only what could be read."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.gatekeeper_quarantine_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_read": not_read},
+                )
+            )
         if gatekeeper_enabled is False:
             findings.append(
                 Finding(
@@ -74,7 +108,6 @@ class Module(ModuleBase):
             )
 
         # Check SIP status
-        sip_enabled = self._check_sip_status()
         if sip_enabled is False:
             findings.append(
                 Finding(
@@ -109,6 +142,7 @@ class Module(ModuleBase):
             )
 
         # Check for apps with quarantine flags removed
+        self._quarantine_checked = []
         apps_without_quarantine = self._check_quarantine_flags()
         if apps_without_quarantine:
             findings.append(
@@ -121,7 +155,9 @@ class Module(ModuleBase):
                         f"{len(apps_without_quarantine)} app(s) do not carry macOS's "
                         "'downloaded from the internet' (quarantine) marker: "
                         f"{', '.join(sorted(apps_without_quarantine))}. "
-                        "This is normal and not a sign of tampering. Apps installed by an "
+                        "This check only looks at a short list of well-known apps "
+                        f"({', '.join(sorted(self._quarantine_checked))}) and only those "
+                        "installed here. This is normal and not a sign of tampering. Apps installed by an "
                         "installer package, by the app's own auto-updater, through Homebrew, "
                         "or copied from another Mac usually have no quarantine marker. "
                         "This check cannot tell whether a marker was ever present, so it is "
@@ -131,7 +167,11 @@ class Module(ModuleBase):
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.gatekeeper_quarantine_check.quarantine_removed",
-                    data={"check": "quarantine_removed", "apps": apps_without_quarantine},
+                    data={
+                        "check": "quarantine_removed",
+                        "apps": apps_without_quarantine,
+                        "checked": sorted(self._quarantine_checked),
+                    },
                 )
             )
 
@@ -260,12 +300,18 @@ class Module(ModuleBase):
                 ["/usr/sbin/spctl", "--status"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode != 0:
                 return None
             output = result.stdout.lower()
-            return "enabled" in output
+            # Real output: "assessments enabled" / "assessments disabled"
+            if "assessments disabled" in output:
+                return False
+            if "assessments enabled" in output:
+                return True
+            return None
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             return None
 
@@ -279,14 +325,23 @@ class Module(ModuleBase):
                 ["/usr/bin/csrutil", "status"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode != 0:
                 return None
             output = result.stdout.lower()
-            return "enabled" in output
+            # Real output: "System Integrity Protection status: enabled." / "...: disabled."
+            # (or "enabled (Custom Configuration)", "unknown (Custom Configuration)").
+            if "status: disabled" in output:
+                return False
+            if "status: enabled" in output:
+                return True
+            return None
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             return None
+
+    _quarantine_checked: list = []
 
     def _check_quarantine_flags(self) -> list[str]:
         """
@@ -318,6 +373,7 @@ class Module(ModuleBase):
                 app_path = apps_dir / app_name
                 if not app_path.exists():
                     continue
+                self._quarantine_checked.append(app_name)
 
                 # Check if quarantine xattr exists
                 try:
@@ -350,7 +406,8 @@ class Module(ModuleBase):
                 ["/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose", "/Applications/Safari.app"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             # Assessment succeeds if returncode is 0 or output contains accepted/valid indicators
             if result.returncode == 0:

@@ -335,6 +335,10 @@ def test_gatekeeper_quarantine_safari_never_listed_and_wording_neutral():
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
         if "xattr" in cmd_str:
             return _make_subprocess_result(stderr="No such xattr\n", returncode=1)
+        if "spctl" in cmd_str and "--status" in cmd_str:
+            return _make_subprocess_result(stdout="assessments enabled\n")
+        if "csrutil" in cmd_str:
+            return _make_subprocess_result(stdout="System Integrity Protection status: enabled.\n")
         return _make_subprocess_result()
 
     with patch("subprocess.run", side_effect=fake_run), \
@@ -354,3 +358,66 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.gatekeeper_quarantine_check.") for c in declared)
+
+
+def _status_run(spctl, csrutil, rc=0):
+    def fake_run(cmd, **kwargs):
+        text = spctl if "spctl" in cmd[0] and "--status" in cmd else csrutil if "csrutil" in cmd[0] else ""
+        if "--assess" in cmd:
+            return _make_subprocess_result(stderr="accepted\n")
+        return _make_subprocess_result(stdout=text, returncode=rc)
+    return fake_run
+
+
+def test_real_status_texts_are_read_exactly():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_status_run(
+            "assessments enabled\n", "System Integrity Protection status: enabled.\n")):
+        assert mod._check_gatekeeper_status() is True
+        assert mod._check_sip_status() is True
+    with patch("subprocess.run", side_effect=_status_run(
+            "assessments disabled\n", "System Integrity Protection status: disabled.\n")):
+        assert mod._check_gatekeeper_status() is False
+        assert mod._check_sip_status() is False
+
+
+def test_unrecognised_status_text_is_not_called_disabled():
+    """'unknown (Custom Configuration)' used to read as 'not enabled' -> CRITICAL SIP off."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_status_run(
+            "something new\n", "System Integrity Protection status: unknown (Custom Configuration).\n")):
+        assert mod._check_gatekeeper_status() is None
+        assert mod._check_sip_status() is None
+
+
+def test_both_statuses_unreadable_is_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_status_run("", "", rc=1)):
+        result = mod.check(_make_profile())
+    assert result.supported is False and result.unsupported_reason
+
+
+def test_one_status_unreadable_is_reported():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_status_run(
+            "assessments enabled\n", "", rc=0)), \
+            patch("pathlib.Path.exists", return_value=False):
+        result = mod.check(_make_profile())
+    assert any(f.code == "security.gatekeeper_quarantine_check.couldnt_check" for f in result.findings)
+    assert any(f.data.get("check") == "gatekeeper_enabled" for f in result.findings)
+
+
+def test_quarantine_note_names_the_short_list_it_looked_at():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "xattr" in cmd[0]:
+            return _make_subprocess_result(returncode=1)
+        return _status_run("assessments enabled\n", "System Integrity Protection status: enabled.\n")(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=fake_run), \
+            patch("pathlib.Path.exists", _fake_path_exists_applications()):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "quarantine_removed")
+    assert f.data["checked"]
+    assert "short list of well-known apps" in f.description
