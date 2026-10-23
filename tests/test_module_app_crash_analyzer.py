@@ -449,3 +449,84 @@ def test_parse_crash_files_invalid_file():
 
     result = module._parse_crash_files([mock_file])
     assert result == []
+
+
+# --- Regressions from a real Mac (macOS 26.3.1) -------------------------------------
+# Real .ips layout: line 1 is a JSON header, the rest is a JSON body with procPath and
+# exception.type. 20 `node` crashes from /opt/homebrew produced "remove the app".
+
+_IPS_NODE = (
+    '{"app_name":"node","timestamp":"2026-10-21 21:41:17.00 -0700","bug_type":"309","os_version":"macOS 26.3.1 (25D771280a)","name":"node"}\n'
+    '{"procPath":"/opt/homebrew/Cellar/node/25.0.0/bin/node","exception":{"type":"EXC_CRASH","signal":"SIGABRT"},"userID":501}\n'
+)
+_IPS_LOOKUP = (
+    '{"app_name":"LookupViewService","bundleID":"com.apple.LookupViewService","name":"LookupViewService"}\n'
+    '{"procPath":"/System/Library/PrivateFrameworks/Lookup.framework/Versions/A/XPCServices/LookupViewService.xpc/Contents/MacOS/LookupViewService","bundleInfo":{"CFBundleIdentifier":"com.apple.LookupViewService"},"exception":{"type":"EXC_GUARD"}}\n'
+)
+
+
+def _crash(app, content, hours=1):
+    return {
+        "file_path": f"/x/{app}.ips",
+        "exe_path": module_path(content),
+        "app_name": app,
+        "timestamp": datetime.now() - timedelta(hours=hours),
+        "crash_reason": "EXC_CRASH",
+        "is_system_process": _get_module()._is_system_process(app, content),
+    }
+
+
+def module_path(content):
+    return _get_module()._extract_path_and_identifier(content)[0]
+
+
+def test_ips_exception_type_and_path_are_read():
+    m = _get_module()
+    assert m._extract_crash_reason(_IPS_NODE) == "EXC_CRASH"
+    assert m._extract_path_and_identifier(_IPS_NODE)[0].startswith("/opt/homebrew/")
+
+
+def test_docker_and_mailspring_are_not_system_processes():
+    m = _get_module()
+    for name, path in (("Docker", "/Applications/Docker.app/Contents/MacOS/Docker"),
+                       ("Mailspring", "/Applications/Mailspring.app/Contents/MacOS/Mailspring")):
+        content = f"Process: {name} [1]\nPath: {path}\nIdentifier: com.example.{name}\n"
+        assert m._is_system_process(name, content) is False
+
+
+def test_system_path_is_system_process():
+    m = _get_module()
+    assert m._is_system_process("LookupViewService", _IPS_LOOKUP) is True
+
+
+def test_homebrew_cli_crash_advice_is_not_app_store():
+    m = _get_module()
+    crashes = [_crash("node", _IPS_NODE, hours=i + 1) for i in range(7)]
+    with patch.object(m, "_scan_crash_files", return_value=[MagicMock()] * 7), \
+         patch.object(m, "_parse_crash_files", return_value=crashes):
+        result = m.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "unstable_app")
+    assert f.data["origin"] == "homebrew"
+    assert "brew upgrade" in f.description
+    assert "App Store" not in f.description.split("What to do:")[1]
+    assert "remove the app" not in f.description
+
+
+def test_single_routine_system_helper_crash_is_not_a_warning():
+    m = _get_module()
+    crashes = [_crash("LookupViewService", _IPS_LOOKUP)]
+    with patch.object(m, "_scan_crash_files", return_value=[MagicMock()]), \
+         patch.object(m, "_parse_crash_files", return_value=crashes):
+        result = m.check(_make_profile())
+    assert not any(f.data.get("check") == "system_crashes" for f in result.findings)
+
+
+def test_unreadable_crash_folder_is_not_no_crashes(tmp_path):
+    m = _get_module()
+    d = MagicMock(spec=Path)
+    d.exists.return_value = True
+    d.glob.side_effect = PermissionError("denied")
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        with patch.object(m, "_scan_crash_files", wraps=lambda p: (setattr(m, "_scan_error", True), [])[1]):
+            result = m.check(_make_profile())
+    assert result.findings[0].code == "integrity.app_crash_analyzer.couldnt_check"
