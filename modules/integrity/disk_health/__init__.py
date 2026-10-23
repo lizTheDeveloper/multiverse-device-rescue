@@ -30,29 +30,42 @@ class Module(ModuleBase):
         # Get disk info from diskutil info /
         disk_info = self._get_disk_info()
         if not disk_info:
-            findings.append(
-                Finding(
-                    title="We could not check your disk health",
-                    description=(
-                        "The check tried to read basic information about your main storage "
-                        "drive, but the command failed. This means we don't know if the "
-                        "drive is healthy or not. It is not the same as saying everything "
-                        "is fine.\n\n"
-                        "What to do: Run the checkup again. If it fails again, open Disk "
-                        "Utility (Applications > Utilities) and run First Aid on your "
-                        "startup disk."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "disk_info_failed"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read basic information about the startup disk "
+                    "(diskutil failed or timed out), so disk health was not checked. "
+                    "You can run First Aid in Disk Utility (Applications > Utilities)."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Check SMART status
-        smart_status = disk_info.get("smart_status", "Unknown")
-        if smart_status != "Verified":
-            severity = Severity.CRITICAL if smart_status == "Failing" else Severity.WARNING
+        smart_status = disk_info.get("smart_status")
+        if smart_status in (None, "Not Supported"):
+            # Macs report no S.M.A.R.T. status for many internal (Apple) and
+            # external drives. That is "not reported", not "healthy" and not "failing".
+            findings.append(
+                Finding(
+                    title="Your disk doesn't report a health status",
+                    description=(
+                        "macOS didn't give a S.M.A.R.T. health status for the startup "
+                        "disk, so its health was not checked this way. That is not the "
+                        "same as the disk being healthy.\n\n"
+                        "What to do: Nothing urgent. Keep your backups up to date."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "smart_not_reported", "smart_status": smart_status},
+                )
+            )
+        elif smart_status != "Verified":
+            severity = (
+                Severity.CRITICAL
+                if smart_status in ("Failing", "About to Fail")
+                else Severity.WARNING
+            )
             findings.append(
                 Finding(
                     title=f"Your disk is reporting a problem ({smart_status})",
@@ -72,27 +85,25 @@ class Module(ModuleBase):
             )
 
         # Check disk type
-        disk_type = disk_info.get("disk_type", "Unknown")
+        disk_type = disk_info.get("disk_type") or "type not reported"
         is_ssd = disk_info.get("is_ssd")
 
         # Get free space percentage for context
-        free_pct_str = disk_info.get("free_pct_str", "unknown")
+        free_pct_str = disk_info.get("free_pct_str") or "not reported"
 
         # Add informational finding about disk type and health status
-        if findings:  # Only add if there are issues
+        if any(f.data.get("check") == "smart_status" for f in findings):
             findings[0].data["disk_type"] = disk_type
             findings[0].data["is_ssd"] = is_ssd
             findings[0].data["free_pct_str"] = free_pct_str
-        else:
-            # Add a positive finding if everything is OK
+        elif smart_status == "Verified":
             findings.append(
                 Finding(
                     title="Disk SMART status is healthy",
                     description=(
                         f"Disk type: {disk_type}. "
                         f"SMART status: {smart_status}. "
-                        f"Free space: {free_pct_str}. "
-                        "No issues detected."
+                        f"Free space: {free_pct_str}."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -170,6 +181,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                stdin=subprocess.DEVNULL,
+                timeout=30,
             )
             if result.returncode != 0:
                 return {}
@@ -198,22 +211,15 @@ def _parse_diskutil_info(output: str) -> dict:
         info["is_ssd"] = None
         info["disk_type"] = "Unknown"
 
-    # Extract free space information
-    free_match = re.search(r"Free Space:\s*([\d.]+\s*[KMGT]B)", output)
-    total_match = re.search(r"Total Size:\s*([\d.]+\s*[KMGT]B)", output)
-
-    if free_match and total_match:
-        free_str = free_match.group(1).strip()
-        # Try to parse and calculate percentage
-        free_bytes = _parse_size_string(free_str)
-        total_bytes = _parse_size_string(total_match.group(1).strip())
-        if total_bytes and free_bytes:
-            free_pct = (free_bytes / total_bytes) * 100
-            info["free_pct_str"] = f"{free_pct:.1f}% ({free_str} free)"
-        else:
-            info["free_pct_str"] = f"{free_str} free"
-    else:
-        info["free_pct_str"] = "unknown"
+    # Free space. APFS prints "Container Free Space: 50.3 GB (50267877376 Bytes) ...";
+    # older HFS+ Macs print "Free Space:" / "Total Size:".
+    free_bytes = _bytes_after(output, ("Container Free Space", "Volume Free Space", "Free Space"))
+    total_bytes = _bytes_after(output, ("Container Total Space", "Disk Size", "Total Size"))
+    if free_bytes is not None and total_bytes:
+        free_pct = free_bytes / total_bytes * 100
+        info["free_pct_str"] = f"{free_pct:.1f}% ({_fmt_gb(free_bytes)} free)"
+    elif free_bytes is not None:
+        info["free_pct_str"] = f"{_fmt_gb(free_bytes)} free"
 
     return info
 
@@ -229,3 +235,23 @@ def _parse_size_string(size_str: str) -> int:
 
     units = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
     return int(value * units.get(unit, 1))
+
+
+def _bytes_after(output: str, labels) -> int | None:
+    """Byte count for the first label found: '(50267877376 Bytes)' or '256 GB'."""
+    for label in labels:
+        m = re.search(rf"^\s*{re.escape(label)}:\s*(.+)$", output, re.MULTILINE)
+        if not m:
+            continue
+        line = m.group(1)
+        exact = re.search(r"\((\d+) Bytes\)", line)
+        if exact:
+            return int(exact.group(1))
+        approx = re.match(r"\s*([\d.]+\s*[KMGT]B)", line)
+        if approx:
+            return _parse_size_string(approx.group(1)) or None
+    return None
+
+
+def _fmt_gb(n: int) -> str:
+    return f"{n / 1024**3:.1f} GB" if n < 1024**4 else f"{n / 1024**4:.1f} TB"

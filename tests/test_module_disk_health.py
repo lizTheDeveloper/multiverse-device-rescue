@@ -329,11 +329,10 @@ def test_disk_health_diskutil_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_diskutil_error()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have warning about failed disk info
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert "could not check" in warning_findings[0].title
+    # A failed diskutil is "couldn't check", not a finding about the disk
+    assert result.supported is False
+    assert result.unsupported_reason
+    assert not result.findings
 
 
 def test_disk_health_fix_critical():
@@ -395,3 +394,46 @@ def test_disk_health_multiple_checks():
     # Results should be the same
     assert len(result1.findings) == len(result2.findings)
     assert result1.findings[0].severity == result2.findings[0].severity
+
+
+# Real `diskutil info /` lines on an APFS Mac (macOS 26): no "Free Space:" or
+# "Total Size:" lines, bytes in parentheses.
+APFS = """   Volume Name:               Macintosh HD
+   SMART Status:              Verified
+   Disk Size:                 994.7 GB (994662584320 Bytes) (exactly 1942700360 512-Byte-Units)
+   Container Total Space:     994.7 GB (994662584320 Bytes) (exactly 1942700360 512-Byte-Units)
+   Container Free Space:      50.3 GB (50267877376 Bytes) (exactly 98179448 512-Byte-Units)
+   Solid State:               Yes
+"""
+
+
+def _run_with(text):
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result(stdout=text)
+    return fake_run
+
+
+def test_apfs_free_space_is_read_from_container_lines():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(APFS)):
+        result = mod.check(_make_profile())
+    f = result.findings[0]
+    assert "5.1% (46.8 GB free)" in f.description
+    assert "unknown" not in f.description.lower()
+
+
+def test_smart_not_supported_is_not_a_disk_problem():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(APFS.replace("Verified", "Not Supported"))):
+        result = mod.check(_make_profile())
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)
+    assert any("doesn't report a health status" in f.title for f in result.findings)
+
+
+def test_missing_smart_line_is_not_called_healthy():
+    mod = _get_module()
+    text = "\n".join(l for l in APFS.splitlines() if "SMART" not in l)
+    with patch("subprocess.run", side_effect=_run_with(text)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "disk_healthy" for f in result.findings)
+    assert any(f.data.get("check") == "smart_not_reported" for f in result.findings)
