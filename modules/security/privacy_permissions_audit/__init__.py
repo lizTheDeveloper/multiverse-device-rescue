@@ -32,6 +32,7 @@ class Module(ModuleBase):
         "kTCCServiceAccessibility": "Accessibility",
         "kTCCServiceSystemPolicyAllFiles": "Full Disk Access",
         "kTCCServiceAddressBook": "Contacts",
+        "kTCCServiceListenEvent": "Input Monitoring",
     }
 
     emits_codes = [
@@ -41,6 +42,8 @@ class Module(ModuleBase):
         "security.privacy_permissions_audit.accessibility_access",
         "security.privacy_permissions_audit.full_disk_access",
         "security.privacy_permissions_audit.contacts_access",
+        "security.privacy_permissions_audit.input_monitoring_access",
+        "security.privacy_permissions_audit.couldnt_check",
         "security.privacy_permissions_audit.excessive_camera",
         "security.privacy_permissions_audit.excessive_microphone",
         "security.privacy_permissions_audit.camera_microphone_combo",
@@ -55,6 +58,7 @@ class Module(ModuleBase):
         "kTCCServiceAccessibility": "accessibility_access",
         "kTCCServiceSystemPolicyAllFiles": "full_disk_access",
         "kTCCServiceAddressBook": "contacts_access",
+        "kTCCServiceListenEvent": "input_monitoring_access",
     }
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -64,20 +68,58 @@ class Module(ModuleBase):
         system_db = "/Library/Application Support/com.apple.TCC/TCC.db"
         user_db = str(Path.home() / "Library/Application Support/com.apple.TCC/TCC.db")
 
-        # Collect all apps per service
+        # Collect all apps per service. The permission databases are protected by
+        # macOS itself, so a program without Full Disk Access can't read them.
         services_data = {}
+        unreadable = set()
+        any_read = False
         for service, display_name in self.TCC_SERVICES.items():
             system_apps = self._query_tcc(system_db, service)
             user_apps = self._query_tcc(user_db, service)
-            all_apps = list(set(system_apps + user_apps))
+            if system_apps is None:
+                unreadable.add("the Mac-wide permission list")
+            if user_apps is None:
+                unreadable.add("your own permission list")
+            if system_apps is not None or user_apps is not None:
+                any_read = True
+            all_apps = list(set((system_apps or []) + (user_apps or [])))
             if all_apps:
                 services_data[service] = {
                     "display_name": display_name,
                     "apps": sorted(all_apps),
                 }
 
+        if not any_read:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "macOS keeps the list of which apps may use your camera, "
+                    "microphone and screen in a protected database, and this check "
+                    "couldn't open it (it needs Full Disk Access). Nothing was "
+                    "checked. You can look yourself in System Settings > Privacy & Security."
+                ),
+            )
+
+        if unreadable:
+            findings.append(
+                Finding(
+                    title="Couldn't read part of the permission list",
+                    description=(
+                        "This check could not read " + " or ".join(sorted(unreadable))
+                        + " (macOS protects it; it needs Full Disk Access). The "
+                        "permissions below are only the ones that could be read."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.privacy_permissions_audit.couldnt_check",
+                    data={"check": "couldnt_check", "not_read": sorted(unreadable)},
+                )
+            )
+
         if not services_data:
-            return CheckResult(module_name=self.name, findings=[])
+            return CheckResult(module_name=self.name, findings=findings)
 
         # Add INFO findings for each service with apps
         for service, data in services_data.items():
@@ -85,25 +127,12 @@ class Module(ModuleBase):
             apps = data["apps"]
             app_list = ", ".join(apps)
             check_name = self.SERVICE_CODE_SUFFIX.get(service, f"{service.lower()}_access")
-            if service == "kTCCServiceCamera":
-                code = "security.privacy_permissions_audit.camera_access"
-            elif service == "kTCCServiceMicrophone":
-                code = "security.privacy_permissions_audit.microphone_access"
-            elif service == "kTCCServiceScreenCapture":
-                code = "security.privacy_permissions_audit.screen_recording_access"
-            elif service == "kTCCServiceAccessibility":
-                code = "security.privacy_permissions_audit.accessibility_access"
-            elif service == "kTCCServiceSystemPolicyAllFiles":
-                code = "security.privacy_permissions_audit.full_disk_access"
-            elif service == "kTCCServiceAddressBook":
-                code = "security.privacy_permissions_audit.contacts_access"
-            else:
-                code = None
+            code = f"security.privacy_permissions_audit.{check_name}"
             findings.append(
                 Finding(
-                    title=f"{display_name} access: {len(apps)} app(s)",
+                    title=f"{display_name}: {len(apps)} app(s) allowed",
                     description=(
-                        f"{len(apps)} app(s) have been granted {display_name} access: "
+                        f"{len(apps)} app(s) are allowed {display_name}: "
                         f"{app_list}. "
                         f"Review in System Settings > Privacy & Security to ensure only "
                         f"trusted apps have access."
@@ -133,14 +162,14 @@ class Module(ModuleBase):
                     title=f"Many apps can use your camera ({len(camera_apps)})",
                     description=(
                         f"Your Mac allows {len(camera_apps)} apps to use your camera. "
-                        "This is more than usual, but it doesn't mean someone is spying "
+                        "That is a lot, but it doesn't mean someone is spying "
                         "on you right now. It just means many apps have permission to "
                         "turn on the camera if they want to.\n\n"
                         "What to do: Open System Settings > Privacy & Security > Camera. "
                         "Look at the list and turn off the switch for any app you don't "
                         "use or don't recognize."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.privacy_permissions_audit.excessive_camera",
                     data={
@@ -158,14 +187,14 @@ class Module(ModuleBase):
                     title=f"Many apps can use your microphone ({len(microphone_apps)})",
                     description=(
                         f"Your Mac allows {len(microphone_apps)} apps to use your microphone. "
-                        "This is more than usual, but it doesn't mean someone is listening "
+                        "That is a lot, but it doesn't mean someone is listening "
                         "to you right now. It just means many apps have permission to "
                         "turn on the microphone if they want to.\n\n"
                         "What to do: Open System Settings > Privacy & Security > Microphone. "
                         "Look at the list and turn off the switch for any app you don't "
                         "use or don't recognize."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.privacy_permissions_audit.excessive_microphone",
                     data={
@@ -197,7 +226,7 @@ class Module(ModuleBase):
                         "the Camera and Microphone lists. Turn off access for any app "
                         "you don't trust."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.privacy_permissions_audit.camera_microphone_combo",
                     data={
@@ -229,7 +258,7 @@ class Module(ModuleBase):
                         "the Screen Recording and Accessibility lists. Turn off access "
                         "for any app you don't recognize or trust."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.privacy_permissions_audit.screen_accessibility_combo",
                     data={
@@ -343,35 +372,26 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _query_tcc(self, db_path: str, service: str) -> list[str]:
+    def _query_tcc(self, db_path: str, service: str) -> list[str] | None:
         """Query TCC database for apps with a specific service access.
 
-        Args:
-            db_path: Path to TCC.db file
-            service: TCC service identifier (e.g., 'kTCCServiceCamera')
-
-        Returns:
-            List of app bundle identifiers with the specified service access.
-            Returns [] on any failure (permission denied, file not found, etc).
+        Returns the app identifiers, or None when the database couldn't be read
+        (permission denied, missing, locked, timeout): "couldn't read" is not "nobody".
         """
         try:
             result = subprocess.run(
                 [
                     "sqlite3",
-                    db_path,
+                    f"file:{db_path}?mode=ro",
                     f"SELECT client FROM access WHERE service='{service}' AND auth_value=2",
                 ],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
-            if result.returncode != 0:
-                return []
-            apps = []
-            for line in result.stdout.strip().split("\n"):
-                if line:
-                    apps.append(line)
-            return apps
-        except OSError:
-            return []
-        except Exception:
-            return []
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        return [line for line in result.stdout.strip().split("\n") if line]
