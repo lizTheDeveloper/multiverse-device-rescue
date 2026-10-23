@@ -195,8 +195,8 @@ def test_disk_permissions_repair_tmp_permissions():
     assert len(tmp_findings) > 0
 
 
-def test_disk_permissions_repair_usr_local_root():
-    """Check /usr/local owned by root (Homebrew issue)."""
+def test_disk_permissions_repair_usr_local_root_is_stock_macos_not_a_problem():
+    """/usr/local is root:wheel on a stock Mac (real: drwxr-xr-x root wheel); not a finding."""
     mod = _get_module()
 
     def mock_stat(path_self):
@@ -218,8 +218,8 @@ def test_disk_permissions_repair_usr_local_root():
                 with patch("pathlib.Path.owner", return_value="testuser"):
                     with patch("os.access", return_value=True):
                         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("issue") == "usr_local_root_owned" for f in result.findings)
+    assert not any(f.data.get("issue") == "usr_local_root_owned" for f in result.findings)
+    assert not any(f.severity != Severity.INFO for f in result.findings)
 
 
 def test_disk_permissions_repair_fix_is_informational():
