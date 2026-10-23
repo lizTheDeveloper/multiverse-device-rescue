@@ -75,14 +75,34 @@ def test_hostname_check_inconsistent_names():
     with patch("subprocess.run", side_effect=_fake_run("MyMac", "othername", "othername")):
         result = mod.check(_make_profile())
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any("don't match" in f.title.lower() for f in warnings)
+    # Different names are not a danger: INFO, not a warning.
+    assert not [f for f in result.findings if f.severity == Severity.WARNING]
+    assert any("don't match" in f.title.lower() for f in result.findings)
+
+
+def test_apples_own_default_naming_is_not_a_warning():
+    """Real scutil output on a stock Mac: macOS derives the LocalHostName from the
+    ComputerName (space -> hyphen) and adds -2 when another device uses the name."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("MacBook Pro", "MacBook-Pro-2")):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity == Severity.WARNING]
+    assert not any("don't match" in f.title.lower() for f in result.findings)
+    note = [f for f in result.findings if f.data.get("check") == "name_in_use_elsewhere"]
+    assert note and note[0].severity == Severity.INFO
+
+
+def test_scutil_returning_nothing_is_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("", "")):
+        result = mod.check(_make_profile())
+    assert result.supported is False
 
 
 def test_hostname_check_hostname_with_spaces():
     """Test WARNING when hostname contains spaces."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run("My Mac", "my-mac", "my-mac")):
+    with patch("subprocess.run", side_effect=_fake_run("MyMac", "my mac", "my-mac")):
         result = mod.check(_make_profile())
     assert result.has_issues
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
@@ -112,7 +132,7 @@ def test_hostname_check_default_macbook():
 def test_hostname_check_special_characters():
     """Test WARNING when hostname contains special characters."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run("MyMac@Home", "mymac-home", "mymac@home")):
+    with patch("subprocess.run", side_effect=_fake_run("MyMac", "mymac", "mymac@home")):
         result = mod.check(_make_profile())
     assert result.has_issues
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
@@ -158,11 +178,11 @@ def test_space_is_not_also_an_unusual_symbol():
         result = mod.check(_make_profile())
     checks = [f.data.get("check") for f in result.findings]
     assert "special_characters" not in checks
-    assert "spaces_in_name" in checks
+    assert "spaces_in_name" not in checks
 
 
 def test_real_symbol_still_reported():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run("Liz's MacBook", "Lizs-MacBook")):
+    with patch("subprocess.run", side_effect=_fake_run("Liz's MacBook", "Lizs-MacBook", "liz@host")):
         result = mod.check(_make_profile())
     assert any(f.data.get("check") == "special_characters" for f in result.findings)
