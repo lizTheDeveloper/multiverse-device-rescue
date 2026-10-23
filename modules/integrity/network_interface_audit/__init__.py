@@ -31,7 +31,15 @@ class Module(ModuleBase):
         # Get all network interfaces and their info
         interfaces_data = self._get_interfaces_and_ips()
         if not interfaces_data:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "macOS did not return the list of network connections, so "
+                    "nothing was checked."
+                ),
+            )
 
         # Check for self-assigned IPs (DHCP failure)
         dhcp_findings = self._check_self_assigned_ips(interfaces_data)
@@ -42,7 +50,7 @@ class Module(ModuleBase):
         findings.extend(duplicate_findings)
 
         # Check interface priority
-        priority_finding = self._check_wifi_priority()
+        priority_finding = self._check_wifi_priority(interfaces_data)
         if priority_finding:
             findings.append(priority_finding)
 
@@ -139,7 +147,9 @@ class Module(ModuleBase):
             services = [
                 s.strip()
                 for s in result.stdout.split("\n")
-                if s.strip() and not s.startswith("*")
+                if s.strip()
+                and not s.startswith("*")
+                and not s.startswith("An asterisk")  # the header line, not a service
             ]
 
             # Get info for each service
@@ -173,12 +183,19 @@ class Module(ModuleBase):
         }
         for line in output.split("\n"):
             line = line.strip()
-            if line.startswith("IP Address:"):
-                info["ip"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Subnet Mask:"):
-                info["subnet"] = line.split(":", 1)[1].strip()
-            elif line.startswith("Router:"):
-                info["router"] = line.split(":", 1)[1].strip()
+            # Real output spells these "IP address:", "Subnet mask:", "Router:"
+            # (and also has "IPv6 IP address:", which must not match).
+            low = line.lower()
+            value = line.split(":", 1)[1].strip() if ":" in line else ""
+            # "none", "Not Available" etc. mean there is no value
+            if value.lower() in ("", "none", "not available", "not configured"):
+                value = None
+            if low.startswith("ip address:"):
+                info["ip"] = value
+            elif low.startswith("subnet mask:"):
+                info["subnet"] = value
+            elif low.startswith("router:"):
+                info["router"] = value
         return info
 
     def _check_self_assigned_ips(self, interfaces_data: dict) -> list[Finding]:
@@ -252,8 +269,14 @@ class Module(ModuleBase):
                 )
         return findings
 
-    def _check_wifi_priority(self) -> Optional[Finding]:
-        """Check if Wi-Fi is the top priority network service."""
+    def _check_wifi_priority(self, interfaces_data: dict | None = None) -> Optional[Finding]:
+        """Note when another connection that is in use outranks Wi-Fi.
+
+        Only when Wi-Fi AND a higher-ranked service both have an address; one
+        working link means there is nothing to prefer. Ethernet ahead of Wi-Fi
+        is also macOS's normal default, so this is information, not a warning.
+        """
+        interfaces_data = interfaces_data or {}
         try:
             result = subprocess.run(
                 ["networksetup", "-listnetworkserviceorder"],
@@ -261,37 +284,44 @@ class Module(ModuleBase):
                 text=True,
                 timeout=5,
             )
-            if result.returncode != 0:
-                return None
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if result.returncode != 0:
+            return None
 
-            output = result.stdout
-            # Parse the order output - Wi-Fi should ideally be first or high priority
-            lines = output.split("\n")
-            for line in lines:
-                if "Wi-Fi" in line and "1)" in line:
-                    # Wi-Fi is first, which is good
-                    return None
-                elif "Wi-Fi" in line:
-                    # Wi-Fi exists but is not first
-                    return Finding(
-                        title="Wi-Fi is not your top priority connection",
-                        description=(
-                            "Your computer is set to use other connections (like Ethernet "
-                            "or Bluetooth) before Wi-Fi. This might cause unexpected behavior "
-                            "if you have multiple connections active at once.\n\n"
-                            "What to do: If you mostly use Wi-Fi, you can change the order "
-                            "in System Settings > Network: click the ... button below the "
-                            "list, choose Set Service Order, and drag Wi-Fi to the top."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check_type": "wifi_priority"},
-                    )
+        # Real lines: "(1) Name" then "(Hardware Port: ..., Device: ...)"
+        order = [
+            m.group(2).strip()
+            for m in (re.match(r"^\((\d+)\)\s+(.+)$", ln.strip()) for ln in result.stdout.split("\n"))
+            if m
+        ]
+        if "Wi-Fi" not in order:
+            return None
 
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        def active(name: str) -> bool:
+            ip = (interfaces_data.get(name) or {}).get("ip")
+            return bool(ip) and not ip.startswith("169.254.")
 
-        return None
+        if not active("Wi-Fi"):
+            return None
+        ahead = [n for n in order[: order.index("Wi-Fi")] if active(n)]
+        if not ahead:
+            return None
+        return Finding(
+            title="Another connection is ahead of Wi-Fi",
+            description=(
+                f"Wi-Fi and {', '.join(ahead)} are both connected, and "
+                f"{'it is' if len(ahead) == 1 else 'they are'} set to be used before "
+                "Wi-Fi. That is normal (for example Ethernet before Wi-Fi) and only "
+                "matters if you expected your Mac to use Wi-Fi.\n\n"
+                "What to do: Nothing, unless you want Wi-Fi first. Then in System "
+                "Settings > Network click the ... button below the list, choose Set "
+                "Service Order, and drag Wi-Fi to the top."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            data={"check_type": "wifi_priority", "ahead": ahead},
+        )
 
     def _list_all_interfaces(self, interfaces_data: dict) -> Optional[Finding]:
         """Create an INFO finding listing all interfaces and their status."""

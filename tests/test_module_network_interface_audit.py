@@ -47,15 +47,15 @@ def _fake_run_healthy():
             return _make_subprocess_result("Wi-Fi\nEthernet\nBluetooth PAN\n")
         elif "getinfo Wi-Fi" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.100\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.100\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo Ethernet" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.101\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.101\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo Bluetooth PAN" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: Not Configured\nSubnet Mask: Not Configured\nRouter: Not Configured\n"
+                "IP address: Not Configured\nSubnet mask: Not Configured\nRouter: Not Configured\n"
             )
         elif "listnetworkserviceorder" in cmd_str:
             return _make_subprocess_result("1) Wi-Fi\n2) Ethernet\n3) Bluetooth PAN\n")
@@ -77,11 +77,11 @@ def _fake_run_self_assigned_ip():
             return _make_subprocess_result("Wi-Fi\nEthernet\n")
         elif "getinfo Wi-Fi" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 169.254.1.5\nSubnet Mask: 255.255.0.0\nRouter: Not Available\n"
+                "IP address: 169.254.1.5\nSubnet mask: 255.255.0.0\nRouter: Not Available\n"
             )
         elif "getinfo Ethernet" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.101\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.101\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "listnetworkserviceorder" in cmd_str:
             return _make_subprocess_result("1) Wi-Fi\n2) Ethernet\n")
@@ -103,15 +103,15 @@ def _fake_run_duplicate_ips():
             return _make_subprocess_result("Wi-Fi\nEthernet\nVPN\n")
         elif "getinfo Wi-Fi" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.100\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.100\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo Ethernet" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.100\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.100\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo VPN" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 10.0.0.5\nSubnet Mask: 255.255.255.0\nRouter: 10.0.0.1\n"
+                "IP address: 10.0.0.5\nSubnet mask: 255.255.255.0\nRouter: 10.0.0.1\n"
             )
         elif "listnetworkserviceorder" in cmd_str:
             return _make_subprocess_result("1) Wi-Fi\n2) Ethernet\n3) VPN\n")
@@ -133,18 +133,18 @@ def _fake_run_wifi_not_priority():
             return _make_subprocess_result("Ethernet\nWi-Fi\nVPN\n")
         elif "getinfo Ethernet" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.100\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.100\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo Wi-Fi" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 192.168.1.101\nSubnet Mask: 255.255.255.0\nRouter: 192.168.1.1\n"
+                "IP address: 192.168.1.101\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1\n"
             )
         elif "getinfo VPN" in cmd_str:
             return _make_subprocess_result(
-                "IP Address: 10.0.0.5\nSubnet Mask: 255.255.255.0\nRouter: 10.0.0.1\n"
+                "IP address: 10.0.0.5\nSubnet mask: 255.255.255.0\nRouter: 10.0.0.1\n"
             )
         elif "listnetworkserviceorder" in cmd_str:
-            return _make_subprocess_result("1) Ethernet\n2) Wi-Fi\n3) VPN\n")
+            return _make_subprocess_result("(1) Ethernet\n(Hardware Port: Ethernet, Device: en4)\n\n(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n(3) VPN\n(Hardware Port: VPN, Device: )\n")
         return _make_subprocess_result()
 
     return fake_run
@@ -225,3 +225,62 @@ def test_network_interface_audit_lists_all_interfaces():
     assert any(
         "Wi-Fi" in f.description for f in result.findings
     ) or any("Ethernet" in f.description for f in result.findings)
+
+
+# --- Regressions from a real Mac (macOS 26.3.1): `networksetup -getinfo "Wi-Fi"` ---
+_REAL_GETINFO_WIFI = (
+    "DHCP Configuration\nIP address: 192.168.0.114\nSubnet mask: 255.255.255.0\n"
+    "Router: 192.168.0.1\nClient ID: \nIPv6: Automatic\nIPv6 IP address: none\n"
+    "IPv6 Router: none\nWi-Fi ID: 00:00:00:00:00:01\n"
+)
+_REAL_ORDER = (
+    "An asterisk (*) denotes that a network service is disabled.\n"
+    "(1) USB 10/100/1000 LAN\n(Hardware Port: USB 10/100/1000 LAN, Device: en7)\n\n"
+    "(2) Thunderbolt Bridge\n(Hardware Port: Thunderbolt Bridge, Device: bridge0)\n\n"
+    "(12) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n"
+    "(14) Speedify\n(Hardware Port: com.connectify.Speedify, Device: )\n"
+)
+
+
+def test_real_getinfo_is_parsed():
+    """Regression: the parser looked for 'IP Address:' but macOS prints 'IP address:', so no
+    interface ever had an address and the self-assigned / duplicate checks could not fire."""
+    mod = _get_module()
+    info = mod._parse_network_info(_REAL_GETINFO_WIFI)
+    assert info["ip"] == "192.168.0.114"
+    assert info["subnet"] == "255.255.255.0"
+    assert info["router"] == "192.168.0.1"
+    assert mod._parse_network_info("IPv6 IP address: none\nIPv6 Router: none\n")["ip"] is None
+
+
+def test_real_self_assigned_ip_is_found():
+    mod = _get_module()
+    data = {"Wi-Fi": mod._parse_network_info(_REAL_GETINFO_WIFI.replace("192.168.0.114", "169.254.7.7"))}
+    assert mod._check_self_assigned_ips(data)
+
+
+def test_wifi_only_active_link_is_not_flagged():
+    """Regression: Wi-Fi at (12) of 14 was flagged 'not top priority' although it was the only live link."""
+    mod = _get_module()
+    data = {
+        "USB 10/100/1000 LAN": {"ip": None},
+        "Thunderbolt Bridge": {"ip": None},
+        "Wi-Fi": {"ip": "192.168.0.114"},
+    }
+    with patch("subprocess.run", return_value=_make_subprocess_result(_REAL_ORDER)):
+        assert mod._check_wifi_priority(data) is None
+
+
+def test_ethernet_ahead_of_wifi_is_information_not_warning():
+    mod = _get_module()
+    data = {"USB 10/100/1000 LAN": {"ip": "192.168.0.50"}, "Wi-Fi": {"ip": "192.168.0.114"}}
+    with patch("subprocess.run", return_value=_make_subprocess_result(_REAL_ORDER)):
+        f = mod._check_wifi_priority(data)
+    assert f is not None and f.severity == Severity.INFO
+
+
+def test_unreadable_services_is_unsupported_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", return_value=_make_subprocess_result("", "err", 1)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
