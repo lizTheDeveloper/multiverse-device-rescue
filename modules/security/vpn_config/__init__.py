@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 
@@ -29,21 +30,48 @@ class Module(ModuleBase):
         "security.vpn_config.pptp_detected",
         "security.vpn_config.vpn_list",
         "security.vpn_config.third_party_vpns",
+        "security.vpn_config.couldnt_check",
     ]
+
+    # Where VPN apps live, and the names to look for (case-insensitive).
+    APP_DIRS = ("/Applications", "~/Applications")
+    DAEMON_DIRS = ("/Library/LaunchDaemons", "/Library/LaunchAgents")
+    VPN_KEYWORDS = (
+        "vpn", "wireguard", "tailscale", "cloudflare warp", "tunnelblick", "speedify",
+        "surfshark", "windscribe", "private internet access", "zerotier", "mullvad",
+        "openvpn", "protonvpn", "nordlayer", "ivpn",
+    )
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # List all VPN configurations
         vpn_configs = self._list_vpn_configs()
+        third_party_vpns = self._check_third_party_vpns()
 
-        if not vpn_configs:
-            # No VPN configured
+        if vpn_configs is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read your Mac's VPN settings",
+                    description=(
+                        "macOS did not answer when asked for the list of network "
+                        "connections, so VPN settings were not checked. That is not the "
+                        "same as having no VPN."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.vpn_config.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+        elif not vpn_configs and not third_party_vpns:
+            # Nothing found by either route
             findings.append(
                 Finding(
                     title="No VPN configured",
                     description=(
-                        "No VPN configurations are currently set up on this Mac. "
+                        "No VPN settings are set up in macOS's network settings and no "
+                        "VPN apps were found in the Applications folders. "
                         "For enhanced privacy and security, especially on public Wi-Fi networks, "
                         "consider configuring a VPN. VPNs encrypt your traffic and mask your IP address."
                     ),
@@ -53,13 +81,13 @@ class Module(ModuleBase):
                     data={"check": "no_vpn"},
                 )
             )
-        else:
+        elif vpn_configs:
             # Analyze each VPN configuration
             has_pptp = False
             vpn_list = []
 
             for vpn_name, vpn_type in vpn_configs.items():
-                status = self._check_vpn_status(vpn_name)
+                status = self._nc_status.get(vpn_name) or self._check_vpn_status(vpn_name)
                 vpn_list.append({
                     "name": vpn_name,
                     "type": vpn_type,
@@ -117,15 +145,14 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for third-party VPN apps
-        third_party_vpns = self._check_third_party_vpns()
+        # Third-party VPN apps
         if third_party_vpns:
             findings.append(
                 Finding(
                     title=f"Third-party VPN apps ({len(third_party_vpns)} found)",
                     description=(
-                        f"Found {len(third_party_vpns)} third-party VPN application(s) with "
-                        f"network extensions installed:\n" +
+                        f"Found {len(third_party_vpns)} VPN app(s) or background service(s) "
+                        "installed (installed, not necessarily running):\n" +
                         "\n".join([f"  - {app}" for app in third_party_vpns])
                     ),
                     severity=Severity.INFO,
@@ -222,17 +249,22 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _list_vpn_configs(self) -> dict[str, str]:
-        """List all VPN configurations using scutil."""
+    _nc_status: dict = {}
+
+    def _list_vpn_configs(self) -> dict[str, str] | None:
+        """List all VPN configurations using scutil. None if scutil could not be read."""
         vpn_configs = {}
+        self._nc_status = {}
         try:
             result = subprocess.run(
                 ["scutil", "--nc", "list"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
-                return vpn_configs
+                return None
 
             # Real lines (macOS 26) look like:
             #   * (Disconnected)   <UUID> VPN (com.connectify.Speedify) "Speedify"  [VPN:com.connectify.Speedify]
@@ -246,6 +278,9 @@ class Module(ModuleBase):
                 if parsed:
                     vpn_name, vpn_type = parsed
                     vpn_configs[vpn_name] = vpn_type
+                    st = re.match(r"^\s*\*?\s*\(([^)]*)\)", line)
+                    if st:
+                        self._nc_status[vpn_name] = st.group(1)
                     continue
                 # Older "N. Name : Type" layout
                 stripped = line.strip()
@@ -258,8 +293,8 @@ class Module(ModuleBase):
                         vpn_configs[vpn_name] = vpn_type
 
             return vpn_configs
-        except Exception:
-            return vpn_configs
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     @staticmethod
     def _parse_nc_line(line: str) -> tuple[str, str] | None:
@@ -308,52 +343,82 @@ class Module(ModuleBase):
         return None
 
     def _check_vpn_status(self, vpn_name: str) -> str:
-        """Check if a VPN is currently connected."""
+        """Whether a VPN is connected, from the first line of `scutil --nc status`
+        ("Connected", "Disconnected", "Connecting"). Matching the word anywhere
+        called "Disconnected" connected."""
         try:
             result = subprocess.run(
                 ["scutil", "--nc", "status", vpn_name],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                if "connected" in output or "established" in output:
-                    return "Connected"
-                elif "connecting" in output:
-                    return "Connecting"
-                else:
-                    return "Disconnected"
-            return "Unknown"
-        except Exception:
-            return "Unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "status not readable"
+        if result.returncode != 0:
+            return "status not readable"
+        lines = (result.stdout or "").strip().splitlines()
+        first = lines[0].strip().lower() if lines else ""
+        if first in ("connected", "connecting", "disconnected", "disconnecting"):
+            return first.capitalize()
+        return "status not readable"
 
     def _check_third_party_vpns(self) -> list[str]:
-        """Check for third-party VPN apps by looking at network extensions."""
-        third_party_vpns = []
+        """Find VPN apps by: system network extensions, apps in the Applications
+        folders, and background services in /Library/LaunchDaemons. Mullvad, for
+        example, is none of a scutil service or a system extension, only an app
+        plus a LaunchDaemon."""
+        found: dict[str, set] = {}
+
+        def note(label: str, how: str) -> None:
+            found.setdefault(label, set()).add(how)
+
+        # 1. System extensions (rows are tab separated; see systemextensionsctl_list)
         try:
-            # Use systemextensionsctl to list network extensions
             result = subprocess.run(
                 ["systemextensionsctl", "list"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return third_party_vpns
+            if result.returncode == 0:
+                for line in result.stdout.split("\n"):
+                    fields = line.split("\t")
+                    if len(fields) >= 6 and "[" in fields[-1]:
+                        bundle = fields[-3].split(" (")[0]
+                        display = fields[-2].strip() or bundle
+                        text = f"{bundle} {display}".lower()
+                        if any(k in text for k in self.VPN_KEYWORDS):
+                            note(display, "network extension")
+        except (OSError, subprocess.SubprocessError):
+            pass
 
-            # Look for VPN-related extensions
-            vpn_keywords = ["vpn", "wireguard", "openvpn", "mullvad", "proton", "expressvpn"]
-            lines = result.stdout.split("\n")
-            for line in lines:
-                line_lower = line.lower()
-                if any(keyword in line_lower for keyword in vpn_keywords):
-                    # Extract app name from the extension line
-                    if line.strip():
-                        # Try to extract bundle identifier or app name
-                        parts = line.split()
-                        if parts:
-                            app_name = parts[0] if parts else "Unknown"
-                            if app_name not in third_party_vpns:
-                                third_party_vpns.append(app_name)
-            return third_party_vpns
-        except Exception:
-            return third_party_vpns
+        # 2. Apps
+        for d in self.APP_DIRS:
+            try:
+                for entry in os.listdir(os.path.expanduser(d)):
+                    if entry.endswith(".app") and any(k in entry.lower() for k in self.VPN_KEYWORDS):
+                        note(entry[:-4], "app")
+            except OSError:
+                continue
+
+        # 3. Background services
+        for d in self.DAEMON_DIRS:
+            try:
+                for entry in os.listdir(d):
+                    low = entry.lower()
+                    if entry.endswith(".plist") and any(k in low for k in self.VPN_KEYWORDS):
+                        label = entry[:-6]
+                        # Skip a service when we already found its app by name.
+                        if not any(
+                            k in low and k in a.lower() for a in found for k in self.VPN_KEYWORDS
+                        ):
+                            note(label, "background service")
+            except OSError:
+                continue
+
+        return [
+            f"{label} ({', '.join(sorted(how))})" for label, how in sorted(found.items())
+        ]
