@@ -1,3 +1,4 @@
+import ipaddress
 import subprocess
 import re
 from typing import Optional
@@ -38,25 +39,18 @@ class Module(ModuleBase):
         # Get all network services
         services = self._get_network_services()
         if not services:
-            findings.append(
-                Finding(
-                    title="We couldn't check your network settings",
-                    description=(
-                        "This check needs to read your network list, but it couldn't access "
-                        "it, so this part of the checkup didn't run.\n\n"
-                        "What to do: Nothing right now. If your internet is working normally, "
-                        "you can ignore this. If you want to double-check, try running "
-                        "the checkup again."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "services_retrieval"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "This check couldn't read the list of network connections from macOS, "
+                    "so it did not check your network settings."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Get service order
         service_order = self._get_service_order()
+        devices = self._get_service_devices()
 
         # Check each service's configuration
         self_assigned_ips = []
@@ -70,6 +64,8 @@ class Module(ModuleBase):
             config = self._get_service_config(service)
             if not config:
                 continue
+            if not config.get("interface"):
+                config["interface"] = devices.get(service)
 
             interface_info = {
                 "service": service,
@@ -113,16 +109,18 @@ class Module(ModuleBase):
         if self_assigned_ips:
             findings.append(
                 Finding(
-                    title=f"Your network connection failed ({', '.join(self_assigned_ips)})",
+                    title=f"Couldn't get a network address on: {', '.join(self_assigned_ips)}",
                     description=(
-                        "Your Mac couldn't get a proper address from your router for: "
-                        f"{', '.join(self_assigned_ips)}. This usually means the router "
-                        "is offline or the cable is unplugged.\n\n"
+                        "Your Mac gave itself a placeholder address (169.254.x.x) instead of "
+                        f"getting one from a router, for: {', '.join(self_assigned_ips)}. "
+                        "This usually means nothing is plugged in or the router didn't "
+                        "answer. It is common on an unused cable, adapter or Thunderbolt "
+                        "bridge and isn't a sign of an attack.\n\n"
                         "What to do: Check that your router is powered on and your cable "
                         "is plugged in. If you use Wi-Fi, try moving closer to the router "
                         "or restarting it."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={"check": "self_assigned_ip", "services": self_assigned_ips},
                 )
@@ -162,14 +160,13 @@ class Module(ModuleBase):
                     title=f"VPN interfaces found: {', '.join(vpn_interfaces)}",
                     description=(
                         f"We found VPN interfaces on your Mac: {', '.join(vpn_interfaces)}. "
-                        "This is normal if you use a work or school VPN. If you don't "
-                        "use a VPN, check if an app installed it, but this is rarely "
-                        "a security risk.\n\n"
+                        "This is normal if you use a VPN. If you don't "
+                        "use one, check whether an app installed it.\n\n"
                         "What to do: If you don't recognize these, check if you have "
                         "any work or school apps installed. If you do use a VPN, no action "
                         "is needed."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "vpn_interface", "services": vpn_interfaces},
                 )
@@ -230,7 +227,7 @@ class Module(ModuleBase):
             interface_summary = self._format_interface_summary(all_interfaces_info)
             findings.append(
                 Finding(
-                    title="Your network connections are set up correctly",
+                    title="Your network connection settings",
                     description=interface_summary,
                     severity=Severity.INFO,
                     category=self.category,
@@ -366,7 +363,8 @@ class Module(ModuleBase):
             services = []
             for line in result.stdout.strip().split("\n"):
                 line = line.strip()
-                if line and not line.startswith("*"):
+                # Skip the "An asterisk (*) denotes ..." header and disabled ("*") services.
+                if line and not line.startswith("*") and not line.startswith("An asterisk"):
                     services.append(line)
 
             return services
@@ -403,6 +401,40 @@ class Module(ModuleBase):
         except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
             return []
 
+    def _get_service_devices(self) -> dict:
+        """Map service name -> device (en0...) from -listnetworkserviceorder.
+
+        Real format:
+            (1) Wi-Fi
+            (Hardware Port: Wi-Fi, Device: en0)
+        """
+        devices: dict = {}
+        try:
+            result = subprocess.run(
+                ["networksetup", "-listnetworkserviceorder"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+            return devices
+        if result.returncode != 0:
+            return devices
+        current = None
+        for line in result.stdout.split("\n"):
+            line = line.strip()
+            m = re.match(r"\(\*?\d+\)\s+(.+?)(?:\s+\(([^()]+)\))?$", line)
+            if m and not line.startswith("(Hardware"):
+                current = m.group(1).strip()
+                if m.group(2) and not m.group(2).startswith("Hardware Port"):
+                    devices[current] = m.group(2)  # old one-line format: (1) Wi-Fi (en0)
+                continue
+            m = re.search(r"Device:\s*([^,)]+)", line)
+            if m and current:
+                devices[current] = m.group(1).strip()
+        return devices
+
     def _get_service_config(self, service: str) -> Optional[dict]:
         """Get configuration for a specific network service.
 
@@ -431,25 +463,27 @@ class Module(ModuleBase):
             if result.returncode == 0:
                 output = result.stdout
                 for line in output.split("\n"):
-                    line_lower = line.lower()
-                    if "ip address:" in line_lower:
-                        ip = line.split(":", 1)[1].strip()
-                        if ip:
-                            config["ipv4"] = ip
-                    elif "ipv6 address:" in line_lower:
-                        ip = line.split(":", 1)[1].strip()
-                        if ip and ip != ":":
-                            config["ipv6"] = ip
-                    elif "dhcp configuration:" in line_lower:
-                        config["dhcp"] = "enabled" in line_lower
-                    elif "router:" in line_lower:
-                        router = line.split(":", 1)[1].strip()
-                        if router:
-                            config["gateway"] = router
-                    elif "interface name:" in line_lower:
-                        interface = line.split(":", 1)[1].strip()
-                        if interface:
-                            config["interface"] = interface
+                    key, sep, value = line.partition(":")
+                    key = key.strip().lower()
+                    value = value.strip()
+                    if not sep:
+                        if key == "dhcp configuration":
+                            config["dhcp"] = True
+                        continue
+                    if key == "ip address":
+                        if _is_ip(value):
+                            config["ipv4"] = value
+                    elif key == "ipv6 ip address":
+                        if _is_ip(value):
+                            config["ipv6"] = value
+                    elif key == "dhcp configuration":
+                        config["dhcp"] = value.lower() == "enabled"
+                    elif key == "router":
+                        if _is_ip(value):
+                            config["gateway"] = value
+                    elif key == "interface name":
+                        if value:
+                            config["interface"] = value
 
             # Get DNS servers
             try:
@@ -460,8 +494,9 @@ class Module(ModuleBase):
                     timeout=5,
                 )
                 if result.returncode == 0 and result.stdout.strip():
+                    # With none set it prints "There aren't any DNS Servers set on X."
                     dns_list = result.stdout.strip().split("\n")
-                    config["dns"] = [d.strip() for d in dns_list if d.strip()]
+                    config["dns"] = [d.strip() for d in dns_list if _is_ip(d.strip())]
             except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
                 pass
 
@@ -474,14 +509,33 @@ class Module(ModuleBase):
                     timeout=5,
                 )
                 if result.returncode == 0:
-                    if "off" in result.stdout.lower():
+                    first = result.stdout.strip().split("\n")[0].strip().lower()
+                    if first in ("off", "ipv6: off"):
                         config["ipv6"] = False
+            except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+                pass
+
+            # Get MTU. Real output: "Active MTU: 1500 (Current Setting: 1500)"; an
+            # unconnected service shows "Active MTU: 0", which is not a setting.
+            try:
+                result = subprocess.run(
+                    ["networksetup", "-getMTU", service],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    stdin=subprocess.DEVNULL,
+                )
+                m = re.search(r"Active MTU:\s*(\d+)", result.stdout or "")
+                if result.returncode == 0 and m and int(m.group(1)) > 0:
+                    config["mtu"] = int(m.group(1))
             except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
                 pass
 
             # Determine interface type
             interface_name = (config.get("interface") or "").lower()
-            if "vpn" in interface_name or service.lower() == "vpn":
+            if re.search(r"wi-?fi|airport", service.lower()):
+                config["type"] = "Wi-Fi"
+            elif "vpn" in interface_name or service.lower() == "vpn":
                 config["type"] = "VPN"
             elif "wifi" in interface_name or "en1" in interface_name:
                 config["type"] = "Wi-Fi"
@@ -525,12 +579,13 @@ class Module(ModuleBase):
         for iface in interfaces:
             service = iface.get("service", "unknown")
             type_ = iface.get("type", "unknown")
-            ipv4 = iface.get("ipv4", "not configured")
-            ipv6 = iface.get("ipv6", "not configured")
-            dhcp = "enabled" if iface.get("dhcp") else "disabled"
-            dns = ", ".join(iface.get("dns", ["automatic"]))
-            gateway = iface.get("gateway", "none")
-            mtu = iface.get("mtu", 1500)
+            ipv4 = iface.get("ipv4") or "none"
+            ipv6 = iface.get("ipv6")
+            ipv6 = "off" if ipv6 is False else (ipv6 or "none")
+            dhcp = "yes" if iface.get("dhcp") else "no"
+            dns = ", ".join(iface.get("dns") or []) or "automatic"
+            gateway = iface.get("gateway") or "none"
+            mtu = iface.get("mtu") or "not connected"
 
             summary = (
                 f"{service} ({type_}): "
@@ -541,3 +596,11 @@ class Module(ModuleBase):
             lines.append(summary)
 
         return "\n".join(lines) if lines else "No network interfaces found."
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text.strip())
+        return True
+    except ValueError:
+        return False

@@ -201,8 +201,8 @@ def test_network_interfaces_check_self_assigned_ip():
     with patch("subprocess.run", side_effect=_fake_run_self_assigned_ip()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.data.get("check") == "self_assigned_ip" for f in result.findings)
-    assert any(f.severity == Severity.CRITICAL for f in result.findings)
+    f = next(f for f in result.findings if f.data.get("check") == "self_assigned_ip")
+    assert f.severity == Severity.WARNING  # a placeholder address is not present danger
 
 
 def test_network_interfaces_check_problematic_dns():
@@ -219,8 +219,8 @@ def test_network_interfaces_check_vpn_interface():
     with patch("subprocess.run", side_effect=_fake_run_vpn_interface()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.data.get("check") == "vpn_interface" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    f = next(f for f in result.findings if f.data.get("check") == "vpn_interface")
+    assert f.severity == Severity.INFO  # a person's own VPN is not a warning
 
 
 def test_network_interfaces_check_ipv6_disabled():
@@ -236,9 +236,8 @@ def test_network_interfaces_check_service_retrieval_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_service_retrieval_error()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "services_retrieval" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert result.supported is False
+    assert result.unsupported_reason
 
 
 def test_network_interfaces_check_fix_is_informational():
@@ -250,3 +249,99 @@ def test_network_interfaces_check_fix_is_informational():
     assert fix.all_succeeded
     # Should have at least one action
     assert len(fix.actions) > 0
+
+
+# --- Real `networksetup` output captured on macOS 26 (Apple silicon), redacted ---
+_REAL_LISTALL = """An asterisk (*) denotes that a network service is disabled.
+Thunderbolt Bridge
+Wi-Fi
+Speedify
+"""
+_REAL_ORDER = """An asterisk (*) denotes that a network service is disabled.
+(1) Thunderbolt Bridge
+(Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+(2) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(3) Speedify
+(Hardware Port: Speedify, Device: )
+"""
+_REAL_WIFI_INFO = """DHCP Configuration
+IP address: 192.168.0.114
+Subnet mask: 255.255.255.0
+Router: 192.168.0.1
+Client ID:
+IPv6: Automatic
+IPv6 IP address: none
+IPv6 Router: none
+Wi-Fi ID: 00:00:00:00:00:00
+"""
+_REAL_DOWN_INFO = """DHCP Configuration
+Client ID:
+IPv6: Automatic
+IPv6 IP address: none
+IPv6 Router: none
+"""
+
+
+def _fake_real_run():
+    def fake_run(cmd, **kwargs):
+        svc = cmd[-1]
+        if "-listallnetworkservices" in cmd:
+            return _make_subprocess_result(_REAL_LISTALL)
+        if "-listnetworkserviceorder" in cmd:
+            return _make_subprocess_result(_REAL_ORDER)
+        if "-getinfo" in cmd:
+            return _make_subprocess_result(_REAL_WIFI_INFO if svc == "Wi-Fi" else _REAL_DOWN_INFO)
+        if "-getdnsservers" in cmd:
+            if svc == "Wi-Fi":
+                return _make_subprocess_result("9.9.9.9\n45.90.28.163\n")
+            return _make_subprocess_result(f"There aren't any DNS Servers set on {svc}.\n")
+        if "-getMTU" in cmd:
+            if svc == "Wi-Fi":
+                return _make_subprocess_result("Active MTU: 1500 (Current Setting: 1500)\n")
+            return _make_subprocess_result("Active MTU: 0 (Current Setting: 0)\n")
+        if "-getipv6" in cmd:
+            return _make_subprocess_result("Automatic\n")
+        return _make_subprocess_result("")
+    return fake_run
+
+
+def test_real_output_wifi_shows_ip_gateway_and_header_is_not_a_service():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_real_run()):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "interface_summary")
+    ifaces = {i["service"]: i for i in summary.data["interfaces"]}
+    assert not any("asterisk" in k.lower() for k in ifaces)
+    wifi = ifaces["Wi-Fi"]
+    assert wifi["ipv4"] == "192.168.0.114"
+    assert wifi["gateway"] == "192.168.0.1"
+    assert wifi["dhcp"] is True
+    assert wifi["interface"] == "en0"
+    assert wifi["dns"] == ["9.9.9.9", "45.90.28.163"]
+    assert ifaces["Thunderbolt Bridge"]["dns"] == []
+    assert ifaces["Thunderbolt Bridge"]["ipv4"] is None
+    assert "None" not in summary.description
+
+
+def test_real_output_self_assigned_ip_is_detected_when_present():
+    mod = _get_module()
+    info = _REAL_WIFI_INFO.replace("192.168.0.114", "169.254.12.5")
+    base = _fake_real_run()
+    def fake_run(cmd, **kw):
+        if "-getinfo" in cmd and cmd[-1] == "Wi-Fi":
+            return _make_subprocess_result(info)
+        return base(cmd, **kw)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "self_assigned_ip" for f in result.findings)
+
+
+def test_real_output_no_false_findings_for_unconnected_services():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_real_run()):
+        result = mod.check(_make_profile())
+    checks = {f.data.get("check") for f in result.findings}
+    assert checks == {"interface_summary"}
