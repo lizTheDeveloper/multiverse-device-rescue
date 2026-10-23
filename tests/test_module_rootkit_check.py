@@ -67,7 +67,9 @@ def test_rootkit_check_healthy():
     assert result.has_issues
     assert len(result.findings) == 1
     assert result.findings[0].severity == Severity.INFO
-    assert "passed" in result.findings[0].title.lower()
+    assert "nothing unusual" in result.findings[0].title.lower()
+    # No claim about process counts: macOS has no such check (see below).
+    assert "process counts match" not in result.findings[0].description
 
 
 def test_sip_disabled():
@@ -179,40 +181,59 @@ def test_suspicious_kernel_extensions():
     assert any(f.severity == Severity.WARNING and "kernel extension" in f.title.lower() for f in result.findings)
 
 
-def test_hidden_process_detection():
-    """Process count mismatch - should flag WARNING."""
+def test_no_hidden_process_claim_on_real_macos():
+    """Real macOS: `sysctl kern.proc.all` does not exist (rc 1, 'couldn't find format of oid').
+    The old check swallowed that and the all-clear still said 'process counts match'."""
     mod = _get_module()
 
-    def hidden_proc_run(cmd, **kwargs):
+    def run(cmd, **kwargs):
         result = MagicMock()
         result.returncode = 0
         result.stderr = ""
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
-
+        cmd_str = " ".join(cmd)
         if "csrutil" in cmd_str:
             result.stdout = "System Integrity Protection status: enabled.\n"
-        elif "codesign" in cmd_str:
-            result.stdout = "valid on disk\n"
-        elif "kextstat" in cmd_str:
-            result.stdout = "Index Refs Address            Size       Wired      Name (Version)\n    1   50 0xffffff7f825e0000 0x1234567  0x100000   com.apple.driver.AppleACPIPlatform (1.0)\n"
-        elif "ps" in cmd_str and "-eo" in cmd_str:
-            # ps reports fewer processes (hidden processes)
-            result.stdout = "PID\n1\n2\n3\n4\n5\n"
         elif "sysctl" in cmd_str:
-            # sysctl reports more processes
-            result.stdout = "kern.proc.all: 25\n"
-        elif "ls" in cmd_str:
-            result.stdout = "total 1234\ndrwxr-xr-x  20 root wheel 640 Jul  7 12:00 .\n"
-        else:
+            result.returncode = 1
             result.stdout = ""
-
+            result.stderr = "sysctl: couldn't find format of oid 'kern.proc.all': No such file or directory"
+        else:
+            result.stdout = "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n    3  225 0                  0          0          com.apple.kpi.bsd (25.3.0) 901EC3E6-5AA4-3954-B8B0-4DAB74528E6D <>\n"
         return result
 
-    with patch("modules.security.rootkit_check.subprocess.run", side_effect=hidden_proc_run):
+    with patch("modules.security.rootkit_check.subprocess.run", side_effect=run), patch.object(
+        type(mod), "_list_root_dot_entries", staticmethod(lambda: [])
+    ):
         result = mod.check(_make_profile())
+    text = " ".join(f.title + f.description for f in result.findings).lower()
+    assert "process counts match" not in text
+    assert "does not look for processes hiding" in text
+    assert not any("hidden_processes" == f.data.get("check") for f in result.findings)
 
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING and "process" in f.title.lower() for f in result.findings)
+
+def test_failed_sip_read_is_not_clean():
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        result = MagicMock()
+        result.stderr = ""
+        cmd_str = " ".join(cmd)
+        if "csrutil" in cmd_str:
+            result.returncode = 1
+            result.stdout = ""
+        else:
+            result.returncode = 0
+            result.stdout = "Index Refs Address Size Wired Name (Version)\n"
+        return result
+
+    with patch("modules.security.rootkit_check.subprocess.run", side_effect=run), patch.object(
+        type(mod), "_list_root_dot_entries", staticmethod(lambda: [])
+    ):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.code == "security.rootkit_check.couldnt_check"]
+    assert cc and "System Integrity Protection" in cc[0].description
+    clean = [f for f in result.findings if f.code == "security.rootkit_check.all_clean"]
+    assert not clean or "System Integrity Protection is on" not in clean[0].description
 
 
 def test_suspicious_hidden_files():
@@ -331,8 +352,8 @@ def test_command_failures():
     with patch("modules.security.rootkit_check.subprocess.run", side_effect=failing_run):
         result = mod.check(_make_profile())
 
-    # Should not crash, just handle gracefully
-    assert isinstance(result.findings, list)
+    # Every sub-check failed or errored: that is "couldn't check", never "clean".
+    assert not any(f.code == "security.rootkit_check.all_clean" for f in result.findings)
 
 
 def test_emitted_codes_are_declared():
