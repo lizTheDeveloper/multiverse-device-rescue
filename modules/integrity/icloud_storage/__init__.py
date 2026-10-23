@@ -1,4 +1,5 @@
 import json
+import plistlib
 import subprocess
 from pathlib import Path
 
@@ -26,11 +27,14 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.icloud_storage.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get iCloud storage quota and usage
-        quota_bytes, usage_bytes = self._get_icloud_storage_info()
+        # The plan size and what is used are not stored on this Mac in any
+        # place this check can read, so they are reported as not readable.
+        quota_bytes, usage_bytes = None, None
 
         if quota_bytes is not None and usage_bytes is not None:
             usage_percent = (usage_bytes / quota_bytes * 100) if quota_bytes > 0 else 0
@@ -66,18 +70,49 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="Could not check iCloud storage usage",
-                    description="Unable to read iCloud storage information from system settings.",
+                    description=(
+                        "This Mac does not keep your iCloud plan size or how much "
+                        "of it is used in a place this check can read, so that was "
+                        "not checked. You can see it in System Settings > Apple "
+                        "Account > iCloud."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.icloud_storage.couldnt_check",
                     data={"check": "icloud_storage", "available": False},
                 )
             )
 
         # Check iCloud Drive enabled status and cache size
-        icloud_drive_enabled = self._is_icloud_drive_enabled()
-        cache_size_bytes = self._get_icloud_cache_size()
+        services = self._read_icloud_services()
+        if services is None:
+            findings.append(
+                Finding(
+                    title="Could not read this Mac's iCloud settings",
+                    description=(
+                        "This Mac's iCloud settings file could not be read, so "
+                        "whether iCloud Drive and Desktop & Documents sync are "
+                        "on was not checked. This is not the same as them being "
+                        "off. You can see both in System Settings > Apple "
+                        "Account > iCloud."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.icloud_storage.couldnt_check",
+                    data={"check": "icloud_settings_unreadable"},
+                )
+            )
+            icloud_drive_enabled = False
+            desktop_docs_sync_enabled = None
+            cache_size_bytes = 0
+        else:
+            icloud_drive_enabled = self._is_icloud_drive_enabled(services)
+            desktop_docs_sync_enabled = self._is_desktop_documents_sync_enabled(services)
+            cache_size_bytes = self._get_icloud_cache_size() if icloud_drive_enabled else 0
 
-        if icloud_drive_enabled:
+        if services is None:
+            pass
+        elif icloud_drive_enabled:
             findings.append(
                 Finding(
                     title="iCloud Drive is enabled",
@@ -118,9 +153,9 @@ class Module(ModuleBase):
             )
 
         # Check Desktop & Documents sync status
-        desktop_docs_sync_enabled = self._is_desktop_documents_sync_enabled()
-
-        if desktop_docs_sync_enabled:
+        if desktop_docs_sync_enabled is None:
+            pass
+        elif desktop_docs_sync_enabled:
             findings.append(
                 Finding(
                     title="Desktop & Documents sync is enabled",
@@ -344,86 +379,44 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_icloud_storage_info(self) -> tuple[int | None, int | None]:
-        """Get iCloud storage quota and usage in bytes.
+    def _read_icloud_services(self) -> list[dict] | None:
+        """The iCloud services of every signed-in account, from
+        ~/Library/Preferences/MobileMeAccounts.plist (Accounts[].Services[],
+        each with a Name such as MOBILE_DOCUMENTS or CLOUDDESKTOP).
 
-        Returns (quota_bytes, usage_bytes) or (None, None) if unavailable.
+        Returns [] when no account is signed in, and None when the file could
+        not be read (which is not the same as "off").
         """
+        path = Path.home() / "Library" / "Preferences" / "MobileMeAccounts.plist"
         try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.iCloud.plist", "MobileMeAccounts"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return None, None
+            with open(path, "rb") as f:
+                data = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            return None
+        accounts = data.get("Accounts") if isinstance(data, dict) else None
+        if not isinstance(accounts, list):
+            return None
+        services: list[dict] = []
+        for account in accounts:
+            if isinstance(account, dict):
+                services.extend(
+                    sv for sv in account.get("Services", []) if isinstance(sv, dict)
+                )
+        return services
 
-            # Try to extract StorageUsageInfo from the plist output
-            lines = result.stdout.splitlines()
-            quota_bytes = None
-            usage_bytes = None
+    def _is_icloud_drive_enabled(self, services: list[dict]) -> bool:
+        """iCloud Drive is the MOBILE_DOCUMENTS service with Enabled = true."""
+        return any(
+            sv.get("Name") == "MOBILE_DOCUMENTS" and sv.get("Enabled") is True
+            for sv in services
+        )
 
-            for i, line in enumerate(lines):
-                if "StorageUsageTotal" in line:
-                    # Extract numeric value
-                    try:
-                        parts = line.split("=")
-                        if len(parts) > 1:
-                            value_str = parts[1].strip().rstrip(";")
-                            usage_bytes = int(value_str)
-                    except (ValueError, IndexError):
-                        pass
-                elif "StorageQuota" in line:
-                    try:
-                        parts = line.split("=")
-                        if len(parts) > 1:
-                            value_str = parts[1].strip().rstrip(";")
-                            quota_bytes = int(value_str)
-                    except (ValueError, IndexError):
-                        pass
-
-            return quota_bytes, usage_bytes
-        except (OSError, subprocess.SubprocessError):
-            return None, None
-
-    def _is_icloud_drive_enabled(self) -> bool:
-        """Check if iCloud Drive is enabled."""
-        try:
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    "com.apple.iCloud.plist",
-                    "iCloudDriveEnabled",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip() == "1"
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    def _is_desktop_documents_sync_enabled(self) -> bool:
-        """Check if Desktop & Documents sync is enabled."""
-        try:
-            # Check the Finder preferences for Desktop & Documents sync
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    "com.apple.iCloud.plist",
-                    "DesktopAndDocumentsManagedByiCloud",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip() == "1"
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
+    def _is_desktop_documents_sync_enabled(self, services: list[dict]) -> bool:
+        """Desktop & Documents sync is the CLOUDDESKTOP service, status 'active'."""
+        return any(
+            sv.get("Name") == "CLOUDDESKTOP" and sv.get("status") == "active"
+            for sv in services
+        )
 
     def _get_icloud_cache_size(self) -> int:
         """Get the size of ~/Library/Mobile Documents/ directory in bytes."""
