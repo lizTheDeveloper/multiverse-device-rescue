@@ -27,17 +27,31 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.icloud_storage_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked = []
 
-        # Check iCloud account status
-        account_info = self._check_icloud_account()
+        accounts = self._read_account()
+        if accounts is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's iCloud account settings "
+                    "(~/Library/Preferences/MobileMeAccounts.plist), so iCloud wasn't checked."
+                ),
+            )
+        account_info = accounts["account"]
+        services = accounts["services"]
+
         if account_info["signed_in"]:
             findings.append(
                 Finding(
                     title="iCloud account signed in",
                     description=(
-                        f"iCloud account '{account_info.get('account_email', 'Unknown')}' is signed in and active."
+                        f"iCloud account '{account_info['account_email']}' is signed in."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -49,34 +63,38 @@ class Module(ModuleBase):
                 Finding(
                     title="Your Mac is not signed in to iCloud",
                     description=(
-                        "Your Mac is not currently signed in to an Apple ID. This means "
-                        "your device is not backing up to iCloud, and your photos and "
-                        "documents are not syncing to the cloud.\n\n"
-                        "If your Mac were lost or broken, you might lose data that was "
-                        "not saved elsewhere.\n\n"
-                        "What to do: Open System Settings, click your name at the top, "
-                        "and sign in with your Apple ID to restore backups and sync."
+                        "Your Mac is not signed in to iCloud. That is a normal choice, but "
+                        "it means this Mac is not backing up to iCloud and its files are "
+                        "not syncing to the cloud, so make sure you back up another way.\n\n"
+                        "What to do: Only if you want iCloud, open System Settings, click "
+                        "'Sign in' at the top and use your Apple ID."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "account_status", "signed_in": False},
                 )
             )
+            # Without an account there is nothing else to report on.
+            return CheckResult(module_name=self.name, findings=findings)
 
-        # Check iCloud Drive status
-        drive_info = self._check_icloud_drive()
-        if drive_info["enabled"]:
+        # iCloud Drive: the MOBILE_DOCUMENTS service
+        drive = services.get("MOBILE_DOCUMENTS")
+        drive_on = bool(drive and drive.get("Enabled") is True)
+        if drive_on:
             findings.append(
                 Finding(
                     title="iCloud Drive is enabled",
-                    description="iCloud Drive is enabled and syncing.",
+                    description="iCloud Drive is turned on for this Mac.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "drive_status", "enabled": True},
                 )
             )
 
-            # Check for sync issues
+            drive_info = self._check_icloud_drive()
+            if drive_info["status_read"] is False:
+                not_checked.append("whether iCloud Drive is syncing without errors (brctl didn't answer)")
+
             if drive_info.get("has_errors"):
                 findings.append(
                     Finding(
@@ -98,7 +116,6 @@ class Module(ModuleBase):
                     )
                 )
 
-            # Check for stuck uploads
             if drive_info.get("pending_items", 0) > 0:
                 findings.append(
                     Finding(
@@ -120,16 +137,17 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="iCloud Drive is disabled",
-                    description="iCloud Drive is not enabled. Enable it in System Settings to sync files across devices.",
+                    description="iCloud Drive is not turned on for this Mac. Turn it on in System Settings > [Your Name] > iCloud if you want files synced across devices.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "drive_status", "enabled": False},
                 )
             )
 
-        # Check Desktop & Documents sync
-        docs_sync = self._check_desktop_docs_sync()
-        if docs_sync["enabled"]:
+        # Desktop & Documents: the CLOUDDESKTOP service
+        desk = services.get("CLOUDDESKTOP")
+        desk_on = bool(desk and (desk.get("status") == "active" or desk.get("Enabled") is True))
+        if desk_on:
             findings.append(
                 Finding(
                     title="Desktop & Documents sync is enabled",
@@ -143,33 +161,50 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="Desktop & Documents sync is disabled",
-                    description="Desktop and Documents sync is not enabled. Enable it in System Settings > [Your Name] > iCloud to back up these folders.",
+                    description="Desktop and Documents sync is not turned on. Turn it on in System Settings > [Your Name] > iCloud > iCloud Drive if you want those folders backed up to iCloud.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "docs_sync_status", "enabled": False},
                 )
             )
 
-        # Check iCloud Photos status
-        photos_info = self._check_icloud_photos()
-        if photos_info["enabled"]:
+        # iCloud Photos: only reported if the account list says so explicitly.
+        photos = services.get("PHOTO_STREAM")
+        if photos and photos.get("Enabled") is True:
             findings.append(
                 Finding(
                     title="iCloud Photos is enabled",
-                    description="iCloud Photos Library is enabled and syncing.",
+                    description="iCloud Photos is turned on for this Mac.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "photos_status", "enabled": True},
                 )
             )
-        else:
+        elif photos and photos.get("Enabled") is False:
             findings.append(
                 Finding(
                     title="iCloud Photos is disabled",
-                    description="iCloud Photos Library is not enabled. Enable it to back up photos and videos.",
+                    description="iCloud Photos is not turned on. Turn it on in System Settings > [Your Name] > iCloud > Photos to back up photos and videos.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "photos_status", "enabled": False},
+                )
+            )
+        else:
+            not_checked.append("whether iCloud Photos is on (macOS doesn't record it where this check can read it)")
+
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Part of the iCloud check couldn't run",
+                    description=(
+                        "These things weren't checked: " + "; ".join(not_checked)
+                        + ". You can see them in System Settings > [Your Name] > iCloud."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.icloud_storage_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
                 )
             )
 
@@ -228,142 +263,78 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _check_icloud_account(self) -> dict:
-        """Check if iCloud account is signed in."""
-        result = {"signed_in": False, "account_email": None}
+    def _read_account(self) -> dict | None:
+        """Read ~/Library/Preferences/MobileMeAccounts.plist.
 
+        Returns {"account": {...}, "services": {name: service dict}}, or None if the
+        file exists but couldn't be read. A missing file means no iCloud account.
+        """
+        plist_path = os.path.join(
+            os.path.expanduser("~"), "Library/Preferences/MobileMeAccounts.plist"
+        )
+        none = {"account": {"signed_in": False, "account_email": None}, "services": {}}
+        if not os.path.exists(plist_path):
+            return none
         try:
-            home = os.path.expanduser("~")
-            plist_path = os.path.join(
-                home, "Library/Preferences/MobileMeAccounts.plist"
-            )
-
-            if not os.path.exists(plist_path):
-                return result
-
             with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-
-            # Check if there are any accounts
-            if isinstance(plist_data, dict):
-                accounts = plist_data.get("Accounts", [])
-                if isinstance(accounts, list) and len(accounts) > 0:
-                    first_account = accounts[0]
-                    if isinstance(first_account, dict):
-                        email = first_account.get("AccountID")
-                        if email:
-                            result["signed_in"] = True
-                            result["account_email"] = email
-        except (OSError, Exception):
-            pass
-
-        return result
+                data = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        accounts = data.get("Accounts", [])
+        if not isinstance(accounts, list) or not accounts:
+            return none
+        first = accounts[0]
+        if not isinstance(first, dict):
+            return None
+        email = first.get("AccountID") or first.get("AccountDescription")
+        services = {
+            svc["Name"]: svc
+            for svc in first.get("Services", [])
+            if isinstance(svc, dict) and "Name" in svc
+        }
+        return {
+            "account": {"signed_in": bool(email), "account_email": email},
+            "services": services,
+        }
 
     def _check_icloud_drive(self) -> dict:
-        """Check iCloud Drive status using brctl."""
-        result = {"enabled": False, "has_errors": False, "pending_items": 0}
+        """Look for sync trouble in `brctl status`. status_read is False if it didn't answer."""
+        result = {"has_errors": False, "pending_items": 0, "status_read": False}
 
-        # Try brctl status
         brctl_output = self._run_brctl_status()
         if brctl_output:
-            # Check if drive appears to be active (brctl status shows sync status)
-            if "Connected" in brctl_output or "Online" in brctl_output:
-                result["enabled"] = True
-
-            # Look for error indicators
-            if "Error" in brctl_output or "error" in brctl_output:
+            result["status_read"] = True
+            if re.search(r"\berror\b", brctl_output, re.IGNORECASE):
                 result["has_errors"] = True
-
-            # Count pending items (rough heuristic)
-            pending_match = re.search(
-                r"Pending[\s:]+(\d+)", brctl_output, re.IGNORECASE
-            )
+            pending_match = re.search(r"Pending[\s:]+(\d+)", brctl_output, re.IGNORECASE)
             if pending_match:
                 result["pending_items"] = int(pending_match.group(1))
 
         # Check CloudDocs logs for recent errors
         try:
-            home = os.path.expanduser("~")
-            logs_dir = os.path.join(home, "Library/Logs/CloudDocs")
+            logs_dir = os.path.join(os.path.expanduser("~"), "Library/Logs/CloudDocs")
             if os.path.isdir(logs_dir):
-                # Check if there are recent error logs
                 for log_file in os.listdir(logs_dir):
                     if "error" in log_file.lower():
                         result["has_errors"] = True
                         break
-        except (OSError, Exception):
-            pass
-
-        return result
-
-    def _check_desktop_docs_sync(self) -> dict:
-        """Check Desktop & Documents sync status."""
-        result = {"enabled": False}
-
-        try:
-            home = os.path.expanduser("~")
-            plist_path = os.path.join(
-                home, "Library/Preferences/com.apple.bird.plist"
-            )
-
-            if not os.path.exists(plist_path):
-                return result
-
-            with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-
-            # Check for Desktop & Documents sync enabled flag
-            # The key varies; check common ones
-            if isinstance(plist_data, dict):
-                # Common key names for Desktop & Documents sync
-                if plist_data.get("Enabled") == 1 or plist_data.get(
-                    "DesktopDocumentsSyncEnabled"
-                ):
-                    result["enabled"] = True
-                elif "Desktop" in str(plist_data) and "Enabled" in str(plist_data):
-                    result["enabled"] = True
-        except (OSError, Exception):
-            pass
-
-        return result
-
-    def _check_icloud_photos(self) -> dict:
-        """Check iCloud Photos status."""
-        result = {"enabled": False}
-
-        try:
-            home = os.path.expanduser("~")
-            plist_path = os.path.join(
-                home, "Library/Preferences/com.apple.cloudphotosd.plist"
-            )
-
-            if not os.path.exists(plist_path):
-                return result
-
-            with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-
-            # Check for iCloud Photos enabled flag
-            if isinstance(plist_data, dict):
-                # Common keys for iCloud Photos
-                if plist_data.get("PhotosEnabled") == 1:
-                    result["enabled"] = True
-                elif plist_data.get("Enabled") == 1:
-                    result["enabled"] = True
-        except (OSError, Exception):
+        except OSError:
             pass
 
         return result
 
     def _run_brctl_status(self) -> str:
-        """Run brctl status and return output."""
+        """Run brctl status and return output ("" if it didn't answer)."""
         try:
             result = subprocess.run(
                 ["brctl", "status"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             return ""
+        return result.stdout if result.returncode == 0 else ""
