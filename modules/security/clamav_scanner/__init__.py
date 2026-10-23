@@ -47,15 +47,16 @@ class Module(ModuleBase):
             # ClamAV is not installed - this is a warning/info
             findings.append(
                 Finding(
-                    title="You don't have ClamAV antivirus installed",
+                    title="ClamAV antivirus is not installed",
                     description=(
-                        "ClamAV is a free antivirus program that helps find malware. It "
-                        "is not currently on your Mac.\n\n"
-                        "What to do: If you use the command line tool Homebrew, you can "
-                        "install it by typing 'brew install clamav' in Terminal. Otherwise, "
-                        "you can ignore this for now."
+                        "ClamAV is an optional, free antivirus program. It is not on your "
+                        "Mac, which is normal: macOS has its own built-in malware "
+                        "protection (XProtect).\n\n"
+                        "What to do: Nothing. If you want a second scanner and use the "
+                        "command line tool Homebrew, you can install ClamAV by typing "
+                        "'brew install clamav' in Terminal."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.clamav_scanner.clamav_not_installed",
                     data={"check": "clamav_not_installed"},

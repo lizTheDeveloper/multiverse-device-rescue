@@ -164,7 +164,8 @@ def test_clamav_not_installed():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.WARNING
+    # Optional software the Mac doesn't need: INFO, not a warning
+    assert result.findings[0].severity == Severity.INFO
     assert result.findings[0].data["check"] == "clamav_not_installed"
 
 
