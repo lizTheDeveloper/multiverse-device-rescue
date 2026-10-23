@@ -1,3 +1,4 @@
+import ipaddress
 import socket
 import subprocess
 from typing import Optional
@@ -34,13 +35,61 @@ class Module(ModuleBase):
         "208.67.222.222": "OpenDNS",
         "208.67.220.220": "OpenDNS",
         "9.9.9.9": "Quad9 DNS",
+        "149.112.112.112": "Quad9 DNS",
+        "1.1.1.2": "Cloudflare DNS",
+        "1.0.0.2": "Cloudflare DNS",
+        "1.1.1.3": "Cloudflare DNS",
+        "1.0.0.3": "Cloudflare DNS",
+        "94.140.14.14": "AdGuard DNS",
+        "94.140.15.15": "AdGuard DNS",
+        "185.228.168.9": "CleanBrowsing",
+        "185.228.169.9": "CleanBrowsing",
+        "76.76.2.0": "Control D",
+        "76.76.10.0": "Control D",
     }
+
+    # Address blocks of well-known privacy/filtering DNS services.
+    WELL_KNOWN_PREFIXES = {
+        "45.90.28.": "NextDNS",
+        "45.90.30.": "NextDNS",
+        "76.76.2.": "Control D",
+        "76.76.10.": "Control D",
+    }
+
+    @classmethod
+    def _provider_for(cls, server: str) -> Optional[str]:
+        if server in cls.WELL_KNOWN_DNS:
+            return cls.WELL_KNOWN_DNS[server]
+        for prefix, name in cls.WELL_KNOWN_PREFIXES.items():
+            if server.startswith(prefix):
+                return name
+        return None
+
+    @staticmethod
+    def _is_local_resolver(server: str) -> bool:
+        """Router, VPN tunnel or this computer: private, loopback or link-local."""
+        try:
+            ip = ipaddress.ip_address(server.split("%")[0])
+        except ValueError:
+            return False
+        # 100.64.0.0/10 is shared address space used by Tailscale and carrier NAT.
+        if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True
+        return ip.is_private or ip.is_loopback or ip.is_link_local
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Get DNS servers from scutil
         dns_servers = self._get_dns_servers()
+        if dns_servers is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't report its DNS settings, so DNS wasn't checked."
+                ),
+            )
 
         # Get per-interface DNS
         interface_dns = self._get_interface_dns()
@@ -115,7 +164,7 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_dns_servers(self) -> list[str]:
+    def _get_dns_servers(self) -> Optional[list[str]]:
         """Get current DNS servers via scutil --dns."""
         try:
             result = subprocess.run(
@@ -125,7 +174,7 @@ class Module(ModuleBase):
                 timeout=5,
             )
             if result.returncode != 0:
-                return []
+                return None
 
             dns_servers = []
             for line in result.stdout.split("\n"):
@@ -139,7 +188,15 @@ class Module(ModuleBase):
 
             return dns_servers
         except (subprocess.TimeoutExpired, OSError):
-            return []
+            return None
+
+    @staticmethod
+    def _is_ip(text: str) -> bool:
+        try:
+            ipaddress.ip_address(text.split("%")[0])
+            return True
+        except ValueError:
+            return False
 
     def _get_interface_dns(self) -> dict[str, list[str]]:
         """Get per-interface DNS configuration."""
@@ -153,12 +210,14 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    stdin=subprocess.DEVNULL,
                 )
                 if result.returncode == 0:
                     dns_list = []
                     for line in result.stdout.split("\n"):
                         line = line.strip()
-                        if line and not line.startswith("DNS"):
+                        # With none set it prints "There aren't any DNS Servers set on X."
+                        if line and self._is_ip(line):
                             dns_list.append(line)
                     if dns_list:
                         interface_dns[interface] = dns_list
@@ -173,7 +232,7 @@ class Module(ModuleBase):
         suspicious = []
 
         for server in dns_servers:
-            if server not in self.WELL_KNOWN_DNS and server not in ["127.0.0.1"]:
+            if self._provider_for(server) is None and not self._is_local_resolver(server):
                 suspicious.append(server)
 
         if suspicious:
@@ -185,7 +244,8 @@ class Module(ModuleBase):
                     description=(
                         "DNS is the phone book for the internet, translating website "
                         f"names into addresses. Your Mac is currently using servers ({', '.join(suspicious)}) "
-                        "that are not from major, well-known providers.\n\n"
+                        "outside your own network that this tool doesn't recognize as a "
+                        "well-known provider.\n\n"
                         "This is often just your internet service provider's default "
                         "setting, which is usually fine. However, if you did not set "
                         "this up, it could mean someone changed your network settings "
@@ -221,9 +281,15 @@ class Module(ModuleBase):
             lines.append(f"{interface} DNS: {', '.join(servers)}")
 
         # Check if using well-known DNS
-        well_known = [s for s in dns_servers if s in self.WELL_KNOWN_DNS]
+        well_known = [s for s in dns_servers if self._provider_for(s)]
         if well_known:
-            lines.append(f"Using well-known providers: {', '.join([self.WELL_KNOWN_DNS[s] for s in well_known])}")
+            names = sorted({self._provider_for(s) for s in well_known})
+            lines.append(f"Using well-known providers: {', '.join(names)}")
+        local = [s for s in dns_servers if self._is_local_resolver(s)]
+        if local:
+            lines.append(
+                f"On your own network or this computer (router, VPN or local app): {', '.join(local)}"
+            )
 
         return Finding(
             title="DNS configuration",
