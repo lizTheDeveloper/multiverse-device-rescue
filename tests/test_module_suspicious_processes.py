@@ -329,3 +329,41 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.suspicious_processes.") for c in declared)
+
+
+# Real `codesign --verify <app>` stderr on macOS 26 (exit 1):
+#   "ACE Studio.app: code object is not signed at all"
+#   "Blender.app: a sealed resource is missing or invalid"
+# Signed apps (Safari, Chrome) exit 0 and print nothing. A missing bundle id
+# via `defaults read <app> CFBundleIdentifier` fails for EVERY app, so it must
+# not be used to decide "unsigned".
+def test_unsigned_apps_come_from_codesign_not_defaults(tmp_path):
+    mod = _get_module()
+    for name in ("Safari.app", "ACE Studio.app", "Blender.app"):
+        (tmp_path / name).mkdir()
+    base = _make_run_result(ps_output=_make_ps_output([
+        {"user": "user", "pid": "100", "cpu": "0.5", "mem": "2.0", "command": "/usr/bin/python3"}]))
+
+    def fake(cmd, **kw):
+        if cmd[0] == "codesign":
+            r = MagicMock(); r.stdout = ""; r.returncode = 0; r.stderr = ""
+            if "ACE Studio" in cmd[-1]:
+                r.returncode = 1
+                r.stderr = "ACE Studio.app: code object is not signed at all\n"
+            if "Blender" in cmd[-1]:
+                r.returncode = 1
+                r.stderr = "Blender.app: a sealed resource is missing or invalid\n"
+            return r
+        return base(cmd, **kw)
+
+    real_path = Path
+
+    with patch("modules.security.suspicious_processes.subprocess.run", side_effect=fake), \
+         patch("modules.security.suspicious_processes.Path",
+               side_effect=lambda *a: tmp_path if a == ("/Applications",) else real_path(*a)):
+        result = mod.check(_make_profile())
+    f = [x for x in result.findings if x.data.get("check") == "unsigned_apps"]
+    assert len(f) == 1
+    assert [a["name"] for a in f[0].data["apps"]] == ["ACE Studio.app"]
+    assert [a["name"] for a in f[0].data["broken_signature_apps"]] == ["Blender.app"]
+    assert "Safari" not in f[0].description
