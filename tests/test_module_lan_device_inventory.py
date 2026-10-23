@@ -166,3 +166,35 @@ def test_unrecognised_devices_have_distinct_targets():
         "de:ad:be:ef:00:01",
     }
     assert all(f.data["target"] == f.data["mac"] for f in unknown)
+
+
+def test_this_computer_is_not_listed_as_a_neighbour():
+    """Real macOS `arp -an` lists this Mac's own address as 'permanent'."""
+    mod = _get_module()
+    arp = (
+        "? (192.168.0.1) at 50:d4:f7:68:4c:32 on en0 ifscope [ethernet]\n"
+        "? (192.168.0.104) at dc:b4:d9:3a:e:18 on en0 ifscope [ethernet]\n"
+        "? (192.168.0.114) at 1a:10:7:2d:44:8e on en0 ifscope permanent [ethernet]\n"
+    )
+    ifconfig = (
+        "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n"
+        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tinet 192.168.0.114 netmask 0xffffff00 broadcast 192.168.0.255\n"
+    )
+
+    def run(command, *args, **kwargs):
+        if command[0] == "arp":
+            return MagicMock(stdout=arp, returncode=0)
+        if command[0] == "ifconfig":
+            return MagicMock(stdout=ifconfig, returncode=0)
+        if command[:2] == ["route", "-n"]:
+            return MagicMock(stdout="   route to: default\n    gateway: 192.168.0.1\n  interface: en0\n", returncode=0)
+        return MagicMock(stdout="", returncode=0)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile(Platform.DARWIN))
+    inventory = next(f for f in result.findings if f.data["check"] == "lan_inventory")
+    ips = [ip for d in inventory.data["devices"] for ip in d["ips"]]
+    assert "192.168.0.114" not in ips
+    assert "192.168.0.104" in ips
+    assert inventory.data["device_count"] == 2
