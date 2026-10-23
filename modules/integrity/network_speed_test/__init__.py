@@ -28,8 +28,16 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
+        not_checked: list[str] = []
+
         # Get gateway IP and test local network latency
         gateway_latency = self._check_gateway_latency()
+        if gateway_latency is None:
+            not_checked.append(
+                "how fast your router answers (no router address was found, "
+                "for example because your traffic goes through a VPN, or the "
+                "router doesn't answer pings)"
+            )
         if gateway_latency is not None:
             if gateway_latency["latency_ms"] > 10:
                 findings.append(
@@ -71,6 +79,8 @@ class Module(ModuleBase):
 
         # Test internet latency
         internet_latency = self._check_internet_latency()
+        if internet_latency is None:
+            not_checked.append("how fast the internet answers (8.8.8.8 did not reply to pings)")
         if internet_latency is not None:
             if internet_latency["latency_ms"] > 100:
                 findings.append(
@@ -110,6 +120,8 @@ class Module(ModuleBase):
 
         # Check DNS resolution time
         dns_time = self._check_dns_resolution_time()
+        if dns_time is None:
+            not_checked.append("how fast your Mac looks up website names")
         if dns_time is not None:
             if dns_time["time_ms"] > 500:
                 findings.append(
@@ -185,6 +197,32 @@ class Module(ModuleBase):
                         },
                     )
                 )
+
+        if len(not_checked) >= 3 and not findings:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "None of the network tests could run (no replies from your "
+                    "router, the internet or DNS), so nothing was measured."
+                ),
+            )
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some network tests couldn't run",
+                    description=(
+                        "These were not tested: "
+                        + "; ".join(not_checked)
+                        + ". They are not shown above, which is not the same as being fine."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.network_speed_test.couldnt_check",
+                    data={"check_type": "couldnt_check", "not_checked": not_checked},
+                )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -361,8 +399,8 @@ class Module(ModuleBase):
             # or "Transmit Rate: 867 Mbps"
             for line in result.stdout.split("\n"):
                 if "Transmit Rate:" in line:
-                    # Extract speed from "Transmit Rate: 867 Mbps"
-                    match = re.search(r"Transmit Rate:\s*(\d+)\s*Mbps", line)
+                    # macOS 26 prints just "Transmit Rate: 866" (older: "867 Mbps")
+                    match = re.search(r"Transmit Rate:\s*(\d+)(?:\s*Mbps)?", line)
                     if match:
                         return {"speed_mbps": float(match.group(1))}
 

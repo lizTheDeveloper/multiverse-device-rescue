@@ -140,8 +140,19 @@ class TestNetworkSpeedTestCheck:
 
             result = module.check(mock_profile)
 
-            # Should only have findings for internet and wifi
-            assert len(result.findings) == 2
+            # internet and wifi findings, plus one saying what could not be tested
+            assert len(result.findings) == 3
+            cc = [f for f in result.findings if f.data.get("check_type") == "couldnt_check"]
+            assert len(cc) == 1
+            assert "router" in cc[0].description and "website names" in cc[0].description
+
+    def test_nothing_measurable_is_unsupported(self, module, mock_profile):
+        with patch.object(module, "_check_gateway_latency", return_value=None), \
+             patch.object(module, "_check_internet_latency", return_value=None), \
+             patch.object(module, "_check_dns_resolution_time", return_value=None), \
+             patch.object(module, "_check_wifi_link_speed", return_value=None):
+            result = module.check(mock_profile)
+        assert result.supported is False
 
 
 class TestNetworkSpeedTestFix:
@@ -362,6 +373,35 @@ round-trip min/avg/max/stddev = 44.123/45.278/46.456/0.917 ms
 
         assert result is not None
         assert result["speed_mbps"] == 867.0
+
+    @patch("modules.integrity.network_speed_test.subprocess.run")
+    def test_check_wifi_link_speed_macos26_format_has_no_unit(self, mock_run, module):
+        """Real macOS 26 system_profiler SPAirPortDataType: "Transmit Rate: 866" (no Mbps)."""
+        r = Mock()
+        r.returncode = 0
+        r.stdout = (
+            "          Current Network Information:\n"
+            "            Home:\n"
+            "              PHY Mode: 802.11ax\n"
+            "              Channel: 36 (5GHz, 80MHz)\n"
+            "              Transmit Rate: 866\n"
+            "              MCS Index: 9\n"
+        )
+        mock_run.return_value = r
+        result = module._check_wifi_link_speed()
+        assert result == {"speed_mbps": 866.0}
+
+    @patch("modules.integrity.network_speed_test.subprocess.run")
+    def test_gateway_on_vpn_default_route_returns_none(self, mock_run, module):
+        """Real `route -n get default` when the default route is a VPN tunnel has no gateway: line."""
+        r = Mock()
+        r.returncode = 0
+        r.stdout = (
+            "   route to: default\ndestination: default\n       mask: default\n"
+            "  interface: utun8\n      flags: <UP,DONE,CLONING,STATIC,GLOBAL>\n"
+        )
+        mock_run.return_value = r
+        assert module._check_gateway_latency() is None
 
     @patch("modules.integrity.network_speed_test.subprocess.run")
     def test_check_wifi_link_speed_no_transmit_rate(self, mock_run, module):
