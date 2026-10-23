@@ -268,7 +268,7 @@ class TestLibraryCacheCleanupFix:
         assert fix.all_succeeded
         assert all(a.success for a in fix.actions)
         assert "rm -rf" not in str(fix.actions)  # no shell deletes of ~/Library/Caches
-    assert "Trash" in str(fix.actions)
+        assert "Trash" in str(fix.actions)
 
     def test_fix_total_cache_warning(self, tmp_path):
         mod = _get_module()
