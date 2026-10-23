@@ -16,9 +16,16 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 # Antivirus and security update domains that should NEVER be blocked
+# Only update/definition hosts for Microsoft are listed: privacy tools commonly
+# block Microsoft *telemetry* hosts in the hosts file, and that is not a sign
+# of malware.
 ANTIVIRUS_UPDATE_DOMAINS = {
     "windowsupdate.com",
-    "microsoft.com",
+    "update.microsoft.com",
+    "windowsupdate.microsoft.com",
+    "download.windowsupdate.com",
+    "definitionupdates.microsoft.com",
+    "wdcp.microsoft.com",
     "malwarebytes.com",
     "avast.com",
     "avg.com",
@@ -28,8 +35,14 @@ ANTIVIRUS_UPDATE_DOMAINS = {
     "sophos.com",
     "bitdefender.com",
     "f-secure.com",
-    "trend.com",
+    "trendmicro.com",
     "symantec.com",
+    "eset.com",
+    "avira.com",
+    "webroot.com",
+    "comodo.com",
+    "drweb.com",
+    "pandasecurity.com",
 }
 
 # Legitimate domains that should not be redirected to suspicious IPs
@@ -80,7 +93,14 @@ class Module(ModuleBase):
         # Read hosts file
         hosts_content = self._read_hosts_file()
         if hosts_content is None:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The hosts file could not be read, so it was not checked. "
+                    "That is not the same as a clean result."
+                ),
+            )
 
         # Parse entries
         entries = _parse_hosts_file(hosts_content)
@@ -92,11 +112,14 @@ class Module(ModuleBase):
                 Finding(
                     title="Security updates are being blocked on your PC",
                     description=(
-                        "Your computer's settings are preventing your antivirus software "
-                        "from downloading its latest updates. The specific websites being "
-                        f"blocked are: {', '.join(blocked_security)}. This is a serious "
-                        "sign that malicious software may be trying to keep your security "
-                        "tools from working properly.\n\n"
+                        "Your computer's hosts file (a list that overrides where website "
+                        "names point) has entries for the websites your antivirus and "
+                        "Windows Update use. Pointing them somewhere else, usually "
+                        "0.0.0.0 or 127.0.0.1, stops updates from downloading. The "
+                        f"entries are: {', '.join(blocked_security)}. Malicious software "
+                        "does this to keep security tools from updating, but a few "
+                        "security or parental-control tools also add such lines, so "
+                        "check whether you set this up yourself.\n\n"
                         "What to do: Run a Microsoft Defender Offline scan (Windows "
                         "Security > Virus & "
                         "threat protection > Scan options), then follow the steps below "
@@ -106,7 +129,7 @@ class Module(ModuleBase):
                     severity=Severity.CRITICAL,
                     category=self.category,
                     code="security.win_hosts_file_check.blocked_security_domains",
-                    data={"blocked_domains": blocked_security, "check": "blocked_security_domains"},
+                    data={"blocked_domains": [b.split(" -> ")[0] for b in blocked_security], "blocked_entries": blocked_security, "check": "blocked_security_domains"},
                 )
             )
 
@@ -294,6 +317,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return result.stdout
@@ -314,6 +339,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 try:
@@ -337,6 +364,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -387,7 +416,8 @@ def _find_blocked_security_domains(entries: list[dict]) -> list[str]:
         entries: List of hosts file entries
 
     Returns:
-        List of blocked antivirus/security domains
+        List of "domain -> ip" strings for antivirus/security hosts that
+        have a hosts-file entry.
     """
     blocked = []
     for entry in entries:
@@ -401,10 +431,13 @@ def _find_blocked_security_domains(entries: list[dict]) -> list[str]:
             for sec_domain in ANTIVIRUS_UPDATE_DOMAINS:
                 # Exact match or subdomain match
                 if domain_lower == sec_domain or domain_lower.endswith("." + sec_domain):
-                    # Check if it's being blocked (pointing to non-localhost)
-                    if ip not in LOCALHOST_IPS and not ip.startswith("::1") and not ip.startswith("127."):
-                        blocked.append(domain)
-                        break
+                    # Any entry for these hosts overrides the real address.
+                    # Malware blocks them by pointing at 0.0.0.0 / 127.0.0.1,
+                    # or redirects them to another machine.
+                    label = f"{domain} -> {entry['ip']}"
+                    if label not in blocked:
+                        blocked.append(label)
+                    break
 
     return blocked
 

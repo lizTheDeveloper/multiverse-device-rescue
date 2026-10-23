@@ -384,3 +384,47 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_hosts_file_check.") for c in declared)
+
+
+def test_blocked_by_localhost_is_flagged():
+    """Malware blocks AV/update hosts by pointing them at 0.0.0.0 / 127.0.0.1."""
+    mod = _get_module()
+    hosts_content = (
+        "# Copyright (c) 1993-2009 Microsoft Corp.\n"
+        "127.0.0.1 localhost\n"
+        "0.0.0.0 windowsupdate.com\n"
+        "127.0.0.1 update.avast.com\n"
+    )
+    fake_run = _make_run_result(hosts_content=hosts_content, file_size=200)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    blocked = [f for f in result.findings if f.data.get("check") == "blocked_security_domains"]
+    assert len(blocked) == 1
+    assert blocked[0].severity == Severity.CRITICAL
+    assert "windowsupdate.com -> 0.0.0.0" in blocked[0].description
+    assert "update.avast.com -> 127.0.0.1" in blocked[0].description
+
+
+def test_microsoft_telemetry_block_is_not_an_update_block():
+    mod = _get_module()
+    hosts_content = "127.0.0.1 localhost\n0.0.0.0 vortex.data.microsoft.com\n"
+    fake_run = _make_run_result(hosts_content=hosts_content, file_size=100)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.data.get("check") == "blocked_security_domains"]
+
+
+def test_unreadable_hosts_file_is_not_clean():
+    mod = _get_module()
+
+    def error_run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "Access is denied"
+        return r
+
+    with patch("subprocess.run", side_effect=error_run):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason

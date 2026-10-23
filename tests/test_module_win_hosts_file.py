@@ -232,3 +232,24 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_hosts_file.") for c in declared)
+
+
+def test_unreadable_hosts_file_is_not_clean():
+    mod = _get_module()
+    failing = MagicMock()
+    failing.returncode = 1
+    failing.stdout = ""
+    failing.stderr = "Access is denied"
+    with patch("subprocess.run", return_value=failing):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_redirect_title_does_not_claim_banking_for_any_site():
+    mod = _get_module()
+    content = "127.0.0.1 localhost\n10.0.0.5 github.com\n"
+    with patch("subprocess.run", side_effect=_fake_run(content)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.severity == Severity.CRITICAL)
+    assert "banking" not in f.title.lower()
