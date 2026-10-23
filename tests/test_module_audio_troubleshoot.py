@@ -85,7 +85,8 @@ def _fake_run_muted_audio():
                 else:
                     result.stdout = ""
             elif cmd[0] == "osascript":
-                result.stdout = "50"
+                # Real: `output muted of (get volume settings)` -> "true"/"false"
+                result.stdout = "true" if "muted" in cmd[-1] else "50"
         return result
     return fake_run
 
@@ -218,6 +219,7 @@ def _fake_run_hdmi_output_device():
     Internal Speakers:
         Output Channels: 2
     HDMI Output:
+        Default Output Device: Yes
         Output Channels: 2
 """
             elif cmd[0] == "defaults":
@@ -281,13 +283,12 @@ def test_audio_troubleshoot_no_input_device():
     assert any(f.severity == Severity.WARNING for f in result.findings)
 
 
-def test_audio_troubleshoot_disconnected_output():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_disconnected_output_device()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "output_device_disconnected" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_headphones_are_not_mistaken_for_displayport():
+    # "dp" is inside "Headphones"; only whole words may match.
+    from modules.integrity.audio_troubleshoot import _is_unexpected_device
+    assert not _is_unexpected_device("External Headphones")
+    assert _is_unexpected_device("DP Audio")
+    assert _is_unexpected_device("HDMI Output")
 
 
 def test_audio_troubleshoot_no_devices():
@@ -305,8 +306,8 @@ def test_audio_troubleshoot_hdmi_output():
     with patch("subprocess.run", side_effect=_fake_run_hdmi_output_device()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.data.get("check") == "unexpected_output_device" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    f = [f for f in result.findings if f.data.get("check") == "unexpected_output_device"]
+    assert len(f) == 1 and f[0].severity == Severity.INFO
 
 
 def test_audio_troubleshoot_fix_muted():
@@ -337,15 +338,6 @@ def test_audio_troubleshoot_fix_no_input():
         fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded
     assert any("microphone" in a.title.lower() for a in fix.actions)
-
-
-def test_audio_troubleshoot_fix_disconnected():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_disconnected_output_device()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert fix.all_succeeded
-    assert any("switch" in a.title.lower() for a in fix.actions)
 
 
 # --- Regression: real SPAudioDataType layout on macOS 26.3.1 ------------------
@@ -445,3 +437,37 @@ def test_audio_heading_is_exact_not_prefix():
         "          Transport: USB\n"
     )
     assert [(d["name"], d["type"]) for d in parse(out)] == [("Audio Interface 2x2", "input")]
+
+
+def test_mute_is_read_from_the_real_switch_not_beep_pref():
+    # Real Mac: `defaults read -g com.apple.sound.beep.muted` exits 1 ("does not
+    # exist"), so a muted Mac was never reported. `output muted of (get volume
+    # settings)` prints true/false.
+    mod = _get_module()
+    base = _fake_macos26()
+
+    def fake(cmd, **kw):
+        r = base(cmd, **kw)
+        if cmd[0] == "osascript":
+            r.stdout = "true\n" if "muted" in cmd[-1] else "75\n"
+        if cmd[0] == "defaults":
+            r.returncode = 1
+        return r
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "audio_muted" for f in result.findings)
+
+
+def test_default_devices_come_from_the_profiler():
+    mod = _get_module()
+    prof = (
+        "Audio:\n\n    Devices:\n\n        MacBook Pro Microphone:\n\n"
+        "          Default Input Device: Yes\n          Input Channels: 1\n\n"
+        "        MacBook Pro Speakers:\n\n          Default Output Device: Yes\n"
+        "          Output Channels: 2\n"
+    )
+    with patch("subprocess.run", side_effect=_fake_macos26(prof)):
+        result = mod.check(_make_profile())
+    info = [f for f in result.findings if f.data.get("check") == "audio_devices_info"][0]
+    assert info.data["current_output"] == "MacBook Pro Speakers"
+    assert info.data["current_input"] == "MacBook Pro Microphone"

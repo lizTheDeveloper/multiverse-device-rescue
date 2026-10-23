@@ -53,8 +53,10 @@ class Module(ModuleBase):
             return CheckResult(module_name=self.name, findings=findings)
 
         # Get current output and input devices
-        current_output = self._get_current_output_device()
-        current_input = self._get_current_input_device()
+        # The profiler marks the device in use with "Default Output Device: Yes" /
+        # "Default Input Device: Yes". (The old `defaults` keys don't exist.)
+        current_output = next((d["name"] for d in devices if d.get("default_output")), None)
+        current_input = next((d["name"] for d in devices if d.get("default_input")), None)
         mute_status = self._get_mute_status()
         volume_level = self._get_volume_level()
 
@@ -184,7 +186,7 @@ class Module(ModuleBase):
                         "What to do: Click the speaker icon in the menu bar and choose "
                         "'Internal Speakers' or your connected headphones from the list."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "unexpected_output_device",
@@ -348,47 +350,27 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    def _get_current_output_device(self) -> str | None:
-        """Try to get current output device name."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.default.output"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
-
-    def _get_current_input_device(self) -> str | None:
-        """Try to get current input device name."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.default.input"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
-
     def _get_mute_status(self) -> bool | None:
-        """Check if system audio is muted."""
+        """Is the output muted? True/False, or None if macOS didn't say.
+
+        Uses the real mute switch (`output muted of (get volume settings)`
+        prints true/false; some outputs, e.g. HDMI, print "missing value").
+        `com.apple.sound.beep.muted` is not the mute switch and doesn't exist.
+        """
         try:
             result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.beep.muted"],
+                ["osascript", "-e", "output muted of (get volume settings)"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
-                value = result.stdout.strip()
-                return value == "1"
+                value = result.stdout.strip().lower()
+                if value == "true":
+                    return True
+                if value == "false":
+                    return False
         except (OSError, subprocess.SubprocessError):
             pass
         return None
@@ -447,6 +429,10 @@ def _parse_audio_devices(output: str) -> list[dict]:
             }
             devices.append(current_device)
         elif current_device is not None:
+            if stripped.startswith("Default Output Device:") and "Yes" in stripped:
+                current_device["default_output"] = True
+            elif stripped.startswith("Default Input Device:") and "Yes" in stripped:
+                current_device["default_input"] = True
             if stripped.startswith("Input Channels:"):
                 current_device["has_input"] = True
                 current_device["type"] = "input"
@@ -560,4 +546,6 @@ def _is_device_not_connected(current_device: str, available_devices: list[dict])
 def _is_unexpected_device(device_name: str) -> bool:
     """Check if device name suggests it might be unexpected (HDMI, DisplayPort, etc.)."""
     unexpected_keywords = ["hdmi", "displayport", "dp", "thunderbolt", "usb audio"]
-    return any(keyword in device_name.lower() for keyword in unexpected_keywords)
+    name = device_name.lower()
+    # Whole words only: "dp" must not match inside "Headphones".
+    return any(re.search(rf"\b{re.escape(k)}\b", name) for k in unexpected_keywords)
