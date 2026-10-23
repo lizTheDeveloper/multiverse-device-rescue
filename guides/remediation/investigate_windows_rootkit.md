@@ -6,14 +6,13 @@ remediates:
   - security.win_rootkit_check.unsigned_drivers
   - security.win_rootkit_check.alternate_data_streams
   - security.win_rootkit_check.secure_boot_disabled
-  - security.win_rootkit_check.hidden_services
   - security.win_rootkit_check.boot_tampering
   - security.win_rootkit_check.all_passed
+  - security.win_rootkit_check.couldnt_check
 steps_for:
   security.win_rootkit_check.unsigned_drivers: [1]
   security.win_rootkit_check.alternate_data_streams: [2]
   security.win_rootkit_check.secure_boot_disabled: [3]
-  security.win_rootkit_check.hidden_services: [4]
   security.win_rootkit_check.boot_tampering: [5]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4, 5]
