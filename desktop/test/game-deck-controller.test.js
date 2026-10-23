@@ -188,13 +188,13 @@ test('clicking a district filters the queue to it; SHOW ALL brings back the rest
 });
 
 // Review Focus 5.
-test('low-priority signals stay folded; THESE ARE ALL FINE sorts every one and pays nothing', async () => {
+test('low-priority signals stay folded; NOTHING TO DO HERE sorts every one and pays nothing', async () => {
   const t = await deckSetup(scan(mod('a_mod', Array.from({ length: 120 }, (_, i) => f(`Note ${i}`, 'info', { name: `n${i}` })))));
   assert.match(t.html(), /LOW-PRIORITY SIGNALS \(120\)/);
   assert.doesNotMatch(t.html(), /Note 7\b/, 'folded');
   t.click({ 'data-act': 'toggle-low' });
   assert.strictEqual((t.html().match(/data-go="signal:a_mod/g) || []).length, 50);
-  assert.match(t.html(), /And 70 more\. THESE ARE ALL FINE sorts all 120, including the ones not shown\./);
+  assert.match(t.html(), /And 70 more\. NOTHING TO DO HERE sorts all 120, including the ones not shown\./);
   t.click({ 'data-act': 'batch-fine' });
   const saved = t.saved();
   assert.strictEqual(Object.keys(saved.deck.tags).length, 120);

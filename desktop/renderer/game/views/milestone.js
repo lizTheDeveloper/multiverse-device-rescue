@@ -1,5 +1,7 @@
 import { esc } from '../escape.js';
 import { reclaimedIn } from '../progress.js';
+import { checkWords } from '../findings-to-city.js';
+import { HELD_MODULES } from '../held.js';
 
 const statusOf = (progress, id) => (progress.missions[id] && progress.missions[id].status) || 'open';
 
@@ -16,7 +18,7 @@ export function districtComplete(district, progress) {
 export function renderMilestone({ district: d, progress, scout }) {
   const fixed = reclaimedIn(progress, d);
   const yours = d.missions.filter((m) => statusOf(progress, m.id) === 'yours');
-  const fog = (d.fog || []).map((x) => `<li><strong>${esc(x.module)}</strong>: ${esc(x.reason)}</li>`).join('');
+  const fog = (d.fog || []).map((x) => `<li><strong>${esc(HELD_MODULES.has(x.module) ? 'A check' : checkWords(x.module))}</strong>: ${esc(x.reason)}</li>`).join('');
   const lead = fog
     ? 'Reclaim City checked each fix again. Some checks here couldn’t run.'
     : 'Every mission here is done. Reclaim City checked each fix again.';

@@ -70,12 +70,14 @@ test('integrity: checked districts with nothing open; fog excluded; game tags ch
     { ...mod('d_mod', [], { status: 'error', error: 'x' }), category: 'performance' },
   ));
   const i = v.cityIntegrity(city, sigs);
-  assert.deepStrictEqual([i.checked, i.secured, i.percent], [3, 2, 67]);
-  assert.ok(!i.checkedIds.has('engine-room'), 'a district nothing ran in is never counted');
+  // The engine room's only check errored: never secured, and it keeps the reading under 100%.
+  assert.deepStrictEqual([i.checked, i.secured, i.percent], [4, 2, 50]);
+  assert.ok(!i.checkedIds.has('engine-room'), 'a district nothing ran in is never counted as checked');
+  assert.ok(!i.securedIds.has('engine-room'), 'nor as secured');
   const crit = sigs.find((x) => x.title === 'Crit');
   const tagged = v.buildSignals(city, v.setTag(v.emptyDeck(), crit.id, 'mine', crit.fp, NOW));
   assert.strictEqual(tagged.find((x) => x.id === crit.id).tag, 'mine');
-  assert.strictEqual(v.cityIntegrity(city, tagged).percent, 67, 'a game tag changes nothing');
+  assert.strictEqual(v.cityIntegrity(city, tagged).percent, 50, 'a game tag changes nothing');
   assert.deepStrictEqual(v.districtHeat(city, sigs), { gatehouse: 'hot' });
 });
 

@@ -73,9 +73,14 @@ function formatExec(ev) {
  * {phase:'start', index:23, total:120, module:'launch_agent_audit', category:'security'}
  *  -> { headline: 'Looking for security problems', detail: 'Launch agent audit · check 23 of 120', percent: 18 }
  */
+// A check's name in words, never its module id (the game's checkWords too).
+function checkName(module) {
+  const words = String(module || '').replace(/_/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 function describeProgress(ev) {
-  const words = String(ev.module || '').replace(/_/g, ' ');
-  const name = words.charAt(0).toUpperCase() + words.slice(1);
+  const name = checkName(ev.module);
   const done = ev.phase === 'done' ? ev.index : ev.index - 1;
   return {
     headline: CATEGORY_PHRASES[ev.category] || 'Checking your computer',
@@ -381,6 +386,20 @@ function duringScanTips(content, osKey) {
  * @param {{modules?: Array<{name:string,status:string,error:?string,findings?:Array}>}} doc
  * @returns {{groups: {critical: Array, warning: Array, info: Array}, erroredModules: Array<{name:string,error:?string}>}}
  */
+// A timestamp in an engine's title or description, in words: the date and
+// time as written ("10 October 2026, 18:44 UTC"), never shifted to another
+// zone. The game does the same (game/findings-to-city.js plainTimestamps).
+const PLAIN_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function plainTimestamps(text) {
+  if (typeof text !== 'string') return text;
+  return text.replace(/\b(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?/g, (all, y, mo, d, h, mi, zone) => {
+    const month = PLAIN_MONTHS[Number(mo) - 1];
+    if (!month) return all;
+    const utc = zone === 'Z' || /^[+-]00:?00$/.test(zone || '');
+    return `${Number(d)} ${month} ${y}, ${h}:${mi}${utc ? ' UTC' : ''}`;
+  });
+}
+
 function groupFindingsBySeverity(doc) {
   const groups = { critical: [], warning: [], info: [] };
   const erroredModules = [];
@@ -398,7 +417,10 @@ function groupFindingsBySeverity(doc) {
       const sev = Object.prototype.hasOwnProperty.call(groups, finding.severity)
         ? finding.severity
         : 'info';
-      groups[sev].push(Object.assign({}, finding, { module: mod.name }));
+      const shown = { module: mod.name };
+      if (typeof finding.title === 'string') shown.title = plainTimestamps(finding.title);
+      if (typeof finding.description === 'string') shown.description = plainTimestamps(finding.description);
+      groups[sev].push(Object.assign({}, finding, shown));
     }
   }
 
@@ -838,7 +860,11 @@ if (typeof document !== 'undefined') {
       // The sentence at the top counts what the progress bar counts.
       const summaryEl = document.getElementById('results-summary');
       const listCount = clearList.progress().total;
-      const said = ClearList.summaryText(listCount, total - listCount);
+      // Held monitoring software (city mode) is left out of the progress bar,
+      // but a held critical or warning is on the list: the sentence counts it.
+      const heldOnList = groups.critical.concat(groups.warning)
+        .filter((f) => QuietNotes.cardText(mode, f).note === 'held').length;
+      const said = ClearList.summaryFor(listCount, heldOnList, total);
       if (total === 0 && erroredModules.length > 0) {
         summaryEl.innerHTML =
           '<p class="results-summary__all-clear">Nothing stood out in the checks that ran. Some checks couldn\'t run on this computer &mdash; they\'re listed at the bottom.</p>';
@@ -855,7 +881,7 @@ if (typeof document !== 'undefined') {
         errorsList.innerHTML = erroredModules
           .map(
             (mod) =>
-              `<li><strong>${escapeHtml(mod.name)}</strong>${mod.error ? ` &mdash; ${escapeHtml(mod.error)}` : ''}</li>`
+              `<li><strong>${escapeHtml(checkName(mod.name))}</strong>${mod.error ? ` &mdash; ${escapeHtml(mod.error)}` : ''}</li>`
           )
           .join('');
         errorsSection.hidden = false;

@@ -24,6 +24,7 @@ export function signalRow(sig, districtName = () => '') {
   const badges = [
     drill ? '<span class="badge drill-stamp">DRILL</span>' : '',
     SEV_BADGE[sig.severity] || '',
+    !drill && Array.isArray(sig.findings) && sig.findings.length > 1 ? `<span class="badge skip">${sig.findings.length} FOUND</span>` : '',
     sig.marked ? '<span class="badge yours">MARKED</span>' : '',
     sig.tag === 'closer' ? '<span class="badge cyan">LOOK CLOSER</span>' : '',
     sig.stale ? '<span class="badge warn">CHANGED SINCE YOU MARKED IT</span>' : '',
@@ -42,7 +43,9 @@ export function nextMoveHtml(sig) {
   return '<button type="button" class="btn-t" data-act="list">SEE IT IN THE LIST ▶</button>';
 }
 
-export function renderDeck({ title, rank, lastSweep, items = [], low = [], lowOpen = false, threats = [], known = [], filter = null,
+// `items`: real signals only. `drills`: practice signals, shown in their own
+// list under the real ones and never counted as something on this computer.
+export function renderDeck({ title, rank, lastSweep, items = [], drills = [], low = [], lowOpen = false, threats = [], known = [], filter = null,
   cityHtml = '', instrumentsHtml = '', log = [], moment = null, moments = [], panelHtml = '', nothingChecked = false, scanRunning = false, watching = false,
   districtName = () => '', notice = '', heldLine = '' }) {
   const dn = districtName;
@@ -63,7 +66,9 @@ export function renderDeck({ title, rank, lastSweep, items = [], low = [], lowOp
       <div class="row"><span class="label">SHOWING ${esc(String(filter.name).toUpperCase())}</span>
         <button type="button" class="btn-t" data-go="filter:all">SHOW ALL</button>
         <button type="button" class="btn-t" data-go="district:${esc(filter.id)}">OPEN THE DISTRICT ▶</button></div>` : '';
-  const anything = items.length > 0 || low.length > 0;
+  const real = items.filter((x) => x.kind !== 'drill');
+  const practice = [...items.filter((x) => x.kind === 'drill'), ...drills];
+  const anything = real.length > 0 || low.length > 0;
   let blank = '';
   if (nothingChecked) {
     blank = '<div class="panel fogged" role="note"><div class="label">NOTHING COULD BE CHECKED</div><p class="intel">None of the checks could run, so nothing was looked at. That doesn’t mean it’s safe.</p></div>';
@@ -80,8 +85,8 @@ export function renderDeck({ title, rank, lastSweep, items = [], low = [], lowOp
       <li class="low-group">
         <button type="button" class="sig low-row" data-act="toggle-low" aria-expanded="${lowOpen ? 'true' : 'false'}">LOW-PRIORITY SIGNALS (${low.length})</button>
         ${lowOpen ? `<ul class="queue">${low.slice(0, LOW_SHOWN).map((x) => signalRow(x, dn)).join('')}</ul>
-        ${low.length > LOW_SHOWN ? `<p class="intel">And ${low.length - LOW_SHOWN} more. THESE ARE ALL FINE sorts all ${low.length}, including the ones not shown.</p>` : ''}
-        <button type="button" class="btn-s" data-act="batch-fine">THESE ARE ALL FINE</button>
+        ${low.length > LOW_SHOWN ? `<p class="intel">And ${low.length - LOW_SHOWN} more. NOTHING TO DO HERE sorts all ${low.length}, including the ones not shown.</p>` : ''}
+        <button type="button" class="btn-s" data-act="batch-fine">NOTHING TO DO HERE</button>
         <p class="intel">Sorting them all at once earns no points. Open one to look at its clues.</p>` : ''}
       </li>` : '';
   const threatHtml = threats.length ? `
@@ -105,7 +110,10 @@ export function renderDeck({ title, rank, lastSweep, items = [], low = [], lowOp
   <div class="deck"${behind}>
     <aside class="deck-queue" aria-label="Incoming signals">
       <div class="label">INCOMING SIGNALS</div>${head}${blank}${next}
-      <ul class="queue">${items.map((x) => signalRow(x, dn)).join('')}${lowHtml}</ul>
+      <ul class="queue">${real.map((x) => signalRow(x, dn)).join('')}${lowHtml}</ul>
+      ${practice.length ? `<section class="panel drills" aria-label="Practice drills"><div class="label">PRACTICE DRILLS</div>
+        <p class="intel">Made up for practice. None of these are on your computer.</p>
+        <ul class="queue drill-queue">${practice.map((x) => signalRow(x, dn)).join('')}</ul></section>` : ''}
       ${threatHtml}${knownHtml}
       <button type="button" class="btn-s lime" data-go="range">DRILL RANGE ▶</button>
     </aside>

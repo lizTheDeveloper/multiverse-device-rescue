@@ -65,7 +65,7 @@ test('clues come only from evidence the finding has, in a fixed order', async ()
   assert.deepStrictEqual(full[1].lines, ['/tmp/x', placeFor('/tmp/x').note]);
   assert.strictEqual(full[1].reading, READING.place);
   assert.deepStrictEqual(full[2].lines, ['Starts at login.']);
-  assert.deepStrictEqual(full[3].lines, ['2026-09-30']);
+  assert.deepStrictEqual(full[3].lines, ['30 September 2026']);
 });
 
 // Review Focus 2.

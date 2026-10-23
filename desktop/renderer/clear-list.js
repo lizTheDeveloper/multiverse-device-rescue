@@ -99,6 +99,14 @@ const ClearList = (function () {
     return `${things}, and ${notes} further down.`;
   }
 
+  // The sentence at the top: what the progress bar counts, plus held cards
+  // (monitoring software in city mode) at critical or warning, which are on
+  // the list though never in its progress. `total` is every card.
+  function summaryFor(listCount, heldCount, total) {
+    const list = Math.max(0, listCount | 0) + Math.max(0, heldCount | 0);
+    return summaryText(list, Math.max(0, (total | 0) - list));
+  }
+
   // The note on a cleared card.
   function noteText(how) {
     if (how === 'did') return 'You said you did this. This checkup only: nothing is saved, and your next checkup checks it again.';
@@ -311,7 +319,7 @@ const ClearList = (function () {
   }
 
   return {
-    createState, progressText, summaryText, noteText, undoLabel, personSaid, didLabel, didControlsHtml, sectionHtml, attach,
+    createState, progressText, summaryText, summaryFor, noteText, undoLabel, personSaid, didLabel, didControlsHtml, sectionHtml, attach,
   };
 })();
 

@@ -107,7 +107,7 @@ test('a district milestone needs every mission reclaimed or yours, and lists the
 test('the HUD counts reclaimed from progress and never counts yours', async () => {
   const v = await views();
   const city = evilCity(v.findingsToCity);
-  const progress = { version: 1, missions: { x: { status: 'reclaimed', module: 'm' }, y: { status: 'yours', module: 'm' } } };
+  const progress = { version: 1, missions: { x: { status: 'reclaimed', module: 'm', confirmed: true }, y: { status: 'yours', module: 'm' }, z: { status: 'gone', module: 'm' } } };
   const hud = v.renderHud({ title: 'T', city, progress });
   assert.match(hud, />1<\/b> <small>RECLAIMED/);
   assert.match(hud, /data-act="list"/);
@@ -151,9 +151,9 @@ test('a reclaimed mission the scan no longer reports still completes and is list
   const v = await views();
   const district = { id: 'gatehouse', name: 'The Gatehouse', status: 'clear', missions: [], notes: [], fog: [] };
   const progress = { version: 1, missions: {
-    a: { status: 'reclaimed', module: 'm', districtId: 'gatehouse', title: EVIL },
-    b: { status: 'reclaimed', module: 'm', districtId: 'wires', title: 'Elsewhere' },
-    c: { status: 'reclaimed', module: 'm' }, // an older record without districtId still loads, and is just not placed
+    a: { status: 'reclaimed', module: 'm', districtId: 'gatehouse', title: EVIL, confirmed: true },
+    b: { status: 'reclaimed', module: 'm', districtId: 'wires', title: 'Elsewhere', confirmed: true },
+    c: { status: 'reclaimed', module: 'm', confirmed: true }, // an older record without districtId still loads, and is just not placed
   } };
   assert.strictEqual(districtComplete(district, progress), true);
   assert.strictEqual(districtComplete(district, v.emptyProgress()), false, 'nothing done here: no milestone');
@@ -176,7 +176,7 @@ test('fog keeps a district from its milestone, and a milestone with fog says so'
   assert.strictEqual(districtComplete(district, progress), false);
   const html = renderMilestone({ district, progress, scout });
   assert.match(html, /Couldn’t check here\. That doesn’t mean it’s safe\./);
-  assert.match(html, /COULDN’T CHECK HERE[\s\S]*m2/);
+  assert.match(html, /COULDN’T CHECK HERE[\s\S]*M2/, 'the check named in words, not its id');
   assert.doesNotMatch(html, /every mission here is done/i);
   assert.doesNotMatch(html, /DISTRICT TAKEN BACK/);
   assert.ok(!html.includes('<img src=x'));
@@ -229,7 +229,7 @@ test('the one-city map keeps Plan A’s rules: partial never lit, fog never safe
   const partial = { districts: [{ id: 'gatehouse', name: 'The Gatehouse', status: 'partial', blurb: 'b', missions: [], notes: [], fog: [{ module: 'm', reason: 'r' }] }] };
   assert.doesNotMatch(renderOneCityMap({ city: partial, accountCards: [], focus: 'computer', cameBack: [], scout, accountsError: false }), /iso_liberated/);
   const clear = { districts: [{ id: 'gatehouse', name: 'The Gatehouse', status: 'clear', blurb: 'b', missions: [], notes: [], fog: [] }] };
-  const progress = { version: 1, missions: { old: { status: 'reclaimed', districtId: 'gatehouse', title: 't' } } };
+  const progress = { version: 1, missions: { old: { status: 'reclaimed', districtId: 'gatehouse', title: 't', confirmed: true } } };
   assert.match(renderOneCityMap({ city: clear, progress, accountCards: [], focus: 'computer', cameBack: [], scout, accountsError: false }), /1 RECLAIMED/);
   const done = [{ id: 'vault', name: 'V', description: 'd', chapter: 2, percent: 100, total: 3, completed: 3, checkAgain: true }];
   assert.match(renderOneCityMap({ city: { districts: [] }, accountCards: [{ ...done[0], checkAgain: false }], focus: 'computer', cameBack: [], scout, accountsError: false }), /iso_liberated/);

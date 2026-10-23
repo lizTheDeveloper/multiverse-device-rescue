@@ -54,7 +54,7 @@ test('hundreds of info signals stay folded: one row; opened, at most 50 and a co
   assert.match(open, /aria-expanded="true"/);
   assert.strictEqual((open.match(/data-go="signal:n/g) || []).length, v.LOW_SHOWN);
   assert.match(open, /And 250 more/);
-  assert.match(open, /data-act="batch-fine"[^>]*>THESE ARE ALL FINE/);
+  assert.match(open, /data-act="batch-fine"[^>]*>NOTHING TO DO HERE/);
   assert.match(open, /earns no points/);
   const known = await deck({ known: low.map((x) => ({ ...x, tag: 'mine' })) });
   assert.match(known, /KNOWN AND NOTED \(300\)/);

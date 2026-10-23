@@ -17,7 +17,7 @@ test('findings land in districts by category; info goes to notes', async () => {
   assert.strictEqual(gate.notes.length, 1);
   assert.strictEqual(gate.status, 'hot');
   assert.strictEqual(city.districts.find((d) => d.id === 'engine-room').status, 'warn');
-  assert.deepStrictEqual(city.totals, { critical: 1, warning: 1, info: 1, fog: 0 });
+  assert.deepStrictEqual(city.totals, { critical: 1, warning: 1, info: 1, fog: 0, marked: 0 });
 });
 
 test('a category we do not know goes to The Outskirts instead of disappearing', async () => {

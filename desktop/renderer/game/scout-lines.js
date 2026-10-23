@@ -8,6 +8,7 @@ export const SCOUT = {
   briefing: {
     critical: 'This one is worth doing first. Read what it is, then pick how you want to handle it.',
     warning: 'This isn’t urgent, but it’s worth a look when you’re ready.',
+    info: 'You marked this as yours. It stays listed so you can change your mind.',
   },
   checking: 'Checking again. This only looks; it doesn’t change anything.',
   reclaimed: 'Reclaim City checked again, and it’s gone.',

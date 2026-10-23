@@ -8,8 +8,8 @@ import { loadProgress, saveProgress, reconcile, setStatus, setLessonDone, lesson
 import { buildSignals, queueOf, cityIntegrity, districtHeat, sortedCount, sweepCounts, heldDistrictIds } from './signals.js';
 import { award, setTag, recordDrill, recordSweep, confirmFix, reconcileDeck, rankOf, sweepPercent, POINTS, MONITORING_MODULES,
   isWatchKey, sessionTag, withSessionTags } from './ledger.js';
-import { cluesFor, drillClues, scoutRead, drillRead, COULDNT_READ } from './clues.js';
-import { loadDrills, chooseDrills, mixDrills, drillSignal, pickDrills } from './drills.js';
+import { cluesFor, cluesForAll, drillClues, scoutRead, drillRead, COULDNT_READ } from './clues.js';
+import { loadDrills, chooseDrills, drillSignal, pickDrills } from './drills.js';
 import { renderDeck } from './views/deck.js';
 import { renderInstruments } from './views/instruments.js';
 import { renderWatch, watchOffered, idleWatch, watchStarted, watchProgress, watchFinished, watchProgressText,
@@ -165,7 +165,9 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
   // (nothing to act on) rather than shown with its removal steps.
   const hostMode = () => (win.RescueHost && typeof win.RescueHost.mode === 'function' ? win.RescueHost.mode() : 'city');
 
-  function rebuild(doc, putBack = null) {
+  // `rechecked`: the modules a re-check just ran. Only their missing findings
+  // count as reclaimed (progress.js reconcile); a full scan's are "no longer seen".
+  function rebuild(doc, putBack = null, rechecked = null) {
     const before = s.city ? cityIntegrity(s.city, signalsNow(), s.heldCity) : null;
     const heldBefore = heldDistrictIds(s.heldCity);
     s.doc = doc;
@@ -177,7 +179,7 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
     s.heldCity = findingsToCity(heldOnly(doc));
     s.city = findingsToCity(quietDoc(split.doc));
     const ranOk = ranOkModules(doc);
-    const r = reconcile(s.progress, s.city, ranOk, now());
+    const r = reconcile(s.progress, s.city, ranOk, now(), rechecked);
     s.cameBack = r.cameBack.filter((id) => id !== putBack);
     // The deck follows the scan too: a changed finding's tag is set aside, a
     // gone one's is dropped, and a confirmed fix that came back no longer counts.
@@ -329,7 +331,8 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
     const sigs = signalsNow();
     const q = queueOf(sigs, s.filter);
     const drills = (s.sweepDrills || []).filter((d) => !s.drillAnswers[d.id] && (!s.filter || d.district === s.filter));
-    return { sigs, q, items: mixDrills(q.urgent, drills) };
+    // Drills stay apart from the real signals (views/deck.js), never mixed in.
+    return { sigs, q, items: q.urgent, drills: drills.map(drillSignal) };
   }
   function findSignal(id) {
     if (typeof id !== 'string') return null;
@@ -341,7 +344,9 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
   }
   // Clues opened this sweep, per signal. Memory only.
   const openedFor = (id) => { if (!s.opened[id]) s.opened[id] = []; return s.opened[id]; };
-  const cluesOf = (sig) => (sig.kind === 'drill' ? drillClues(sig.drill) : sig.kind === 'real' ? cluesFor(sig.finding) : []);
+  // Every finding a signal stands for, not only the first (clues.js cluesForAll).
+  const cluesOf = (sig) => (sig.kind === 'drill' ? drillClues(sig.drill)
+    : sig.kind === 'real' ? (sig.findings && sig.findings.length > 1 ? cluesForAll(sig.findings) : cluesFor(sig.finding)) : []);
   const nameOf = (id) => ((s.city && district(id)) || DISTRICTS.find((d) => d.id === id) || {}).name || '';
 
   function signalPanelHtml() {
@@ -355,7 +360,7 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
   }
 
   function deckHtml() {
-    const { sigs, q, items } = deckQueue();
+    const { sigs, q, items, drills } = deckQueue();
     const integ = cityIntegrity(s.city, sigs, s.heldCity);
     const deck = s.progress.deck;
     const history = deck.sweeps.map(sweepPercent);
@@ -380,7 +385,7 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
     s.moments = []; // a moment shows once
     return renderDeck({ title: s.rc ? 'RECLAIM CITY' : 'YOUR COMPUTER', rank: rankOf(deck),
       lastSweep: deck.sweeps.length ? deck.sweeps[deck.sweeps.length - 1] : null,
-      items, low: q.low, lowOpen: s.lowOpen, threats: q.threats, known: [...q.known, ...q.noted],
+      items, drills, low: q.low, lowOpen: s.lowOpen, threats: q.threats, known: [...q.known, ...q.noted],
       filter: fd ? { id: fd.id, name: fd.name } : null, cityHtml,
       instrumentsHtml: renderInstruments({ integrity: integ.percent, previous: history.length > 1 ? history[history.length - 2] : null,
         history, bars: { sorted: sortedCount(sigs), confirmed: c.confirmed, reported: c.reported }, rank: rankOf(deck) })
@@ -492,14 +497,14 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
     focusRead();
   }
 
-  // "These are all fine": the visible low-priority signals go to the known pile. No points.
+  // NOTHING TO DO HERE: the visible low-priority signals go to the known pile. No points.
   function batchFine() {
     const { q } = deckQueue();
     if (q.low.length) {
       let deck = s.progress.deck;
       for (const sig of q.low) deck = tagOne(deck, sig, 'mine');
       commitDeck(deck);
-      logEntry('TAG', `${q.low.length} low-priority signal${q.low.length === 1 ? '' : 's'} sorted as fine`);
+      logEntry('TAG', `${q.low.length} low-priority signal${q.low.length === 1 ? '' : 's'} sorted as nothing to do`);
     }
     s.lowOpen = false;
     render();
@@ -758,7 +763,7 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
       if (name === m.module) res = r;
       if (r && r.ok) {
         if (!win.RescueHost.docChanged(r.doc)) { s.busy = false; return; } // app.js asked the follow-up instead
-        rebuild(r.doc, putBack ? m.id : null);
+        rebuild(r.doc, putBack ? m.id : null, new Set([name]));
       }
     }
     s.busy = false;
@@ -875,8 +880,8 @@ export function createController({ win, storage, scoutSprite, loadGame = loadRc,
       s.signal = null; s.screen = 'map'; render(); return;
     }
     if (act === 'investigate-next') {
-      const { q, items } = deckQueue();
-      const next = items[0] || q.low[0];
+      const { q, items, drills } = deckQueue();
+      const next = items[0] || q.low[0] || drills[0];
       if (next) openSignal(next.id); else render();
       return;
     }

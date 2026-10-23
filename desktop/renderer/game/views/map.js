@@ -1,6 +1,7 @@
 import { esc } from '../escape.js';
 import { SCOUT, mapScoutLine } from '../scout-lines.js';
 import { reclaimedIn } from '../progress.js';
+import { countFindings } from '../findings-to-city.js';
 
 const SKYLINE = {
   hot: ['iso_tower_occ', 'iso_occupied', 'iso_tower_occ'],
@@ -33,12 +34,14 @@ export function heldView(d, held) {
   return held && typeof held.has === 'function' && held.has(d.id) && d.status === 'clear' ? { ...d, status: 'partial', held: true } : d;
 }
 
+// Badges count findings, like the HUD (findings-to-city.js countFindings); a
+// mission that merges several says how many on its own row.
 export function districtBadges(d, reclaimed = 0) {
-  const crit = d.missions.filter((m) => m.severity === 'critical').length;
-  const warn = d.missions.length - crit;
+  const n = countFindings(d.missions);
   const out = [];
-  if (crit) out.push(`<span class="badge crit">${crit} CRITICAL</span>`);
-  if (warn) out.push(`<span class="badge warn">${warn} WARNING</span>`);
+  if (n.critical) out.push(`<span class="badge crit">${n.critical} CRITICAL</span>`);
+  if (n.warning) out.push(`<span class="badge warn">${n.warning} WARNING</span>`);
+  if (n.marked) out.push(`<span class="badge yours">${n.marked} MARKED</span>`);
   if (d.notes.length) out.push(`<span class="badge skip">${d.notes.length} NOTES</span>`);
   if (d.fog.length) out.push(`<span class="badge fog">${d.fog.length} COULDN’T CHECK</span>`);
   if (d.held) return out.join('');
@@ -53,6 +56,8 @@ export function districtLine(d, reclaimed = 0, heldAt = null) {
   if (d.status === 'none') return 'No checks ran here on this computer.';
   if (d.status === 'clear' && reclaimed) return 'What was found here before is gone now. Reclaim City checked again.';
   if (d.status === 'clear') return 'Nothing found in the checks that ran here.';
+  if (d.status === 'partial') return 'Nothing found in the checks that ran, but some checks here couldn’t run. That part wasn’t looked at.';
+  if (d.fog && d.fog.length) return `${d.blurb} Some checks here couldn’t run.`;
   return d.blurb;
 }
 

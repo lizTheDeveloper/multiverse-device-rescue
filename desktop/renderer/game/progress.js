@@ -2,8 +2,13 @@
 // deck. The scan is the source of truth: progress only remembers what the
 // person chose ("later"), what changed between scans, which lessons they
 // finished, and the deck (points, rank, drill stats, game tags and sweep
-// history). "reclaimed" is only ever set by evidence: a re-check or a full scan
-// where the finding's module ran and no longer reports it. Lessons never count
+// history). "reclaimed" is only ever set by a re-check of the finding's own
+// check that ran and no longer reports it. A finding that is simply missing
+// from a later scan where its check ran is "gone" (shown as "no longer seen":
+// neutral, no points). One whose check errored or couldn't run is left as it
+// was: unknown. An older stored "reclaimed" with no re-check behind it (no
+// `confirmed` on the record, no deck.confirmed entry) reads as "no longer seen";
+// the record itself is never rewritten for that. Lessons never count
 // toward fixes, and nothing in the deck changes anything on the computer.
 //
 // The key keeps its v1 name so a saved Plan A store is found and migrated.
@@ -11,7 +16,7 @@
 import { HELD_MODULES } from './held.js';
 
 export const STORE_KEY = 'device-rescue.game.v1';
-const STATUSES = new Set(['open', 'later', 'yours', 'reclaimed']);
+const STATUSES = new Set(['open', 'later', 'yours', 'reclaimed', 'gone']);
 // Game tags: sorting only.
 export const TAGS = new Set(['mine', 'threat', 'closer', 'noted']);
 // A sweep is a date and counts. Nothing else: no names, no paths.
@@ -145,7 +150,9 @@ export function setDeck(progress, deck) {
 // Monitoring software is never recorded: the controller already holds it out
 // of the city (held.js), and this skips it again, and drops any older record
 // of it, so nothing about it is ever written.
-export function reconcile(progress, city, ranOk, now) {
+// `rechecked`: the modules a re-check just ran (recheck in controller.js). Only
+// their missing findings are reclaimed; a full scan's are "gone".
+export function reconcile(progress, city, ranOk, now, rechecked = null) {
   const next = base(progress);
   for (const [id, rec] of Object.entries(next.missions)) {
     if (HELD_MODULES.has(rec.module)) delete next.missions[id];
@@ -158,11 +165,14 @@ export function reconcile(progress, city, ranOk, now) {
     const prev = next.missions[m.id];
     let status;
     if (m.marked) status = 'yours';
-    else if (!prev || prev.status === 'yours') status = 'open';
-    else if (prev.status === 'reclaimed') { status = 'open'; cameBack.push(m.id); }
-    else status = prev.status;
-    // districtId and title are kept so a reclaimed mission, which is no longer
-    // in the scan, can still be shown in its district and on its milestone.
+    else if (!prev || prev.status === 'yours' || prev.status === 'gone') status = 'open';
+    else if (prev.status === 'reclaimed') {
+      status = 'open';
+      // "Something you fixed came back" only for a fix a re-check confirmed.
+      if (isConfirmed(next, m.id, prev)) cameBack.push(m.id);
+    } else status = prev.status;
+    // districtId and title are kept so a mission that is no longer in the scan
+    // can still be shown in its district and on its milestone.
     // Older records without them still load; they are filled in here.
     if (!prev || prev.status !== status || prev.districtId !== m.districtId || prev.title !== m.title) {
       next.missions[m.id] = { status, module: m.module, districtId: m.districtId, title: m.title,
@@ -171,10 +181,24 @@ export function reconcile(progress, city, ranOk, now) {
   }
   for (const [id, rec] of Object.entries(next.missions)) {
     if (present.has(id) || rec.status === 'reclaimed' || rec.status === 'yours') continue;
-    if (ranOk.has(rec.module)) next.missions[id] = { ...rec, status: 'reclaimed', updatedAt: now };
+    if (!ranOk.has(rec.module)) continue; // couldn't check: unknown, left as it was
+    if (rechecked && rechecked.has(rec.module)) next.missions[id] = { ...rec, status: 'reclaimed', confirmed: true, updatedAt: now };
+    else if (rec.status !== 'gone') next.missions[id] = { ...rec, status: 'gone', updatedAt: now };
   }
   return { progress: next, cameBack };
 }
+
+// Reclaimed means a re-check proved it: the record says so, or the deck holds
+// the confirmed fix (ledger.js confirmFix, for records saved before `confirmed`).
+export function isConfirmed(progress, id, rec) {
+  if (!rec || rec.status !== 'reclaimed') return false;
+  if (rec.confirmed === true) return true;
+  const c = progress && progress.deck && progress.deck.confirmed;
+  return !!(c && Object.prototype.hasOwnProperty.call(c, id));
+}
+
+// A finding no longer in the scan, with no re-check behind it.
+const isGone = (progress, id, rec) => !!rec && (rec.status === 'gone' || (rec.status === 'reclaimed' && !isConfirmed(progress, id, rec)));
 
 // `about` is { districtId, title } of the mission, when known.
 export function setStatus(progress, id, status, module, now, about = {}) {
@@ -195,14 +219,25 @@ export function lessonDone(progress, id) {
   return !!(progress && progress.lessons && progress.lessons[id]);
 }
 
-// Missions in this district that are reclaimed: the ones still in the scan with
-// that status, and the ones the scan no longer reports (kept in progress).
-export function reclaimedIn(progress, district) {
+function recordsIn(progress, district, keep) {
   const records = (progress && progress.missions) || {};
   const present = new Map((district.missions || []).map((m) => [m.id, m]));
   return Object.entries(records)
-    .filter(([id, r]) => r.status === 'reclaimed' && (present.has(id) || r.districtId === district.id))
+    .filter(([id, r]) => keep(id, r) && (present.has(id) || r.districtId === district.id))
     .map(([id, r]) => ({ id, title: (present.get(id) || {}).title || r.title || 'Something that’s gone now' }));
+}
+
+// Missions in this district a re-check confirmed gone: the ones still in the
+// scan with that status, and the ones the scan no longer reports.
+export function reclaimedIn(progress, district) {
+  return recordsIn(progress, district, (id, r) => isConfirmed(progress, id, r));
+}
+
+// Missions in this district a later scan no longer reports, with no re-check
+// behind it: "no longer seen", never reclaimed.
+export function goneIn(progress, district) {
+  const present = new Set((district.missions || []).map((m) => m.id));
+  return recordsIn(progress, district, (id, r) => !present.has(id) && isGone(progress, id, r));
 }
 
 export function recheckOutcome(missionId, cityAfter, response) {
@@ -214,5 +249,5 @@ export function recheckOutcome(missionId, cityAfter, response) {
 }
 
 export function countReclaimed(progress) {
-  return Object.values((progress && progress.missions) || {}).filter((r) => r.status === 'reclaimed').length;
+  return Object.entries((progress && progress.missions) || {}).filter(([id, r]) => isConfirmed(progress, id, r)).length;
 }
