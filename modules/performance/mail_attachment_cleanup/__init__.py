@@ -177,7 +177,9 @@ class Module(ModuleBase):
             for item in path.rglob("*"):
                 try:
                     if is_file_nofollow(item):
-                        total_size += item.stat().st_size
+                        # Space actually used on disk (st_blocks counts 512-byte
+                        # units), which is what deleting would give back.
+                        total_size += item.stat().st_blocks * 512
                 except (OSError, PermissionError):
                     continue
         except (OSError, PermissionError):

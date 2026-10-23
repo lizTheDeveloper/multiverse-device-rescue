@@ -232,3 +232,18 @@ def test_fix_is_always_successful(tmp_path):
     assert fix.all_succeeded
     assert all(a.success for a in fix.actions)
     assert len(fix.actions) == 2
+
+
+def test_size_is_space_used_on_disk_not_apparent_size(tmp_path):
+    # On APFS, compressed/sparse files have a bigger apparent size than the space they
+    # occupy (a Mail folder showed 3.3 GB apparent but 1.2 GB on disk).
+    import os
+    mod = _get_module()
+    sparse = tmp_path / "big.emlx"
+    with open(sparse, "wb") as fh:
+        fh.write(b"x")
+        fh.truncate(50 * 1024 * 1024)  # 50 MB apparent, almost nothing allocated
+    assert os.stat(sparse).st_size == 50 * 1024 * 1024
+    used = mod._get_directory_size(tmp_path)
+    assert used == os.stat(sparse).st_blocks * 512
+    assert used < 50 * 1024 * 1024
