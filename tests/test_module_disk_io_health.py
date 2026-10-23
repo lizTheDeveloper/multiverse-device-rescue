@@ -194,8 +194,7 @@ def test_disk_io_health_command_failure():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_command_failure()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "disk_info_failed" for f in result.findings)
+    assert result.supported is False and result.unsupported_reason
 
 
 def test_disk_io_health_fix_is_informational():
@@ -207,3 +206,57 @@ def test_disk_io_health_fix_is_informational():
     assert fix.all_succeeded
     # Should have at least one action
     assert len(fix.actions) > 0
+
+
+# Real macOS 26 (Apple Silicon): SPStorageDataType has "Medium Type: SSD" (there is no
+# "Solid State Drive:" line) and SPNVMeDataType has "TRIM Support: Yes".
+STORAGE_REAL = (
+    "Storage:\n\n    Macintosh HD:\n\n      Mount Point: /\n"
+    "      Physical Drive:\n          Device Name: APPLE SSD AP1024Z\n"
+    "          Media Name: AppleAPFSMedia\n          Medium Type: SSD\n"
+    "          Protocol: Apple Fabric\n          Internal: Yes\n"
+    "          Partition Map Type: Unknown\n          S.M.A.R.T. Status: Verified\n"
+)
+NVME_REAL = (
+    "NVMExpress:\n\n    Apple SSD Controller:\n\n        APPLE SSD AP1024Z:\n\n"
+    "          Capacity: 1 TB (1,000,555,581,440 bytes)\n          TRIM Support: Yes\n"
+    "          Model: APPLE SSD AP1024Z\n          S.M.A.R.T. status: Verified\n"
+)
+
+
+def _real_run(nvme=NVME_REAL):
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["system_profiler", "SPStorageDataType"]:
+            return _make_subprocess_result(STORAGE_REAL)
+        if cmd[:2] == ["system_profiler", "SPNVMeDataType"]:
+            return _make_subprocess_result(nvme)
+        if cmd[:2] == ["system_profiler", "SPSerialATADataType"]:
+            return _make_subprocess_result("", returncode=0)
+        return _make_subprocess_result("", returncode=1)
+    return fake_run
+
+
+def test_real_nvme_report_trim_is_read():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_run()):
+        result = mod.check(_make_profile())
+    f = result.findings[0]
+    assert f.data["is_ssd"] is True and f.data["trim_enabled"] is True
+    assert "TRIM is on" in f.description
+
+
+def test_nvme_trim_no_is_reported_not_assumed():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_run(NVME_REAL.replace("Yes", "No"))):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "trim_disabled" for f in result.findings)
+
+
+def test_no_health_claim_without_measurement():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_run()):
+        result = mod.check(_make_profile())
+    text = " ".join(f.title + f.description for f in result.findings).lower()
+    assert "i/o health is good" not in text
+    assert "metrics captured" not in text
+    assert "does not measure" in text

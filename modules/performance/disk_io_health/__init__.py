@@ -30,28 +30,20 @@ class Module(ModuleBase):
         # Get disk type and TRIM status
         disk_info = self._get_disk_info()
 
-        if not disk_info:
-            findings.append(
-                Finding(
-                    title="We could not check your disk's health",
-                    description=(
-                        "We tried to look at your storage drive but the system commands "
-                        "didn't work. This means we don't know if your disk is healthy "
-                        "or what type it is.\n\n"
-                        "What to do: Nothing is broken, but we couldn't see the details. "
-                        "You can try running the checkup again later."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "disk_info_failed"},
-                )
+        if not disk_info or disk_info.get("is_ssd") is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "The type of your storage drive could not be read from the "
+                    "system, so nothing was checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
-        disk_type = disk_info.get("disk_type", "Unknown")
+        disk_type = disk_info.get("disk_type")
         is_ssd = disk_info.get("is_ssd")
         trim_enabled = disk_info.get("trim_enabled")
-        io_throughput = disk_info.get("io_throughput", "unknown")
 
         # Check for HDD (major performance bottleneck)
         if is_ssd is False:
@@ -100,16 +92,22 @@ class Module(ModuleBase):
                 )
             )
 
-        # If no issues found, add informational finding
+        # Nothing wrong found: say what was actually read. This check does not
+        # measure disk speed.
         if not findings:
+            if trim_enabled is True:
+                trim_text = "TRIM is on"
+            elif trim_enabled is False:
+                trim_text = "TRIM is off"
+            else:
+                trim_text = "whether TRIM is on could not be read"
             findings.append(
                 Finding(
-                    title="Disk I/O health is good",
+                    title="Your storage drive type",
                     description=(
-                        f"Disk type: {disk_type}. "
-                        f"TRIM status: {'Enabled' if trim_enabled else 'N/A'}. "
-                        f"I/O throughput: {io_throughput}. "
-                        "No performance issues detected."
+                        f"Drive type: {disk_type}; {trim_text}. "
+                        "This check reads the drive type and TRIM setting; it does "
+                        "not measure how fast the drive is."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -118,7 +116,6 @@ class Module(ModuleBase):
                         "disk_type": disk_type,
                         "is_ssd": is_ssd,
                         "trim_enabled": trim_enabled,
-                        "io_throughput": io_throughput,
                     },
                 )
             )
@@ -204,11 +201,6 @@ class Module(ModuleBase):
         if storage_info:
             info.update(storage_info)
 
-        # Get I/O stats
-        io_stats = self._get_io_stats()
-        if io_stats:
-            info.update(io_stats)
-
         return info if info else None
 
     def _get_storage_info(self) -> dict:
@@ -222,13 +214,20 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 # Parse for SSD/HDD detection using regex
+                medium = re.findall(r"Medium Type:\s*(\w+)", result.stdout)
                 solid_state_match = re.search(
                     r"Solid State Drive:\s*(Yes|No)", result.stdout, re.IGNORECASE
                 )
-                if solid_state_match:
+                if medium:
+                    # Real report: "Medium Type: SSD" (or "Rotational" for a hard drive)
+                    info["is_ssd"] = all(x.upper() == "SSD" for x in medium)
+                    info["disk_type"] = "SSD" if info["is_ssd"] else "HDD"
+                elif solid_state_match:
                     is_ssd_str = solid_state_match.group(1).lower()
                     info["is_ssd"] = is_ssd_str == "yes"
                     info["disk_type"] = "SSD" if info["is_ssd"] else "HDD"
@@ -242,86 +241,25 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError):
             pass
 
-        # Check TRIM status if SSD
+        # TRIM status (SSDs only): "TRIM Support: Yes|No" in the NVMe or SATA report.
         if info.get("is_ssd"):
-            try:
-                # Try SATA drives first
-                result = subprocess.run(
-                    ["system_profiler", "SPSerialATADataType"],
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                )
-                if result.returncode == 0:
-                    # Look for TRIM status in output
-                    if "TRIM Support: Yes" in result.stdout:
-                        info["trim_enabled"] = True
-                    elif "TRIM Support:" in result.stdout:
-                        info["trim_enabled"] = False
-            except (OSError, subprocess.SubprocessError):
-                pass
-
-            # If not found in SATA, try NVMe
-            if "trim_enabled" not in info:
+            for report in ("SPNVMeDataType", "SPSerialATADataType"):
                 try:
                     result = subprocess.run(
-                        ["system_profiler", "SPNVMeDataType"],
+                        ["system_profiler", report],
                         capture_output=True,
                         text=True,
                         errors="replace",
+                        timeout=30,
+                        stdin=subprocess.DEVNULL,
                     )
-                    if result.returncode == 0:
-                        # NVMe drives typically support TRIM
-                        if "NVMe" in result.stdout:
-                            info["trim_enabled"] = True
                 except (OSError, subprocess.SubprocessError):
-                    pass
+                    continue
+                if result.returncode != 0:
+                    continue
+                m = re.findall(r"TRIM Support:\s*(Yes|No)", result.stdout, re.IGNORECASE)
+                if m:
+                    info["trim_enabled"] = all(x.lower() == "yes" for x in m)
+                    break
 
         return info
-
-    def _get_io_stats(self) -> dict:
-        """Get I/O performance stats from iostat."""
-        info = {}
-
-        try:
-            # Run iostat for 2 samples with 1 second interval to get delta
-            result = subprocess.run(
-                ["iostat", "-d", "1", "2"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if result.returncode == 0:
-                # Parse the second sample (most recent)
-                lines = result.stdout.strip().split("\n")
-                if len(lines) > 0:
-                    # Extract throughput info from iostat output
-                    # iostat output format varies, but we extract read/write rates if available
-                    io_throughput = self._parse_iostat_output(result.stdout)
-                    if io_throughput:
-                        info["io_throughput"] = io_throughput
-
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        return info
-
-    def _parse_iostat_output(self, output: str) -> str:
-        """Parse iostat output to extract throughput information."""
-        lines = output.strip().split("\n")
-
-        # Look for the last data line (skip headers)
-        for line in reversed(lines):
-            if line.strip() and not line.startswith("disk"):
-                # Extract numeric values from the line
-                parts = line.split()
-                if len(parts) >= 3:
-                    # Try to extract read/write throughput
-                    # iostat format: disk r/s w/s Kr/s Kw/s ms/r ms/w %busy
-                    try:
-                        # Simple representation: show that iostat data was captured
-                        return f"{len(parts)} I/O metrics captured"
-                    except (ValueError, IndexError):
-                        pass
-
-        return None
