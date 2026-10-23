@@ -87,6 +87,12 @@ def read_gateways(platform: str) -> list[Gateway]:
     if platform == "linux":
         return _parse_ip_route(_run(["ip", "route", "show", "default"]))
     if platform == "darwin":
+        # `route -n get default` names only the one default route the system
+        # prefers, which is a VPN's when one is on. The routing table lists
+        # every default route, so the real router is still seen.
+        gateways = _parse_darwin_netstat(_run(["netstat", "-rn", "-f", "inet"]))
+        if gateways:
+            return gateways
         return _parse_darwin_route(_run(["route", "-n", "get", "default"]))
     if platform == "win32":
         return _parse_windows_route(_run(["route", "print", "-4"]))
@@ -221,6 +227,23 @@ def _parse_darwin_route(output: str) -> list[Gateway]:
         elif stripped.startswith("interface:"):
             interface = stripped.split(":", 1)[1].strip()
     return [Gateway(ip=gateway_ip, interface=interface)] if gateway_ip else []
+
+
+def _parse_darwin_netstat(output: str) -> list[Gateway]:
+    """Every IPv4 default route that points at an IP (not a `link#N` entry)."""
+    gateways: list[Gateway] = []
+    seen: set[str] = set()
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "default":
+            continue
+        gateway_ip = parts[1]
+        if not _IPV4_PATTERN.fullmatch(gateway_ip) or gateway_ip in seen:
+            continue
+        seen.add(gateway_ip)
+        # Columns: Destination Gateway Flags Netif [Expire]
+        gateways.append(Gateway(ip=gateway_ip, interface=parts[3]))
+    return gateways
 
 
 def _parse_windows_route(output: str) -> list[Gateway]:
