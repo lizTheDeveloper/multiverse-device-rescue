@@ -26,6 +26,13 @@ def _get_module():
     return next(m for m in modules if m.name == "login_keychain_repair")
 
 
+# Real macOS 26 output of `security show-keychain-info <login.keychain-db>` goes to
+# STDERR:  Keychain "/Users/x/Library/Keychains/login.keychain-db" no-timeout
+#      or:  Keychain "/Users/x/Library/Keychains/login.keychain-db" lock-on-sleep timeout=300s
+NO_TIMEOUT = 'Keychain "/Users/test/Library/Keychains/login.keychain-db" no-timeout\n'
+TIMEOUT_60 = 'Keychain "/Users/test/Library/Keychains/login.keychain-db" lock-on-sleep timeout=60s\n'
+
+
 def _make_subprocess_result(stdout="", stderr="", returncode=0):
     result = MagicMock()
     result.stdout = stdout
@@ -44,10 +51,7 @@ def _fake_run_healthy(keychain_exists=True):
             cmd_str = cmd
 
         if "show-keychain-info" in cmd_str:
-            return _make_subprocess_result(
-                'Keychain "/Users/test/Library/Keychains/login.keychain-db" lock timeout is 300 seconds\n'
-                "Keychain: unlocked"
-            )
+            return _make_subprocess_result(stderr=NO_TIMEOUT)
         elif "default-keychain" in cmd_str:
             return _make_subprocess_result(
                 '"/Users/test/Library/Keychains/login.keychain-db"'
@@ -67,10 +71,7 @@ def _fake_run_locked_keychain():
             cmd_str = cmd
 
         if "show-keychain-info" in cmd_str:
-            return _make_subprocess_result(
-                'Keychain "/Users/test/Library/Keychains/login.keychain-db" lock timeout is 300 seconds\n'
-                "Keychain: locked"
-            )
+            return _make_subprocess_result(stderr=NO_TIMEOUT)
         elif "default-keychain" in cmd_str:
             return _make_subprocess_result(
                 '"/Users/test/Library/Keychains/login.keychain-db"'
@@ -90,10 +91,7 @@ def _fake_run_not_default_keychain():
             cmd_str = cmd
 
         if "show-keychain-info" in cmd_str:
-            return _make_subprocess_result(
-                'Keychain "/Users/test/Library/Keychains/login.keychain-db" lock timeout is 300 seconds\n'
-                "Keychain: unlocked"
-            )
+            return _make_subprocess_result(stderr=NO_TIMEOUT)
         elif "default-keychain" in cmd_str:
             return _make_subprocess_result(
                 '"/Users/test/Library/Keychains/system.keychain"'
@@ -113,10 +111,7 @@ def _fake_run_short_timeout():
             cmd_str = cmd
 
         if "show-keychain-info" in cmd_str:
-            return _make_subprocess_result(
-                'Keychain "/Users/test/Library/Keychains/login.keychain-db" lock timeout is 60 seconds\n'
-                "Keychain: unlocked"
-            )
+            return _make_subprocess_result(stderr=TIMEOUT_60)
         elif "default-keychain" in cmd_str:
             return _make_subprocess_result(
                 '"/Users/test/Library/Keychains/login.keychain-db"'
@@ -151,17 +146,6 @@ def test_login_keychain_repair_healthy():
     assert not result.has_issues
 
 
-def test_login_keychain_repair_locked_keychain():
-    """Test detection of locked keychain"""
-    mod = _get_module()
-    with patch("pathlib.Path.exists", return_value=True):
-        with patch("subprocess.run", side_effect=_fake_run_locked_keychain()):
-            result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "keychain_locked" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-
-
 def test_login_keychain_repair_not_default():
     """Test detection of non-default keychain"""
     mod = _get_module()
@@ -183,7 +167,7 @@ def test_login_keychain_repair_short_timeout():
             result = mod.check(_make_profile())
     assert result.has_issues
     assert any(f.data.get("check") == "short_lock_timeout" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert all(f.severity == Severity.INFO for f in result.findings)
 
 
 def test_login_keychain_repair_missing_keychain():
@@ -200,10 +184,22 @@ def test_login_keychain_repair_fix_is_informational():
     """Test that fix() is informational and always succeeds"""
     mod = _get_module()
     with patch("pathlib.Path.exists", return_value=True):
-        with patch("subprocess.run", side_effect=_fake_run_locked_keychain()):
+        with patch("subprocess.run", side_effect=_fake_run_not_default_keychain()):
             check = mod.check(_make_profile())
             fix = mod.fix(check, Mode.MANUAL)
     # fix() should always succeed with informational messages
     assert fix.all_succeeded
     # Should have at least one action
     assert len(fix.actions) > 0
+
+
+def test_unreadable_settings_are_said_not_assumed():
+    mod = _get_module()
+    with patch("pathlib.Path.exists", return_value=True):
+        with patch("subprocess.run", side_effect=_fake_run_command_failure()):
+            result = mod.check(_make_profile())
+    # default keychain unreadable must not become "wrong password storage"
+    assert not any(f.data.get("check") == "not_default_keychain" for f in result.findings)
+    cc = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(cc) == 1 and "default" in cc[0].description
+    assert "unknown" not in cc[0].description.lower()

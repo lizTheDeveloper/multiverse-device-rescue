@@ -1,3 +1,4 @@
+import re
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,7 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
         # Check login keychain existence
         login_keychain_path = Path.home() / "Library" / "Keychains" / "login.keychain-db"
@@ -49,38 +51,20 @@ class Module(ModuleBase):
                 )
             )
         else:
-            # Check if login keychain is unlocked
-            lock_status = self._check_keychain_lock()
-            if lock_status == "locked":
-                findings.append(
-                    Finding(
-                        title="Your Mac's password storage is currently locked",
-                        description=(
-                            "Your Mac's password storage (called the login keychain) is "
-                            "currently locked. This is a normal security feature, but "
-                            "if it stays locked, apps will keep asking for your password.\n\n"
-                            "What to do: Restart your Mac and log in; that unlocks it. If "
-                            "apps keep asking, open Keychain Access and unlock 'login' in "
-                            "the sidebar."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check": "keychain_locked"},
-                    )
-                )
-
             # Check if login keychain is the default
             default_keychain = self._get_default_keychain()
             is_default = (
                 default_keychain
                 and "login.keychain-db" in default_keychain.lower()
             )
-            if not is_default:
+            if not default_keychain:
+                not_checked.append("which keychain is your default")
+            elif not is_default:
                 findings.append(
                     Finding(
                         title="Your Mac is using the wrong password storage file",
                         description=(
-                            f"Your Mac is set to use {default_keychain or 'unknown'} as "
+                            f"Your Mac is set to use {default_keychain} as "
                             "its main password storage, instead of your standard login "
                             "keychain. This causes your Mac to ask for passwords repeatedly "
                             "because it's looking in the wrong place.\n\n"
@@ -98,7 +82,9 @@ class Module(ModuleBase):
 
             # Check keychain lock timeout
             lock_timeout = self._get_lock_timeout()
-            if lock_timeout is not None and lock_timeout < 300:  # 5 minutes = 300 seconds
+            if lock_timeout == "unreadable":
+                not_checked.append("how long before your keychain locks")
+            elif isinstance(lock_timeout, int) and lock_timeout < 300:  # 5 minutes = 300 seconds
                 findings.append(
                     Finding(
                         title=(
@@ -113,11 +99,27 @@ class Module(ModuleBase):
                             "choose Edit > Change Settings for Keychain \"login\", and "
                             "set a longer time, or turn off 'Lock after'."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "short_lock_timeout", "timeout_seconds": lock_timeout},
                     )
                 )
+
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Part of the keychain check couldn't run",
+                    description=(
+                        "This check could not read: "
+                        + "; ".join(not_checked)
+                        + ". Those parts were not checked."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.login_keychain_repair.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -241,10 +243,15 @@ class Module(ModuleBase):
             pass
         return ""
 
-    def _get_lock_timeout(self) -> int | None:
-        """Get the keychain lock timeout in seconds. Returns None if unable to determine."""
+    def _get_lock_timeout(self) -> "int | str | None":
+        """Seconds before the keychain locks itself; None if it never does
+        automatically; "unreadable" if the setting could not be read.
+
+        `security show-keychain-info` prints to STDERR, e.g.
+          Keychain "/Users/x/Library/Keychains/login.keychain-db" no-timeout
+          Keychain "/Users/x/Library/Keychains/login.keychain-db" lock-on-sleep timeout=300s
+        """
         try:
-            # Use security show-keychain-info to get lock timeout
             keychain_path = str(
                 Path.home() / "Library" / "Keychains" / "login.keychain-db"
             )
@@ -253,17 +260,15 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
-                output = result.stdout
-                # Look for timeout information in output
-                # Example: "Keychain "/Users/username/Library/Keychains/login.keychain-db" lock timeout is 300 seconds"
-                if "timeout" in output.lower():
-                    parts = output.split()
-                    for i, part in enumerate(parts):
-                        if part.isdigit():
-                            if i + 1 < len(parts) and "second" in parts[i + 1].lower():
-                                return int(part)
+                output = (result.stdout or "") + "\n" + (result.stderr or "")
+                m = re.search(r"timeout=(\d+)s", output)
+                if m:
+                    return int(m.group(1))
+                if "no-timeout" in output:
+                    return None
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             pass
-        return None
+        return "unreadable"
