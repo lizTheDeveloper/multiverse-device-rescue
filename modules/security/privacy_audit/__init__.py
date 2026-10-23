@@ -1,4 +1,4 @@
-import subprocess
+from rescue.command import run as run_command
 
 from rescue.models import (
     Action,
@@ -29,6 +29,7 @@ class Module(ModuleBase):
         "security.privacy_audit.analytics",
         "security.privacy_audit.significant_locations",
         "security.privacy_audit.siri_suggestions",
+        "security.privacy_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -42,29 +43,20 @@ class Module(ModuleBase):
         - Spotlight/Siri Suggestions data sharing
         """
         findings = []
-
-        # Check Location Services
-        location_enabled = self._read_defaults("com.apple.locationd", "LocationServicesEnabled")
-        if location_enabled == "1":
-            findings.append(
-                Finding(
-                    title="Location Services is enabled",
-                    description=(
-                        "Location Services is enabled. Apps can request access to your "
-                        "device's location for various services. Consider disabling if not needed "
-                        "for your use case."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.privacy_audit.location_services",
-                    data={"check": "location_services"},
-                )
-            )
+        not_checked: list[str] = [
+            "Location Services and Significant Locations (macOS keeps those "
+            "settings where programs running as you can't read them)"
+        ]
+        readable = 0
 
         # Check Personalized Ads
         personalized_ads = self._read_defaults(
-            "com.apple.privacymanagementd", "PersonalizedAdsOptIn"
+            "com.apple.AdLib", "allowApplePersonalizedAdvertising"
         )
+        if personalized_ads is None:
+            not_checked.append("Personalized Ads (the setting could not be read)")
+        else:
+            readable += 1
         if personalized_ads == "1":
             findings.append(
                 Finding(
@@ -82,10 +74,12 @@ class Module(ModuleBase):
             )
 
         # Check Analytics sharing
-        analytics_enabled = self._read_defaults(
-            "com.apple.analytics", "CollectBotIdentifierEnabled"
-        )
-        if analytics_enabled == "1":
+        analytics_enabled = self._read_analytics_opt_in()
+        if analytics_enabled is None:
+            not_checked.append("Analytics sharing (the setting could not be read)")
+        else:
+            readable += 1
+        if analytics_enabled == "true":
             findings.append(
                 Finding(
                     title="Diagnostics & Usage Data sharing is enabled",
@@ -100,38 +94,23 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check Significant Locations
-        sig_locations = self._read_defaults(
-            "com.apple.privacymanagementd", "SignificantLocationEnabled"
-        )
-        if sig_locations == "1":
-            findings.append(
-                Finding(
-                    title="Significant Locations tracking is enabled",
-                    description=(
-                        "Significant Locations is enabled. Your device tracks locations you "
-                        "visit frequently for iCloud Keychain and Maps suggestions. "
-                        "Disable to prevent location timeline collection."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.privacy_audit.significant_locations",
-                    data={"check": "significant_locations"},
-                )
-            )
-
         # Check Spotlight Suggestions/Siri Suggestions
         siri_suggestions = self._read_defaults(
-            "com.apple.assistant.support", "Siri Data Collection Opt-In"
+            "com.apple.assistant.support", "Siri Data Sharing Opt-In Status"
         )
+        if siri_suggestions is None:
+            not_checked.append("Siri data sharing (the setting could not be read)")
+        else:
+            readable += 1
         if siri_suggestions == "1":
             findings.append(
                 Finding(
-                    title="Siri Suggestions data collection is enabled",
+                    title="Siri data sharing with Apple is turned on",
                     description=(
-                        "Siri Suggestions is enabled. Apple analyzes your usage patterns "
-                        "to provide suggestions in Spotlight, Siri, and other features. "
-                        "Disable to prevent Apple from analyzing your app and activity data."
+                        "You agreed to share Siri and dictation recordings and "
+                        "transcripts with Apple to help improve Siri. You can turn "
+                        "this off in System Settings > Privacy & Security > Analytics "
+                        "& Improvements."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -140,6 +119,32 @@ class Module(ModuleBase):
                 )
             )
 
+        if readable == 0:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "None of the privacy settings could be read on this Mac, "
+                    "so nothing was checked."
+                ),
+            )
+        findings.append(
+            Finding(
+                title="Some privacy settings couldn't be checked",
+                description=(
+                    "This check could not read: "
+                    + "; ".join(not_checked)
+                    + ". Those are not checked, which is not the same as being "
+                    "off. You can look at them yourself in System Settings > "
+                    "Privacy & Security."
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                code="security.privacy_audit.couldnt_check",
+                data={"check": "couldnt_check", "not_checked": not_checked},
+            )
+        )
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -212,26 +217,18 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _read_defaults(self, domain: str, key: str) -> str:
-        """Read a macOS defaults value.
+    def _read_defaults(self, domain: str, key: str) -> str | None:
+        """Read a macOS defaults value, or None if it could not be read."""
+        result = run_command(["defaults", "read", domain, key], timeout=10)
+        if not result.ok:
+            return None
+        return result.stdout.strip()
 
-        Args:
-            domain: The defaults domain (e.g., 'com.apple.locationd')
-            key: The preference key to read
-
-        Returns:
-            The value as a string, or empty string if not found or error occurs
-        """
-        try:
-            result = subprocess.run(
-                ["defaults", "read", domain, key],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip()
-            # Key not found or domain doesn't exist - return empty
-            return ""
-        except OSError:
-            # Command not found or permission denied
-            return ""
+    def _read_analytics_opt_in(self) -> str | None:
+        """'true'/'false' from the Analytics sharing plist, or None."""
+        path = "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist"
+        result = run_command(["plutil", "-extract", "AutoSubmit", "raw", "-o", "-", path], timeout=10)
+        if not result.ok:
+            return None
+        value = result.stdout.strip()
+        return value if value in ("true", "false") else None
