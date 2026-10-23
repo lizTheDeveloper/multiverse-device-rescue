@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 
 from rescue.models import (
@@ -35,7 +36,14 @@ class Module(ModuleBase):
         tasks = self._get_scheduled_tasks()
 
         if tasks is None:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the scheduled tasks, so they were not "
+                    "checked. That is not the same as a clean result."
+                ),
+            )
 
         # Flag all non-Microsoft tasks as INFO
         if tasks:
@@ -64,7 +72,7 @@ class Module(ModuleBase):
             actions = task.get("Actions", [])
 
             # Check for suspicious execution paths
-            if self._is_suspicious_path(actions):
+            if self._is_suspicious_path(actions) and not self._is_known_vendor(task_name, actions):
                 findings.append(
                     Finding(
                         title=f"Task '{task_name}' runs from a folder often used by malware",
@@ -176,37 +184,61 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_scheduled_tasks(self) -> list[dict] | None:
-        """Get all non-Microsoft scheduled tasks via PowerShell."""
+        """Non-Microsoft scheduled tasks via PowerShell, or None if not listable.
+
+        ``ConvertTo-Json -AsArray`` only exists in PowerShell 7; Windows
+        PowerShell 5.1 (the one on every PC) rejects it, so the list goes in
+        with ``-InputObject`` instead, which always gives a JSON array.
+        """
+        ps_command = (
+            "$t = @(Get-ScheduledTask | "
+            "Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' } | "
+            "ForEach-Object { [pscustomobject]@{ TaskName = $_.TaskName; "
+            "TaskPath = $_.TaskPath; State = [string]$_.State; "
+            "Actions = @($_.Actions | ForEach-Object { [pscustomobject]@{ "
+            "Execute = [string]$_.Execute; Arguments = [string]$_.Arguments } }) } }); "
+            "ConvertTo-Json -InputObject $t -Depth 4 -Compress"
+        )
         try:
-            ps_command = (
-                "Get-ScheduledTask | "
-                "Where-Object {$_.TaskPath -notlike '\\Microsoft\\*'} | "
-                "Select-Object TaskName, TaskPath, State, @{Name='Actions';Expression={$_.Actions | ConvertTo-Json}} | "
-                "ConvertTo-Json -AsArray"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_command],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_command],
                 capture_output=True,
                 text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-            return self._parse_tasks_json(result.stdout)
         except (OSError, subprocess.SubprocessError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return self._parse_tasks_json(result.stdout)
 
     def _parse_tasks_json(self, output: str) -> list[dict] | None:
-        """Parse JSON output from PowerShell."""
-        if not output or not output.strip():
-            return []
+        """Parse JSON output from PowerShell; None if it isn't a task list."""
         try:
             tasks = json.loads(output)
-            # Handle single task returned as dict vs list
-            if isinstance(tasks, dict):
-                return [tasks]
-            return tasks if isinstance(tasks, list) else []
         except json.JSONDecodeError:
-            return []
+            return None
+        # Handle single task returned as dict vs list
+        if isinstance(tasks, dict):
+            return [tasks]
+        return tasks if isinstance(tasks, list) else None
+
+    def _is_known_vendor(self, task_name: str, actions: list | str) -> bool:
+        """Mainstream per-user updaters that run from AppData by design.
+
+        Name and program location must both match, so a borrowed name alone
+        does not hide a task.
+        """
+        n = task_name.lower()
+        a = self._stringify_actions(actions).lower()
+        pairs = (
+            ("googleupdate", "\\google\\update\\"),
+            ("microsoftedgeupdate", "\\microsoft\\edgeupdate\\"),
+            ("onedrive", "\\microsoft\\onedrive\\"),
+            ("dropbox", "\\dropbox\\update\\"),
+        )
+        return any(n.startswith(name) and path in a for name, path in pairs)
 
     def _is_suspicious_path(self, actions: list | str) -> bool:
         """Check if task actions contain suspicious execution paths."""
@@ -237,6 +269,9 @@ class Module(ModuleBase):
 
         # Check for PowerShell -enc or -encodedcommand flags
         if " -enc " in action_str.lower() or " -encodedcommand " in action_str.lower():
+            return True
+        # PowerShell accepts -e, -ec, -en, -enc ... followed by base64
+        if re.search(r"(?:^|\s)-e(?:c|nc\w*)?\s+[A-Za-z0-9+/=]{16,}", action_str, re.IGNORECASE):
             return True
 
         # Check for Windows API calls via base64 or obfuscated patterns
