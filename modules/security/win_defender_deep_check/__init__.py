@@ -1,6 +1,7 @@
 import json
 import subprocess
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 
 from rescue.models import (
     Action,
@@ -34,6 +35,7 @@ class Module(ModuleBase):
         "security.win_defender_deep_check.stale_full_scan",
         "security.win_defender_deep_check.controlled_folder_access_disabled",
         "security.win_defender_deep_check.all_passed",
+        "security.win_defender_deep_check.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -48,7 +50,40 @@ class Module(ModuleBase):
         status = _parse_json_output(status_output)
 
         if prefs is None and status is None:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows Defender's settings could not be read (its service may be "
+                    "stopped, or another antivirus manages protection), so nothing "
+                    "was checked. That is not the same as a clean result."
+                ),
+            )
+
+        # With another antivirus active, Defender sits in passive mode and its
+        # real-time protection etc. read as off. That is normal, not a finding.
+        mode = str((status or {}).get("AMRunningMode") or "")
+        others = None
+        if "passive" in mode.lower():
+            others = ["another antivirus"]
+        elif prefs and prefs.get("DisableRealtimeMonitoring") is True:
+            others = self._active_third_party_av()
+        if others:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows Defender is not the active antivirus ("
+                    + ", ".join(others)
+                    + " is), so its settings were not assessed."
+                ),
+            )
+
+        not_checked: list[str] = []
+        if prefs is None:
+            not_checked.append("Defender's settings (cloud protection, exclusions, unwanted-app blocking)")
+        if status is None:
+            not_checked.append("Defender's status (tamper protection, last full scan)")
 
         # Check 1: Real-time protection (CRITICAL if disabled)
         if prefs and prefs.get("DisableRealtimeMonitoring") is True:
@@ -97,7 +132,7 @@ class Module(ModuleBase):
             )
 
         # Check 3: Tamper protection (WARNING if disabled)
-        if prefs and prefs.get("DisableTamperProtection") is True:
+        if status and status.get("IsTamperProtected") is False:
             findings.append(
                 Finding(
                     title="Windows Defender's self-defense is turned off",
@@ -119,23 +154,39 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check 4: Scan exclusions (WARNING if too many)
-        exclusion_count = self._count_exclusions(prefs)
-        if exclusion_count > 10:
+        # Check 4: Scan exclusions. Defender hides the list from non-administrators.
+        exclusions = self._exclusions(prefs)
+        if prefs is not None and exclusions is None:
+            not_checked.append(
+                "Defender's scan exclusions (Windows only shows them to an administrator)"
+            )
+        exclusion_count = sum(len(v) for v in exclusions.values()) if exclusions else 0
+        risky = _risky_exclusions(exclusions) if exclusions else []
+        if risky or exclusion_count > 10:
+            listed = ", ".join(risky[:5]) + ("..." if len(risky) > 5 else "")
+            if risky:
+                title = f"Defender is told to ignore {len(risky)} risky place(s)"
+                detail = (
+                    "Some of them cover a whole drive, your user folder, Temp or "
+                    "Downloads, or whole kinds of programs, which are the places "
+                    "malware likes to hide. Risky ones: " + listed + ".\n\n"
+                )
+            else:
+                title = f"Defender is ignoring {exclusion_count} folders, files or programs"
+                detail = ""
             findings.append(
                 Finding(
-                    title=f"Defender is ignoring {exclusion_count} folders",
+                    title=title,
                     description=(
-                        f"Windows Defender has {exclusion_count} specific folders or files "
-                        "that it is told to ignore. When Defender ignores a folder, it "
-                        "does not scan anything inside it.\n\n"
-                        "Having many exclusions is risky because malware often tries "
-                        "to hide in these ignored spots to avoid being detected. If you "
-                        "did not add these exclusions yourself, they could be a sign "
-                        "of a problem.\n\n"
+                        f"Windows Defender has {exclusion_count} exclusions: folders, file "
+                        "types or programs it is told not to scan. When Defender "
+                        "ignores something, it does not scan it.\n\n"
+                        + detail +
+                        "Developers and some software add exclusions on purpose. If you "
+                        "did not add these yourself, they could be a sign of a problem.\n\n"
                         "What to do: Open Windows Security, go to 'Virus & threat protection' "
                         "> 'Manage settings' > 'Exclusions.' Review the list and remove "
-                        "any folders you do not recognize or did not add intentionally."
+                        "any you do not recognize or did not add intentionally."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
@@ -143,6 +194,7 @@ class Module(ModuleBase):
                     data={
                         "check": "excessive_exclusions",
                         "exclusion_count": exclusion_count,
+                        "risky_exclusions": risky,
                     },
                 )
             )
@@ -157,23 +209,25 @@ class Module(ModuleBase):
                         "Applications' (PUAs). These are not viruses, but they can be "
                         "annoying, like adware that shows pop-ups or software that tracks "
                         "your browsing. This setting is currently off.\n\n"
-                        "This is a minor issue. Your computer is still protected from "
-                        "serious viruses, but you might see more unwanted ads or software.\n\n"
+                        "This setting is off by default on many Windows installs. Your computer is "
+                        "still protected from serious viruses, but you might see more "
+                        "unwanted ads or software.\n\n"
                         "What to do: Open Windows Security, go to 'Virus & threat protection' "
                         "> 'Manage settings,' and turn on 'PUA protection'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_defender_deep_check.pua_protection_disabled",
                     data={"check": "pua_protection_disabled"},
                 )
             )
 
-        # Check 6: Last full scan date (WARNING if >30 days)
+        # Check 6: Last full scan date. Windows only runs quick scans by itself, so
+        # an old full scan is the normal state; this is an FYI.
         if status and status.get("FullScanEndTime"):
             last_scan = self._parse_scan_time(status.get("FullScanEndTime"))
             if last_scan:
-                days_since = (datetime.now() - last_scan).days
+                days_since = (datetime.now(timezone.utc) - last_scan).days
                 if days_since > 30:
                     findings.append(
                         Finding(
@@ -181,15 +235,13 @@ class Module(ModuleBase):
                             description=(
                                 "Windows Defender last did a full scan of your entire "
                                 f"computer {days_since} days ago. A full scan checks every "
-                                "file, which is more thorough than the quick checks it "
-                                "does while you work.\n\n"
-                                "This is a reminder, not an alarm. It just means your "
-                                "computer hasn't had a deep check in a while.\n\n"
-                                "What to do: Open Windows Security, go to 'Virus & threat "
-                                "protection' > 'Scan options,' select 'Full scan,' and "
-                                "click 'Scan now'."
+                                "file; Windows normally only runs quick scans by itself, "
+                                "so this is common.\n\n"
+                                "What to do: If you want a deeper check, open Windows "
+                                "Security, go to 'Virus & threat protection' > 'Scan "
+                                "options,' select 'Full scan,' and click 'Scan now'."
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             code="security.win_defender_deep_check.stale_full_scan",
                             data={
@@ -207,26 +259,45 @@ class Module(ModuleBase):
                     description=(
                         "Controlled folder access is a feature that stops programs from "
                         "changing your important files (like photos and documents) unless "
-                        "you allow it. It is currently disabled. This is a key defense "
-                        "against ransomware, which tries to lock your files.\n\n"
-                        "This is a warning. It does not mean ransomware is on your computer, "
-                        "but it means your files are less protected if a threat appears.\n\n"
+                        "you allow it. It is off, which is how Windows ships it. Turning it on "
+                        "is an extra defense against ransomware, which tries to lock your "
+                        "files, but it can also block programs you use, so it is optional.\n\n"
                         "What to do: Open Windows Security, go to 'Virus & threat protection' "
                         "> 'Ransomware protection,' and turn on 'Controlled folder access'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_defender_deep_check.controlled_folder_access_disabled",
                     data={"check": "controlled_folder_access_disabled"},
                 )
             )
 
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some Windows Defender settings couldn't be checked",
+                    description=(
+                        "These were not checked, so they are not cleared: "
+                        + "; ".join(not_checked) + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_defender_deep_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
+
         # Info: Report summary
-        if not findings:
+        if not any(f.severity != Severity.INFO for f in findings):
             findings.append(
                 Finding(
                     title="Windows Defender configuration summary",
-                    description="All deep Defender checks passed. Protection appears well-configured.",
+                    description=(
+                        "None of the Defender settings this check looks at "
+                        "(real-time protection, cloud protection, tamper protection, "
+                        "scan exclusions) raised a concern."
+                        + (" Some could not be read; see the note above." if not_checked else "")
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.win_defender_deep_check.all_passed",
@@ -344,12 +415,16 @@ class Module(ModuleBase):
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-MpPreference | ConvertTo-Json",
+                    "Get-MpPreference | Select-Object DisableRealtimeMonitoring, MAPSReporting, "
+                    "PUAProtection, EnableControlledFolderAccess, ExclusionPath, "
+                    "ExclusionExtension, ExclusionProcess | ConvertTo-Json -Compress",
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
@@ -360,44 +435,121 @@ class Module(ModuleBase):
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-MpComputerStatus | ConvertTo-Json",
+                    "Get-MpComputerStatus | Select-Object AMRunningMode, AntivirusEnabled, "
+                    "RealTimeProtectionEnabled, IsTamperProtected, "
+                    "@{n='FullScanEndTime';e={ if ($_.FullScanEndTime) { "
+                    "$_.FullScanEndTime.ToUniversalTime().ToString('s') + 'Z' } }} | "
+                    "ConvertTo-Json -Compress",
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    def _count_exclusions(self, prefs: dict | None) -> int:
-        """Count total exclusions from path, extension, and process."""
-        if not prefs:
-            return 0
-        count = 0
-        if prefs.get("ExclusionPath"):
-            paths = prefs.get("ExclusionPath", [])
-            count += len(paths) if isinstance(paths, list) else (1 if paths else 0)
-        if prefs.get("ExclusionExtension"):
-            exts = prefs.get("ExclusionExtension", [])
-            count += len(exts) if isinstance(exts, list) else (1 if exts else 0)
-        if prefs.get("ExclusionProcess"):
-            procs = prefs.get("ExclusionProcess", [])
-            count += len(procs) if isinstance(procs, list) else (1 if procs else 0)
-        return count
+    def _exclusions(self, prefs: dict | None) -> dict | None:
+        """Exclusions by kind, or None if unreadable.
 
-    def _parse_scan_time(self, time_str: str) -> datetime | None:
-        """Parse PowerShell datetime string."""
+        Get-MpPreference shows "N/A: Must be an administrator to view
+        exclusions" in place of the lists for a non-administrator.
+        """
+        if not prefs:
+            return None
+        out = {}
+        for key in ("ExclusionPath", "ExclusionExtension", "ExclusionProcess"):
+            value = prefs.get(key)
+            if value is None:
+                items = []
+            elif isinstance(value, list):
+                items = [str(v) for v in value if v]
+            else:
+                items = [str(value)]
+            if any(i.upper().startswith("N/A") for i in items):
+                return None
+            out[key] = items
+        return out
+
+    def _active_third_party_av(self) -> list[str] | None:
+        """Non-Microsoft antivirus products Security Center reports as on (see win_defender)."""
+        try:
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct "
+                    "-ErrorAction Stop | ForEach-Object { [pscustomobject]@{ "
+                    "name = [string]$_.displayName; "
+                    "scanner = (([int]$_.productState -shr 12) -band 0xF) } } | "
+                    "ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                return None
+            data = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None
+        return [
+            str(i.get("name"))
+            for i in data
+            if isinstance(i, dict) and i.get("scanner") == 1
+            and i.get("name") and "defender" not in str(i.get("name")).lower()
+        ]
+
+    def _parse_scan_time(self, time_str) -> datetime | None:
+        """Parse the UTC ISO time the status query prints (or PowerShell 5.1's /Date(ms)/)."""
         if not time_str:
             return None
+        text = str(time_str).strip()
+        m = re.match(r"^/Date\((-?\d+)(?:[+-]\d{4})?\)/$", text)
+        if m:
+            return datetime.fromtimestamp(int(m.group(1)) / 1000, tz=timezone.utc)
         try:
-            # Handle ISO format from PowerShell
-            return datetime.fromisoformat(time_str.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
-            try:
-                # Try parsing common Windows datetime formats
-                return datetime.strptime(time_str, "%m/%d/%Y %I:%M:%S %p")
-            except ValueError:
-                return None
+            ts = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+_RISKY_EXTENSIONS = {
+    "exe", "dll", "ps1", "bat", "cmd", "js", "vbs", "vbe", "scr", "com", "msi", "jar",
+    "hta", "wsf", "lnk", "sys",
+}
+_RISKY_PROCESSES = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "svchost.exe",
+}
+_RISKY_PATH_TAILS = ("\\temp", "\\downloads", "\\appdata", "\\appdata\\local",
+                    "\\appdata\\roaming", "\\users", "\\windows", "\\programdata")
+
+
+def _risky_exclusions(exclusions: dict) -> list[str]:
+    """Exclusions that cover far more than one program."""
+    risky = []
+    for path in exclusions.get("ExclusionPath", []):
+        norm = path.strip().lower().rstrip("\\/")
+        if re.fullmatch(r"[a-z]:", norm) or norm in ("*", "%systemdrive%", "%userprofile%"):
+            risky.append(path)
+        elif norm.endswith(_RISKY_PATH_TAILS) or "*" in norm:
+            risky.append(path)
+    for ext in exclusions.get("ExclusionExtension", []):
+        if ext.strip().lstrip(".*").lower() in _RISKY_EXTENSIONS:
+            risky.append(f"*.{ext.strip().lstrip('.*')}")
+    for proc in exclusions.get("ExclusionProcess", []):
+        if proc.strip().lower().split("\\")[-1] in _RISKY_PROCESSES:
+            risky.append(proc)
+    return risky
 
 
 def _parse_json_output(output: str) -> dict | None:
@@ -405,6 +557,7 @@ def _parse_json_output(output: str) -> dict | None:
     if not output or not output.strip():
         return None
     try:
-        return json.loads(output)
+        data = json.loads(output)
     except json.JSONDecodeError:
         return None
+    return data if isinstance(data, dict) else None
