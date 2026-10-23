@@ -307,3 +307,69 @@ def test_macos_user_cleanup_fix_provides_guidance():
         keyword in action_texts.lower()
         for keyword in ["archive", "backup", "remove", "delete"]
     )
+
+
+# --- real-output tests ---------------------------------------------------------
+# `du -sk <missing home>` prints only an error on stderr and exits 1; macOS `last`
+# prints "wtmp begins ..." when a user has no entries.
+
+def _real_like_run(du_result):
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["dscl", ".", "-list"]:
+            return _make_subprocess_result("root 0\nannhoward 501\nmacports 502\n")
+        if cmd[0] == "dscl":
+            return _make_subprocess_result(f"NFSHomeDirectory: /Users/{cmd[3].split('/')[-1]}\n")
+        if cmd[0] == "du":
+            return du_result
+        if cmd[0] == "last":
+            if cmd[1] == "annhoward":
+                return _make_subprocess_result(
+                    "annhoward  ttys023                         Fri Oct 23 13:56   still logged in\n")
+            return _make_subprocess_result("\nwtmp begins Mon Jan 12 10:25:23 PST 2026\n")
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_unmeasurable_size_is_not_shown_as_zero():
+    mod = _get_module()
+    du = _make_subprocess_result("", stderr="du: /Users/x: No such file or directory", returncode=1)
+    with patch("subprocess.run", side_effect=_real_like_run(du)):
+        result = mod.check(_make_profile())
+    text = " ".join(f.description for f in result.findings)
+    assert "0.0 B" not in text
+    assert "couldn't be measured" in text
+    assert "Unknown" not in text
+
+
+def test_du_timeout_is_not_zero():
+    import subprocess as sp
+    mod = _get_module()
+    base = _real_like_run(None)
+
+    def fake(cmd, **kw):
+        if cmd[0] == "du":
+            raise sp.TimeoutExpired("du", 30)
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("type") == "user_summary")
+    assert all(u["size_bytes"] is None for u in summary.data["users"])
+
+
+def test_partial_du_is_reported_as_at_least():
+    mod = _get_module()
+    du = _make_subprocess_result("2048\t/Users/x\n", stderr="du: Operation not permitted", returncode=1)
+    with patch("subprocess.run", side_effect=_real_like_run(du)):
+        result = mod.check(_make_profile())
+    assert "at least 2.0 MB" in result.findings[-1].description
+
+
+def test_wtmp_begins_line_is_not_a_login():
+    mod = _get_module()
+    du = _make_subprocess_result("1024\t/Users/x\n")
+    with patch("subprocess.run", side_effect=_real_like_run(du)):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("type") == "user_summary")
+    macports = next(u for u in summary.data["users"] if u["username"] == "macports")
+    assert macports["last_login"] == "no login on record"

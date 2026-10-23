@@ -62,11 +62,15 @@ class Module(ModuleBase):
 
         for username, uid, home_dir in users_info:
             # Check home directory size
-            size_bytes = self._get_directory_size(Path(home_dir))
+            size_bytes, size_complete = self._get_directory_size(Path(home_dir))
+            size_text = _size_text(size_bytes, size_complete)
 
             # Check last login date
             last_login_date = self._get_last_login(username)
-            last_login_str = last_login_date.strftime("%Y-%m-%d") if last_login_date else "Unknown"
+            last_login_str = (
+                last_login_date.strftime("%Y-%m-%d") if last_login_date
+                else "no login on record"
+            )
             days_since_login = (datetime.now() - last_login_date).days if last_login_date else None
 
             all_user_details.append({
@@ -74,32 +78,34 @@ class Module(ModuleBase):
                 "uid": uid,
                 "home": home_dir,
                 "size_bytes": size_bytes,
+                "size_text": size_text,
                 "last_login": last_login_str,
                 "days_since_login": days_since_login,
             })
 
             # Flag if account hasn't been logged into in over 1 year AND has significant data
-            if last_login_date and days_since_login and days_since_login > LAST_LOGIN_THRESHOLD_DAYS:
+            if last_login_date and days_since_login is not None and days_since_login > LAST_LOGIN_THRESHOLD_DAYS:
                 old_unused_accounts.append({
                     "username": username,
                     "home": home_dir,
                     "size_bytes": size_bytes,
+                    "size_text": size_text,
                     "last_login": last_login_str,
                     "days_since_login": days_since_login,
                 })
 
             # Flag if unused account directory exceeds 10GB (regardless of last login)
-            if size_bytes > UNUSED_ACCOUNT_DIR_WARNING_THRESHOLD:
+            if size_bytes is not None and size_bytes > UNUSED_ACCOUNT_DIR_WARNING_THRESHOLD:
                 findings.append(
                     Finding(
                         title=(
-                            f"User '{username}' home directory is {_fmt_bytes(size_bytes)} "
+                            f"User '{username}' home directory is {size_text} "
                             f"(>{_fmt_bytes(UNUSED_ACCOUNT_DIR_WARNING_THRESHOLD)})"
                         ),
                         description=(
-                            f"The files for user '{username}' are taking up {_fmt_bytes(size_bytes)} "
-                            "of space, which is quite large. The last time this account "
-                            f"was used was {last_login_str}.\n\n"
+                            f"The files for user '{username}' are taking up {size_text} "
+                            "of space, which is quite large. "
+                            f"Last login: {last_login_str}.\n\n"
                             "It just means your disk is filling up with old files.\n\n"
                             "What to do: If this is an account you no longer use, you "
                             "can delete it to free up space. Go to System Settings > "
@@ -114,7 +120,7 @@ class Module(ModuleBase):
                             "username": username,
                             "home": home_dir,
                             "size_bytes": size_bytes,
-                            "size_formatted": _fmt_bytes(size_bytes),
+                            "size_formatted": size_text,
                             "last_login": last_login_str,
                             "days_since_login": days_since_login,
                         },
@@ -132,7 +138,7 @@ class Module(ModuleBase):
                     description=(
                         f"The account '{account['username']}' has not been used since "
                         f"{account['last_login']} ({account['days_since_login']} days "
-                        f"ago). Its files are taking up {_fmt_bytes(account['size_bytes'])} "
+                        f"ago). Its files are taking up {account['size_text']} "
                         "of space.\n\n"
                         "This is usually just an old account that is no longer active.\n\n"
                         "What to do: If you recognize this person and they are no longer "
@@ -147,7 +153,7 @@ class Module(ModuleBase):
                         "username": account['username'],
                         "home": account['home'],
                         "size_bytes": account['size_bytes'],
-                        "size_formatted": _fmt_bytes(account['size_bytes']),
+                        "size_formatted": account['size_text'],
                         "last_login": account['last_login'],
                         "days_since_login": account['days_since_login'],
                     },
@@ -158,8 +164,8 @@ class Module(ModuleBase):
         if all_user_details:
             user_details = "\n".join(
                 [
-                    f"  {d['username']} (UID {d['uid']}): {_fmt_bytes(d['size_bytes'])} - Last login: {d['last_login']}"
-                    for d in sorted(all_user_details, key=lambda x: x['size_bytes'], reverse=True)
+                    f"  {d['username']} (UID {d['uid']}): {d['size_text']} - Last login: {d['last_login']}"
+                    for d in sorted(all_user_details, key=lambda x: x['size_bytes'] or -1, reverse=True)
                 ]
             )
             findings.append(
@@ -261,7 +267,8 @@ class Module(ModuleBase):
                 ["dscl", ".", "-list", "/Users", "UniqueID"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 for line in result.stdout.strip().split("\n"):
@@ -279,7 +286,7 @@ class Module(ModuleBase):
                                     users.append((username, uid, home_dir))
                         except (ValueError, IndexError):
                             continue
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             pass
 
         return users
@@ -291,14 +298,15 @@ class Module(ModuleBase):
                 ["dscl", ".", "-read", f"/Users/{username}", "NFSHomeDirectory"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 # Output format: "NFSHomeDirectory: /Users/username"
                 for line in result.stdout.strip().split("\n"):
                     if line.startswith("NFSHomeDirectory:"):
                         return line.split(":", 1)[1].strip()
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             pass
         return None
 
@@ -310,13 +318,18 @@ class Module(ModuleBase):
         # Fallback: use 'last' command - it shows login history
         try:
             result = subprocess.run(
-                ["last", "-t", "yyyymmddHHmmss", username],
+                ["last", username],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")
+                # Only lines for this user ("wtmp begins ..." is not a login)
+                lines = [
+                    l for l in result.stdout.strip().split("\n")
+                    if l.split() and l.split()[0] == username
+                ]
                 if lines:
                     # First line is the most recent login
                     first_line = lines[0]
@@ -373,28 +386,40 @@ class Module(ModuleBase):
                                 pass
                     except Exception:
                         pass
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             pass
 
         return None
 
-    def _get_directory_size(self, path: Path) -> int:
-        """Get directory size in bytes using du -sk."""
+    def _get_directory_size(self, path: Path) -> tuple[int | None, bool]:
+        """Size of a folder in bytes via du -sk: (bytes_or_None, complete).
+
+        None = couldn't be measured (timed out, missing, nothing printed).
+        complete is False when du reported unreadable parts, so the size is a minimum.
+        """
         try:
             result = subprocess.run(
                 ["du", "-sk", str(path)],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
             )
-            if result.returncode == 0:
-                # du outputs size in 1024-byte blocks
-                size_blocks = int(result.stdout.split()[0])
-                return size_blocks * 1024
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            pass
+        except (OSError, subprocess.SubprocessError):
+            return None, False
+        try:
+            size_blocks = int(result.stdout.split()[0])
+        except (ValueError, IndexError):
+            return None, False
+        # du exits non-zero when it skipped folders it couldn't read; it still
+        # prints the total of what it could read.
+        return size_blocks * 1024, result.returncode == 0
 
-        return 0
+
+def _size_text(size_bytes: int | None, complete: bool) -> str:
+    if size_bytes is None:
+        return "an amount that couldn't be measured"
+    return _fmt_bytes(size_bytes) if complete else f"at least {_fmt_bytes(size_bytes)}"
 
 
 def _fmt_bytes(n: int) -> str:
