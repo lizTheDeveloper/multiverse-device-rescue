@@ -22,21 +22,12 @@ def _make_profile():
     )
 
 
-import pytest
-
-
-@pytest.fixture(autouse=True)
-def _no_real_application_folders(monkeypatch):
-    """Tests must not read the real /Applications."""
-    import importlib, sys as _s
-    monkeypatch.setenv("RESCUE_TEST", "1")
-    yield
-
-
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
     modules = discover_modules(modules_dir)
-    return next(m for m in modules if m.name == "software_inventory")
+    mod = next(m for m in modules if m.name == "software_inventory")
+    mod.application_dirs = []  # tests must not read the real /Applications
+    return mod
 
 
 def _make_subprocess_result(stdout="", stderr="", returncode=0):
@@ -113,42 +104,6 @@ def _fake_run_old_1year():
                         "version": "2.3.1",
                         "lastModified": (
                             datetime.now() - timedelta(days=800)
-                        ).isoformat(),
-                    },
-                ]
-            }
-            return _make_subprocess_result(stdout=json.dumps(apps_data))
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_old_1year():
-    """Mock subprocess for inventory with 32-bit apps."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and "system_profiler" in cmd[0]:
-            apps_data = {
-                "SPApplicationsDataType": [
-                    {
-                        "_name": "Finder",
-                        "version": "15.2",
-                        "lastModified": (
-                            datetime.now() - timedelta(days=30)
-                        ).isoformat(),
-                    },
-                    {
-                        "_name": "Old 32-bit App",
-                        "version": "1.0.0",
-                        "_is32bit": True,
-                        "lastModified": (
-                            datetime.now() - timedelta(days=400)
-                        ).isoformat(),
-                    },
-                    {
-                        "_name": "Another 32-bit App",
-                        "version": "2.0.0",
-                        "_is32bit": True,
-                        "lastModified": (
-                            datetime.now() - timedelta(days=200)
                         ).isoformat(),
                     },
                 ]
@@ -285,3 +240,79 @@ def test_software_inventory_all_succeeded():
         fix = mod.fix(check, Mode.MANUAL)
     # fix() should always succeed
     assert fix.all_succeeded
+
+
+# --- real-format tests -----------------------------------------------------
+
+def _profiler_run(apps, returncode=0):
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result(
+            stdout=json.dumps({"SPApplicationsDataType": apps}), returncode=returncode
+        )
+    return fake_run
+
+
+def test_real_profiler_dates_with_z_suffix_are_compared():
+    """system_profiler -json prints lastModified as '2023-02-25T03:41:32Z'
+    (timezone-aware); comparing it with a naive now() used to raise silently."""
+    mod = _get_module()
+    apps = [
+        {"_name": "Ancient", "version": "1.0", "lastModified": "2019-02-25T03:41:32Z",
+         "path": "/Applications/Ancient.app"},
+        {"_name": "Fresh", "version": "2.0", "lastModified": "2099-01-01T00:00:00Z",
+         "path": "/Applications/Fresh.app"},
+    ]
+    with patch("subprocess.run", side_effect=_profiler_run(apps)):
+        result = mod.check(_make_profile())
+    old = [f for f in result.findings if f.data.get("check") == "old_2year_apps"]
+    assert old and old[0].data["count"] == 1
+    assert "Ancient (1.0)" in old[0].data["apps"]
+
+
+def test_apps_in_applications_folder_missing_from_profiler_are_counted(tmp_path):
+    """On a real Mac system_profiler listed only /System apps (294) and none of
+    the ~100 apps in /Applications."""
+    import plistlib
+    app = tmp_path / "Example.app" / "Contents"
+    app.mkdir(parents=True)
+    (app / "Info.plist").write_bytes(plistlib.dumps(
+        {"CFBundleName": "Example", "CFBundleShortVersionString": "3.1"}))
+    mod = _get_module()
+    mod.application_dirs = [str(tmp_path)]
+    sys_apps = [{"_name": "TextEdit", "version": "1.20", "lastModified": "2099-01-01T00:00:00Z",
+                 "path": "/System/Applications/TextEdit.app"}]
+    with patch("subprocess.run", side_effect=_profiler_run(sys_apps)):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "software_summary")
+    assert summary.data["total_apps"] == 2
+
+
+def test_profiler_failure_without_any_apps_is_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_error()):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_missing_version_is_not_printed_as_unknown():
+    mod = _get_module()
+    apps = [{"_name": "NoVersion", "lastModified": "2019-02-25T03:41:32Z",
+             "path": "/Applications/NoVersion.app"}]
+    with patch("subprocess.run", side_effect=_profiler_run(apps)):
+        result = mod.check(_make_profile())
+    text = " ".join(f.description for f in result.findings)
+    assert "Unknown" not in text and "None" not in text
+
+
+def test_malformed_info_plist_does_not_break_the_check(tmp_path):
+    bad = tmp_path / "Broken.app" / "Contents"
+    bad.mkdir(parents=True)
+    (bad / "Info.plist").write_text("<?xml version='1.0'?><plist><dict>\n<oops")
+    mod = _get_module()
+    mod.application_dirs = [str(tmp_path)]
+    with patch("subprocess.run", side_effect=_profiler_run([])):
+        result = mod.check(_make_profile())
+    assert result.supported
+    summary = next(f for f in result.findings if f.data.get("check") == "software_summary")
+    assert summary.data["total_apps"] == 1
