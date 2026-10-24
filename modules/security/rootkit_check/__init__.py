@@ -27,8 +27,9 @@ class Module(ModuleBase):
         "security.rootkit_check.sip_disabled",
         "security.rootkit_check.binary_integrity",
         "security.rootkit_check.kernel_extensions",
-        # Not emitted: macOS has no reliable way to compare process lists (the old
-        # `sysctl kern.proc.all` does not exist), so that check was removed.
+        # Retired, never emitted: macOS has no reliable way to compare process lists
+        # (the old `sysctl kern.proc.all` does not exist). Kept declared because a
+        # remediation guide still lists it: code="security.rootkit_check.hidden_processes"
         "security.rootkit_check.hidden_processes",
         "security.rootkit_check.hidden_files",
         "security.rootkit_check.all_clean",

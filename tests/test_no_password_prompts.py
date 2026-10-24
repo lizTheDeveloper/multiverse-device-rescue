@@ -30,4 +30,5 @@ def test_every_sudo_is_non_interactive():
 
 
 def test_guard_sees_the_known_sudo_calls():
-    assert len(list(_sudo_argv_lists())) >= 4
+    # thermal_throttle_check's sudo powermetrics call was removed on purpose
+    assert len(list(_sudo_argv_lists())) >= 3

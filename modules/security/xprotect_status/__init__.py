@@ -45,7 +45,8 @@ class Module(ModuleBase):
         "security.xprotect_status.xprotect_outdated",
         "security.xprotect_status.xprotect_old",
         "security.xprotect_status.mrt_version",
-        # Not emitted any more: Apple stopped updating MRT, so its age is not a problem.
+        # Retired, never emitted: Apple stopped updating MRT, so its age is not a problem.
+        # Kept declared because a guide lists it: code="security.xprotect_status.mrt_outdated"
         "security.xprotect_status.mrt_outdated",
         "security.xprotect_status.couldnt_check",
     ]

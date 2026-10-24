@@ -164,6 +164,7 @@ class Module(ModuleBase):
                     description=(
                         f"{app} has stopped working {count} times in the last week. This "
                         "usually means it has a bug or needs an update.\n\n"
+                        "What to do: "
                         + self._advice_for(app, origin)
                     ),
                     severity=Severity.WARNING,
@@ -361,20 +362,20 @@ class Module(ModuleBase):
     def _advice_for(app: str, origin: str) -> str:
         if origin == "homebrew":
             return (
-                f"What to do: {app} is a command-line tool installed with Homebrew, not "
+                f"{app} is a command-line tool installed with Homebrew, not "
                 "a regular app. Open Terminal and run `brew upgrade` to "
                 "update it. If it keeps crashing, ask whoever uses it (or the project "
                 "that makes it) for help; do not delete anything you didn't install."
             )
         if origin == "app":
             return (
-                f"What to do: Check for an update to {app} (in the App Store if you "
+                f"Check for an update to {app} (in the App Store if you "
                 "got it there, otherwise from the developer's website or the app's own "
                 "update menu). If it is up to date, quit and reopen it. If it keeps "
                 "crashing, reinstall it the way you installed it."
             )
         return (
-            f"What to do: Update {app} if you know where it came from. If you don't "
+            f"Update {app} if you know where it came from. If you don't "
             "recognize it, look it up before changing anything."
         )
 

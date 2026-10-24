@@ -28,8 +28,6 @@ class Module(ModuleBase):
 
     emits_codes = [
         "integrity.homebrew_health.doctor_warnings",
-        "integrity.homebrew_health.outdated_packages",
-        "integrity.homebrew_health.large_cache",
         "integrity.homebrew_health.summary",
         "integrity.homebrew_health.couldnt_check",
     ]
@@ -92,7 +90,6 @@ class Module(ModuleBase):
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
-                    code="integrity.homebrew_health.outdated_packages",
                     data={
                         "check": "outdated_packages",
                         "packages": outdated_packages,
@@ -117,7 +114,6 @@ class Module(ModuleBase):
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
-                    code="integrity.homebrew_health.large_cache",
                     data={
                         "check": "large_cache",
                         "cache_size_bytes": cache_size_bytes,

@@ -284,7 +284,7 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _warn(self, browser: str, kind: str, value: str, display: str | None = None) -> Finding:
+    def _warn(self, browser: str, kind: str, value: str, display: str | None = None, code: str = "") -> Finding:
         """Build a homepage/search-engine finding. kind is 'homepage' or 'search_engine'."""
         shown = display or value
         if kind == "homepage":
@@ -317,7 +317,7 @@ class Module(ModuleBase):
             ),
             severity=Severity.WARNING,
             category=self.category,
-            code=f"security.browser_hijack_check.{browser.lower()}_{code_kind}_suspicious",
+            code=code,
             data={"check": f"{browser.lower()}_{code_kind}_suspicious", key: shown},
         )
 
@@ -330,9 +330,9 @@ class Module(ModuleBase):
             return findings
         self._checked.append("Safari home page and search engine")
         if homepage and not self._is_legitimate_homepage(homepage):
-            findings.append(self._warn("Safari", "homepage", homepage))
+            findings.append(self._warn("Safari", "homepage", homepage, code="security.browser_hijack_check.safari_homepage_suspicious"))
         if engine and not self._is_legitimate_search_engine(engine):
-            findings.append(self._warn("Safari", "search_engine", engine))
+            findings.append(self._warn("Safari", "search_engine", engine, code="security.browser_hijack_check.safari_search_engine_suspicious"))
         return findings
 
     def _chrome_dir(self) -> Path:
@@ -379,7 +379,7 @@ class Module(ModuleBase):
                 urls.extend(u for u in (session.get("startup_urls") or []) if isinstance(u, str))
             for u in urls:
                 if not self._is_legitimate_homepage(u):
-                    findings.append(self._warn("Chrome", "homepage", u))
+                    findings.append(self._warn("Chrome", "homepage", u, code="security.browser_hijack_check.chrome_homepage_suspicious"))
 
             sp = prefs.get("default_search_provider_data", {}) or {}
             tpl = sp.get("template_url_data") or sp.get("mirrored_template_url_data") or {}
@@ -389,7 +389,7 @@ class Module(ModuleBase):
                 if not ok:
                     host = (urlparse(url).hostname if url else tpl.get("keyword")) or url
                     name = tpl.get("short_name") or host
-                    findings.append(self._warn("Chrome", "search_engine", f"{name} ({host})"))
+                    findings.append(self._warn("Chrome", "search_engine", f"{name} ({host})", code="security.browser_hijack_check.chrome_search_engine_suspicious"))
 
         if read:
             self._checked.append(
@@ -445,12 +445,12 @@ class Module(ModuleBase):
             if m:
                 for u in m.group(1).split("|"):
                     if u and not self._is_legitimate_homepage(u):
-                        findings.append(self._warn("Firefox", "homepage", u))
+                        findings.append(self._warn("Firefox", "homepage", u, code="security.browser_hijack_check.firefox_homepage_suspicious"))
             m = re.search(r'user_pref\("browser\.search\.defaultenginename",\s*"([^"]*)"\)', text)
             if m:
                 name = m.group(1)
                 if not self._is_legitimate_search_engine(name.split()[0].strip("!") if name.split() else name):
-                    findings.append(self._warn("Firefox", "search_engine", name))
+                    findings.append(self._warn("Firefox", "search_engine", name, code="security.browser_hijack_check.firefox_search_engine_suspicious"))
             elif (prof / "search.json.mozlz4").exists():
                 engine_unreadable = True
         if read:

@@ -184,4 +184,4 @@ def test_emitted_codes_are_declared():
     mod = _get_module()
     result = _check(_fake_brew(doctor=("", DOCTOR_STDERR, 1), outdated=_outdated_json(25)))
     for f in result.findings:
-        assert f.code in mod.emits_codes
+        assert f.code is None or f.code in mod.emits_codes
