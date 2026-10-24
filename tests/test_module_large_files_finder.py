@@ -423,107 +423,78 @@ class TestLargeFilesFinderErrorHandling:
             assert isinstance(result.findings, list)
 
 
-class TestLargeFilesFinderFindCommand:
-    def test_find_large_files_command_mocked(self, tmp_path):
+def _lf(mod):
+    return sys.modules[type(mod).__module__]
+
+
+def _big(path, n=3000):
+    path.write_bytes(b"x" * n)
+
+
+class TestLargeFilesFinderWalk:
+    """The search is a bounded walk (find buffers its output and loses it when killed)."""
+
+    def test_finds_big_files_and_ignores_small_and_symlinks(self, tmp_path):
         mod = _get_module()
         home = tmp_path / "home"
-        home.mkdir()
-
-        # Mock subprocess to return large file
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(
-                returncode=0,
-                stdout=f"{home}/large.bin\n"
-            )
-
-            # Create mock large file
-            large_file = home / "large.bin"
-            large_file.write_text("mock")
-
+        (home / "a" / "b").mkdir(parents=True)
+        _big(home / "a" / "b" / "big.bin", 40000)
+        (home / "small.txt").write_bytes(b"x" * 10)
+        (home / "link.bin").symlink_to(home / "a" / "b" / "big.bin")
+        with patch.object(_lf(mod), "LARGE_FILE_SIZE", 16384):
             files = mod._find_large_files(home)
-            assert len(files) == 1
-            assert files[0]["path"] == str(large_file)
+        assert [f["path"] for f in files] == [str(home / "a" / "b" / "big.bin")]
+        assert files[0]["size"] >= 40000
 
-    def test_find_multiple_large_files_mocked(self, tmp_path):
+    def test_unreadable_folder_is_skipped_and_noted_but_results_kept(self, tmp_path):
         mod = _get_module()
         home = tmp_path / "home"
         home.mkdir()
-
-        # Mock subprocess to return multiple files
-        with patch("subprocess.run") as mock_run:
-            file1_path = f"{home}/file1.bin"
-            file2_path = f"{home}/file2.bin"
-            mock_run.return_value = MagicMock(
-                returncode=0,
-                stdout=f"{file1_path}\n{file2_path}\n"
-            )
-
-            # Create mock files
-            file1 = Path(file1_path)
-            file2 = Path(file2_path)
-            file1.write_text("mock1")
-            file2.write_text("mock2")
-
+        locked = home / "locked"
+        locked.mkdir()
+        _big(home / "big.bin")
+        real_scandir = os.scandir
+        def fake_scandir(p):
+            if str(p) == str(locked):
+                raise PermissionError("Operation not permitted")
+            return real_scandir(p)
+        with patch.object(_lf(mod), "LARGE_FILE_SIZE", 2000), \
+             patch("os.scandir", side_effect=fake_scandir):
             files = mod._find_large_files(home)
-            assert len(files) == 2
+        assert len(files) == 1
+        assert "couldn't be opened" in mod.__dict__["_scan_note"]
 
-    def test_find_ignores_small_files(self, tmp_path):
+    def test_budget_stops_the_walk_and_says_what_was_covered(self, tmp_path):
         mod = _get_module()
         home = tmp_path / "home"
-        home.mkdir()
+        for name in ("Documents", "Downloads", "Library"):
+            (home / name).mkdir(parents=True)
+        _big(home / "Documents" / "keep.bin")
+        _big(home / "Library" / "never.bin")
+        clock = iter([0.0, 0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+        with patch.object(_lf(mod), "LARGE_FILE_SIZE", 2000), \
+             patch.object(_lf(mod).time, "monotonic", side_effect=lambda: next(clock, 100.0)):
+            files = mod._find_large_files(home, budget_seconds=45)
+        paths = [f["path"] for f in files]
+        assert str(home / "Library" / "never.bin") not in paths
+        note = mod.__dict__["_scan_note"]
+        assert "45 seconds" in note and "stopped" in note
+        assert "Library" in note  # names what it did not reach
 
-        # Create small files
-        small_file = home / "small.txt"
-        small_file.write_bytes(b"x" * 1000)
-
-        files = mod._find_large_files(home)
-        assert len(files) == 0
-
-
-class TestLargeFilesFinderIncompleteSearch:
-    def test_find_exit_1_keeps_results_and_says_some_folders_skipped(self, tmp_path):
-        # Real: find exits 1 with "Operation not permitted"/"Permission denied" on
-        # protected folders but still prints the matches it found.
+    def test_timeout_without_results_is_a_note_not_unsupported(self, tmp_path):
         mod = _get_module()
         home = tmp_path / "home"
-        home.mkdir()
-        big = home / "big.bin"
-        big.write_text("x")
-        with patch("subprocess.run") as run:
-            run.return_value = MagicMock(
-                returncode=1, stdout=f"{big}\n",
-                stderr="find: /x/Library/Mail: Operation not permitted\n",
-            )
-            with patch.object(Path, "home", return_value=home):
-                result = mod.check(_make_profile())
-        top = next(f for f in result.findings if f.data.get("type") == "top_large_files")
-        assert top.data["file_count"] == 1
-        note = next(f for f in result.findings if f.data.get("type") == "couldnt_check")
-        assert note.severity == Severity.INFO
-        assert "skipped" in note.description
-
-    def test_find_timeout_is_not_reported_as_no_big_files(self, tmp_path):
-        import subprocess as sp
-        mod = _get_module()
-        home = tmp_path / "home"
-        home.mkdir()
-        with patch("subprocess.run", side_effect=sp.TimeoutExpired("find", 60)):
-            with patch.object(Path, "home", return_value=home):
-                result = mod.check(_make_profile())
-        assert result.supported is False
-        assert "too long" in result.unsupported_reason
-
-    def test_find_timeout_keeps_partial_output(self, tmp_path):
-        import subprocess as sp
-        mod = _get_module()
-        home = tmp_path / "home"
-        home.mkdir()
-        big = home / "big.bin"
-        big.write_text("x")
-        err = sp.TimeoutExpired("find", 60, output=f"{big}\n".encode())
-        with patch("subprocess.run", side_effect=err):
-            with patch.object(Path, "home", return_value=home):
-                result = mod.check(_make_profile())
+        (home / "Library").mkdir(parents=True)
+        with patch.object(_lf(mod).time, "monotonic", side_effect=[0.0, 0.0, 99.0, 99.0, 99.0, 99.0, 99.0]), \
+             patch.object(Path, "home", return_value=home):
+            result = mod.check(_make_profile())
         assert result.supported is True
         assert any(f.data.get("type") == "couldnt_check" for f in result.findings)
-        assert any(f.data.get("type") == "top_large_files" for f in result.findings)
+        assert not any(f.data.get("type") == "top_large_files" for f in result.findings)
+
+    def test_home_unreadable_is_unsupported(self, tmp_path):
+        mod = _get_module()
+        with patch("os.scandir", side_effect=PermissionError("denied")), \
+             patch.object(Path, "home", return_value=tmp_path):
+            result = mod.check(_make_profile())
+        assert result.supported is False
