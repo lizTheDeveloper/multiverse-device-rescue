@@ -30,6 +30,7 @@ class Module(ModuleBase):
 
         # Check if Time Machine is enabled
         is_enabled = self._check_timemachine_enabled()
+        destination_state, destination_info = self._get_destination_state()
         if is_enabled is False:
             findings.append(
                 Finding(
@@ -47,7 +48,9 @@ class Module(ModuleBase):
                     data={"check": "timemachine_disabled"},
                 )
             )
-        elif is_enabled is None:
+        elif is_enabled is None and destination_state != "none":
+            # (With no destination at all the AutoBackup setting is simply never
+            # written, and the "no backup drive" finding below says it better.)
             findings.append(
                 Finding(
                     title="We couldn't check your backup status",
@@ -65,8 +68,23 @@ class Module(ModuleBase):
             )
 
         # Check backup destination
-        destination_info = self._get_destination_info()
-        if destination_info is None:
+        if destination_state == "unknown":
+            findings.append(
+                Finding(
+                    title="We couldn't check your backup drive",
+                    description=(
+                        "The checkup couldn't read which drive Time Machine backs up "
+                        "to, so that was not checked. This is not the same as "
+                        "everything being fine.\n\n"
+                        "What to do: Open System Settings > General > Time Machine "
+                        "to check the status manually."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "destination_unknown"},
+                )
+            )
+        elif destination_state == "none":
             findings.append(
                 Finding(
                     title="No backup drive is set up for Time Machine",
@@ -82,7 +100,7 @@ class Module(ModuleBase):
                     data={"check": "no_destination"},
                 )
             )
-        elif not destination_info.get("connected", False):
+        elif destination_state == "found" and not destination_info.get("connected", False):
             findings.append(
                 Finding(
                     title=(
@@ -262,6 +280,28 @@ class Module(ModuleBase):
             return None
         except (OSError, subprocess.SubprocessError):
             return None
+
+    def _get_destination_state(self) -> tuple[str, dict | None]:
+        """("none" | "found" | "unknown", info). "none" only when tmutil says so
+        ("No destinations configured."); a failed command is "unknown"."""
+        try:
+            result = subprocess.run(
+                ["tmutil", "destinationinfo"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unknown", None
+        text = (result.stdout or "") + (result.stderr or "")
+        if "No destinations configured" in text:
+            return "none", None
+        if result.returncode == 0 and result.stdout.strip():
+            info = self._parse_destination_info(result.stdout)
+            if info:
+                return "found", info
+        return "unknown", None
 
     def _get_destination_info(self) -> dict | None:
         """Get Time Machine backup destination info using tmutil destinationinfo."""

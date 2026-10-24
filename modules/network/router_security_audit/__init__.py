@@ -152,8 +152,9 @@ class Module(ModuleBase):
             return CheckResult(
                 module_name=self.name,
                 error=(
-                    "No default gateway is configured, so there is no router to audit. "
-                    "Check that this machine is connected to the network."
+                    "Could not read a router address from this computer's network "
+                    "settings, so the router was not audited. This can happen when "
+                    "the computer is offline or the settings could not be read."
                 ),
             )
 

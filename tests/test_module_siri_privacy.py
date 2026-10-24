@@ -33,6 +33,7 @@ def _fake_defaults_run(
     siri_analytics=False,
     lockscreen_siri=False,
     error=None,
+    lockscreen_known=True,
 ):
     """Mock subprocess.run for defaults read calls."""
 
@@ -50,19 +51,20 @@ def _fake_defaults_run(
                     key = cmd[3]
                     if key == "Assistant Enabled":
                         result.stdout = "1" if siri_enabled else "0"
-                    elif key == "Dictation Enabled":
-                        result.stdout = "1" if hey_siri else "0"
-                    elif key == "Siri Data Collection Opt-In":
-                        result.stdout = "1" if siri_suggestions else "0"
-                    elif key == "Siri Analytics Opt-In":
-                        result.stdout = "1" if siri_analytics else "0"
+                    elif key == "Siri Data Sharing Opt-In Status":
+                        # Real values: 1 = opted in, 2 = declined
+                        result.stdout = "1" if siri_analytics else "2"
                     else:
                         result.returncode = 1
                         result.stdout = ""
             elif cmd[2] == "com.apple.Siri":
                 if len(cmd) > 3:
                     key = cmd[3]
-                    if key == "LockscreenEnabled":
+                    if key == "VoiceTriggerUserEnabled":
+                        result.stdout = "1" if hey_siri else "0"
+                    elif key == "SuggestionsEnabled":
+                        result.stdout = "1" if siri_suggestions else "0"
+                    elif key == "LockscreenEnabled" and lockscreen_known:
                         result.stdout = "1" if lockscreen_siri else "0"
                     else:
                         result.returncode = 1
@@ -247,3 +249,33 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.siri_privacy.") for c in declared)
+
+
+def test_unreadable_settings_are_named_not_called_off():
+    # On macOS 26 `defaults read com.apple.Siri LockscreenEnabled` exits 1: the
+    # key does not exist, so the lock-screen setting cannot be checked.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_defaults_run(
+        siri_enabled=True, hey_siri=True, lockscreen_known=False
+    )):
+        result = mod.check(_make_profile())
+    note = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(note) == 1
+    assert "lock screen" in note[0].description.lower()
+    assert any("Hey Siri" in f.title for f in result.findings)
+
+
+def test_hey_siri_reads_the_real_voice_trigger_key():
+    # Real macOS 26: com.apple.Siri VoiceTriggerUserEnabled = 1 while
+    # com.apple.assistant.support has no "Dictation Enabled" key.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_defaults_run(hey_siri=True)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "hey_siri" for f in result.findings)
+
+
+def test_siri_data_sharing_declined_is_not_reported_as_on():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_defaults_run(siri_analytics=False)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "siri_analytics" for f in result.findings)

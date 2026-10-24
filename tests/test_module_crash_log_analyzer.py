@@ -308,3 +308,51 @@ def test_top_5_crashers_in_summary(tmp_path):
     assert result.has_issues
     # Check that crash data is available (total + individual apps)
     assert len(result.findings) >= 5  # At least 5 apps that triggered issues
+
+
+# Shape of a real macOS 26 .ips file: a one-line JSON header, then the JSON body.
+# This one is a Homebrew `node` that could not start because a library was
+# replaced during an upgrade (not a crash of node itself).
+_LAUNCH_FAILURE_IPS = (
+    '{"app_name":"node","timestamp":"2026-10-21 21:41:17.00 -0700","bug_type":"309",'
+    '"os_version":"macOS 26.3.1 (25D771280a)"}\n'
+    '{"procName":"node","exception":{"type":"EXC_CRASH","signal":"SIGABRT"},'
+    '"termination":{"code":1,"flags":518,"namespace":"DYLD","indicator":"Library missing",'
+    '"details":["(terminated at launch; ignore backtrace)"],'
+    '"reasons":["Library not loaded: /opt/homebrew/*/libsimdutf.36.dylib"]}}\n'
+)
+
+_REAL_CRASH_IPS = (
+    '{"app_name":"Preview","bug_type":"309"}\n'
+    '{"procName":"Preview","exception":{"type":"EXC_BAD_ACCESS","signal":"SIGSEGV"},'
+    '"termination":{"namespace":"SIGNAL","indicator":"Segmentation fault: 11"}}\n'
+)
+
+
+def _write_reports(tmp_path, name, body, n):
+    for i in range(n):
+        (tmp_path / f"{name}-2026-10-21-2141{i:02d}.ips").write_text(body)
+
+
+def test_apps_that_could_not_start_are_not_called_crashing(tmp_path):
+    mod = _get_module()
+    _write_reports(tmp_path, "node", _LAUNCH_FAILURE_IPS, 20)
+    with patch.object(mod, "_reports_dir", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+    note = [f for f in result.findings if f.data.get("check") == "launch_failures"]
+    assert len(note) == 1
+    assert note[0].data["app_name"] == "node"
+    assert note[0].data["count"] == 20
+    text = note[0].title + note[0].description
+    assert "uninstall" not in text.lower()
+    assert "library" in text.lower()
+
+
+def test_real_crashes_are_still_counted(tmp_path):
+    mod = _get_module()
+    _write_reports(tmp_path, "Preview", _REAL_CRASH_IPS, 4)
+    with patch.object(mod, "_reports_dir", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    flagged = [f for f in result.findings if f.severity == Severity.WARNING]
+    assert len(flagged) == 1 and flagged[0].data["crash_count"] == 4

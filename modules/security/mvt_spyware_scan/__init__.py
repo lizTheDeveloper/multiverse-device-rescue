@@ -69,6 +69,7 @@ class Module(ModuleBase):
         "security.mvt_spyware_scan.mvt_backup_too_large",
         "security.mvt_spyware_scan.mvt_spyware_detected",
         "security.mvt_spyware_scan.mvt_clean_scan",
+        "security.mvt_spyware_scan.couldnt_check",
     ]
 
     def configure(self, config: dict[str, Any]) -> None:
@@ -181,7 +182,20 @@ class Module(ModuleBase):
             )
             return CheckResult(module_name=self.name, findings=findings)
 
+        iocs = self._find_indicator_files()
+        if not iocs:
+            findings.append(
+                self._couldnt_check(
+                    "MVT has no spyware indicator files on this computer, so "
+                    "there was nothing to compare the backup against and no "
+                    "scan was run. Download them with `mvt-ios download-iocs`, "
+                    "then scan again."
+                )
+            )
+            return CheckResult(module_name=self.name, findings=findings)
+
         any_detected = False
+        scanned_ok = 0
         for backup in backups:
             size = self._estimate_backup_size(backup, self.max_backup_bytes)
             if size is not None and size > self.max_backup_bytes:
@@ -214,7 +228,18 @@ class Module(ModuleBase):
                     )
                 )
                 continue
-            detections = self._run_mvt_scan(mvt_bin, backup)
+            detections = self._run_mvt_scan(mvt_bin, backup, iocs)
+            if detections is None:
+                findings.append(
+                    self._couldnt_check(
+                        f"MVT did not finish scanning the backup {backup.name} "
+                        "(it failed, timed out, or could not read it, for "
+                        "example because the backup is encrypted), so that "
+                        "backup was not checked."
+                    )
+                )
+                continue
+            scanned_ok += 1
             if detections:
                 any_detected = True
             for detection in detections:
@@ -250,22 +275,50 @@ class Module(ModuleBase):
                     )
                 )
 
-        if not any_detected:
+        if not any_detected and scanned_ok:
             findings.append(
                 Finding(
                     title="No spyware indicators detected",
                     description=(
-                        f"MVT scanned {len(backups)} backup(s) and found no known "
+                        f"MVT scanned {scanned_ok} backup(s) and found no known "
                         f"spyware indicators. {_CLEAN_SCAN_CAVEAT}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.mvt_spyware_scan.mvt_clean_scan",
-                    data={"check": "mvt_clean_scan", "confidence": "high", "backups_scanned": len(backups)},
+                    data={"check": "mvt_clean_scan", "confidence": "high", "backups_scanned": scanned_ok},
                 )
             )
 
         return CheckResult(module_name=self.name, findings=findings)
+
+    def _couldnt_check(self, reason: str) -> Finding:
+        return Finding(
+            title="Part of the spyware scan could not be done",
+            description=f"{reason} This is not the same as a clean result.",
+            severity=Severity.INFO,
+            category=self.category,
+            code="security.mvt_spyware_scan.couldnt_check",
+            data={"check": "couldnt_check", "reason": reason},
+        )
+
+    def _find_indicator_files(self) -> list[str]:
+        """STIX2 indicator files MVT can compare a backup against."""
+        found: list[str] = []
+        for raw in os.environ.get("MVT_STIX2", "").split(os.pathsep):
+            if raw and os.path.isfile(raw):
+                found.append(raw)
+        home = Path.home()
+        for folder in (
+            home / ".local" / "share" / "mvt" / "indicators",
+            home / "Library" / "Application Support" / "mvt" / "indicators",
+        ):
+            try:
+                if folder.is_dir():
+                    found.extend(str(p) for p in sorted(folder.rglob("*.stix2")))
+            except OSError:
+                continue
+        return found
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         """Informational-only remediation guidance.
@@ -381,7 +434,12 @@ class Module(ModuleBase):
                 if not root.exists() or not root.is_dir():
                     continue
                 for entry in root.iterdir():
-                    if entry.is_dir():
+                    # A real iOS backup holds Manifest.plist/Manifest.db; a
+                    # folder with only Info.plist is an empty stub.
+                    if entry.is_dir() and (
+                        (entry / "Manifest.plist").exists()
+                        or (entry / "Manifest.db").exists()
+                    ):
                         backups.append(entry)
             except OSError:
                 continue
@@ -405,9 +463,12 @@ class Module(ModuleBase):
             return None
         return total
 
-    def _run_mvt_scan(self, mvt_bin: str, backup_path: Path) -> list[dict]:
+    def _run_mvt_scan(
+        self, mvt_bin: str, backup_path: Path, iocs: list[str] | None = None
+    ) -> list[dict] | None:
         """Run `mvt-ios check-backup` (or mvt-android) against a backup and
-        return parsed detections. Returns [] on any scan failure.
+        return parsed detections. Returns None when the scan did not finish
+        (failure, timeout, no output): that is "couldn't check", never clean.
 
         MVT writes its results as JSON files into ``--output``; we parse those,
         not stdout. So its (very verbose) console output is discarded rather than
@@ -415,21 +476,22 @@ class Module(ModuleBase):
         into this process for no benefit."""
         output_dir = Path(tempfile.mkdtemp(prefix="mvt_scan_"))
         try:
-            subprocess.run(
-                [
-                    mvt_bin,
-                    "check-backup",
-                    "--output",
-                    str(output_dir),
-                    str(backup_path),
-                ],
+            cmd = [mvt_bin, "check-backup", "--output", str(output_dir)]
+            for ioc in iocs or []:
+                cmd += ["--iocs", ioc]
+            cmd.append(str(backup_path))
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=900,
             )
+            if proc.returncode != 0 or not any(output_dir.glob("*.json")):
+                return None
             return self._parse_mvt_output(output_dir)
         except (subprocess.SubprocessError, OSError):
-            return []
+            return None
         finally:
             shutil.rmtree(output_dir, ignore_errors=True)
 

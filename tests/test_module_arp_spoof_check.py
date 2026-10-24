@@ -235,3 +235,31 @@ def test_unknown_router_is_said_not_silently_skipped():
 def test_known_router_has_no_skipped_note():
     _, result = _check(HEALTHY_ARP)
     assert not any(f.data.get("check") == "couldnt_check" for f in result.findings)
+
+
+def test_wifi_plus_ethernet_on_a_mac_is_not_reported_as_two_routers():
+    import sys
+    from unittest.mock import MagicMock, patch
+    from rescue.models import Platform, SystemProfile
+
+    netstat = (
+        "Routing tables\n\nInternet:\n"
+        "Destination        Gateway            Flags               Netif Expire\n"
+        "default            10.0.0.1           UGScg                 en5       \n"
+        "default            192.168.1.1        UGScIg                en0       \n"
+    )
+    arp = "? (10.0.0.1) at 0:1c:42:0:0:8 on en5 ifscope [ethernet]\n? (192.168.1.1) at 0:1c:42:0:0:9 on en0 ifscope [ethernet]\n"
+
+    def fake_run(cmd, *a, **k):
+        if cmd[0] == "netstat":
+            return MagicMock(stdout=netstat, returncode=0)
+        if cmd[0] == "arp":
+            return MagicMock(stdout=arp, returncode=0)
+        return MagicMock(stdout="   route to: default\n  interface: utun8\n", returncode=0)
+
+    mod = _get_module()
+    profile = SystemProfile(platform=Platform.DARWIN, os_name="macOS", os_version="26",
+                            architecture="arm64", cpu_model="M", cpu_cores=8, ram_bytes=8 * 1024**3)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(profile)
+    assert not [f for f in result.findings if f.data.get("check") == "multiple_gateways"]

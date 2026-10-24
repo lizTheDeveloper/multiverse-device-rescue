@@ -27,8 +27,14 @@ class Module(ModuleBase):
         power_settings = self._get_power_settings()
 
         if not power_settings:
-            # If we can't get settings, return empty findings
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "This Mac's power settings could not be read, so nothing "
+                    "was checked."
+                ),
+            )
 
         # Extract key settings
         sleep_value = power_settings.get("sleep", 0)
@@ -43,9 +49,11 @@ class Module(ModuleBase):
                     title="Your Mac is set to never sleep",
                     description=(
                         "Your Mac is set to stay awake even when you are not using it.\n\n"
-                        "What to do: Open System Settings > Lock Screen and set 'Turn "
-                        "display off on battery when inactive' and 'Turn display off on "
-                        "power adapter when inactive' to about 10 minutes."
+                        "What to do: Open System Settings > Battery > Options (on a "
+                        "desktop Mac: Energy) and turn off 'Prevent automatic sleeping "
+                        "on power adapter when the display is off'. An app such as a "
+                        "video call, or the caffeinate tool, can also hold your Mac "
+                        "awake."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
@@ -178,9 +186,10 @@ class Module(ModuleBase):
                 ["pmset", "-g"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        except (subprocess.SubprocessError, OSError):
             return {}
 
         if result.returncode != 0:

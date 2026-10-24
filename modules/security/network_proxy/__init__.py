@@ -32,14 +32,18 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check both Wi-Fi and Ethernet interfaces
-        interfaces = ["Wi-Fi", "Ethernet"]
+        # Check every network service this Mac has (Wi-Fi, Ethernet, USB
+        # adapters, VPNs...); fall back to the two common names if the list
+        # cannot be read.
+        interfaces = self._network_services() or ["Wi-Fi", "Ethernet"]
+        checked = 0
 
         for interface in interfaces:
             proxy_config = self._get_proxy_config(interface)
             if proxy_config is None:
                 # Interface not available or command failed
                 continue
+            checked += 1
 
             # Check for any enabled proxies
             enabled_proxies = []
@@ -131,14 +135,24 @@ class Module(ModuleBase):
                     )
                 )
 
+        if checked == 0:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "This Mac's proxy settings could not be read, so no "
+                    "network connection was checked."
+                ),
+            )
+
         # If no issues found, add informational finding
         if not findings:
             findings.append(
                 Finding(
                     title="No proxies configured",
                     description=(
-                        "No proxy servers are configured on Wi-Fi or Ethernet interfaces. "
-                        "This is normal for home machines."
+                        f"No proxy servers are configured on any of the {checked} "
+                        "network connection(s) checked. This is normal for home machines."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -267,9 +281,25 @@ class Module(ModuleBase):
             # Interface might not exist or networksetup might fail
             return None
 
+    def _network_services(self) -> list[str]:
+        """Enabled network services from `networksetup -listallnetworkservices`
+        (a header line, then one name per line; a leading * means disabled)."""
+        try:
+            output = self._run_networksetup(["networksetup", "-listallnetworkservices"])
+        except Exception:
+            return []
+        services = []
+        for line in output.splitlines()[1:]:
+            name = line.strip()
+            if name and not name.startswith("*"):
+                services.append(name)
+        return services
+
     def _run_networksetup(self, cmd: list) -> str:
         """Run a networksetup command and return output."""
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL
+        )
         return result.stdout
 
     def _extract_server(self, output: str) -> str | None:

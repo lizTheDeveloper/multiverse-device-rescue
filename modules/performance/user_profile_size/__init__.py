@@ -1,5 +1,6 @@
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from rescue.models import (
@@ -19,6 +20,13 @@ from rescue.fsbounds import is_dir_nofollow
 # Thresholds
 USER_DIR_WARNING_THRESHOLD = 50 * 1024**3  # 50 GB
 LIBRARY_WARNING_THRESHOLD = 10 * 1024**3  # 10 GB
+
+# `du` on a big home folder can take minutes, but a scan gives each check 60 s.
+# Each call gets a limit and the whole check a total budget well inside that
+# (subprocess.run kills du when its timeout passes); whatever is not
+# measured in time is reported as not measured, never as 0.
+DU_TIMEOUT_SECONDS = 20
+TOTAL_BUDGET_SECONDS = 40
 
 # System directories to skip
 SKIP_DIRS = {"Shared", "Guest"}
@@ -47,11 +55,16 @@ class Module(ModuleBase):
     # Traversal roots, as attributes so a test can point them at a fixture tree
     # instead of the real filesystem. Overriding these is the only supported way
     # to exercise check() off a real macOS box.
+    emits_codes = ["performance.user_profile_size.couldnt_check"]
+
     users_root = Path("/Users")
     home_root: Path | None = None  # None => Path.home()
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._size_cache: dict[str, int | None] = {}
+        self._deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+        not_measured: list[str] = []
 
         # Get all user directories
         users_dir = Path(self.users_root)
@@ -68,6 +81,9 @@ class Module(ModuleBase):
             try:
                 size_bytes = self._get_directory_size(user_dir)
                 user_name = user_dir.name
+                if size_bytes is None:
+                    not_measured.append(f"/Users/{user_name}")
+                    continue
                 all_users_sizes.append((user_name, size_bytes))
 
                 if size_bytes > USER_DIR_WARNING_THRESHOLD:
@@ -83,9 +99,14 @@ class Module(ModuleBase):
         library_bloat = False
 
         try:
-            library_size = self._get_directory_size(library_path)
-            if library_size > LIBRARY_WARNING_THRESHOLD:
-                library_bloat = True
+            if library_path.exists():
+                measured = self._get_directory_size(library_path)
+                if measured is None:
+                    not_measured.append("Library")
+                else:
+                    library_size = measured
+                    if library_size > LIBRARY_WARNING_THRESHOLD:
+                        library_bloat = True
         except Exception:
             pass
 
@@ -162,7 +183,8 @@ class Module(ModuleBase):
 
         # Create breakdown for current user's subdirectories
         current_user_name = os.getenv("USER", "unknown")
-        subdir_sizes = self._get_current_user_breakdown(current_user)
+        subdir_sizes, subdir_missed = self._get_current_user_breakdown(current_user)
+        not_measured.extend(n for n in subdir_missed if n not in not_measured)
 
         if subdir_sizes:
             subdir_details = "\n".join(
@@ -186,6 +208,33 @@ class Module(ModuleBase):
                     },
                 )
             )
+
+        if not_measured:
+            findings.append(
+                Finding(
+                    title="Some folder sizes could not be measured",
+                    description=(
+                        "These folders were too big or too slow to measure in "
+                        "the time allowed, so they are left out of the sizes "
+                        "above rather than shown as empty: "
+                        + ", ".join(sorted(set(not_measured)))
+                        + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.user_profile_size.couldnt_check",
+                    data={"type": "couldnt_check", "folders": sorted(set(not_measured))},
+                )
+            )
+            if not all_users_sizes and not subdir_sizes and not library_size:
+                return CheckResult(
+                    module_name=self.name,
+                    supported=False,
+                    unsupported_reason=(
+                        "The folder sizes could not be measured (the disk "
+                        "usage command failed or ran out of time)."
+                    ),
+                )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -281,42 +330,61 @@ class Module(ModuleBase):
             pass
         return sorted(user_dirs)
 
-    def _get_directory_size(self, path: Path) -> int:
-        """Get directory size in bytes using du -sk (top-level only)."""
-        if not path.exists():
-            return 0
+    def _get_directory_size(self, path: Path) -> int | None:
+        """Size in bytes using du -sk, or None when it could not be measured.
 
+        Results are cached for the run so a folder is measured once even when
+        it is part of a bigger folder that is also reported.
+        """
+        key = str(path)
+        cache = self.__dict__.setdefault("_size_cache", {})
+        if key in cache:
+            return cache[key]
+        cache[key] = self._du(path)
+        return cache[key]
+
+    def _du(self, path: Path) -> int | None:
+        remaining = getattr(self, "_deadline", None)
+        timeout = DU_TIMEOUT_SECONDS
+        if remaining is not None:
+            timeout = min(timeout, remaining - time.monotonic())
+            if timeout <= 1:
+                return None
         try:
             result = subprocess.run(
                 ["du", "-sk", str(path)],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            # du exits 1 when it could not read some subfolders but still
+            # prints the total of what it could read.
+            if result.stdout.strip():
                 # du outputs size in 1024-byte blocks
-                size_blocks = int(result.stdout.split()[0])
-                return size_blocks * 1024
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+                return int(result.stdout.split()[0]) * 1024
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
+        return None
 
-        return 0
-
-    def _get_current_user_breakdown(self, current_user: Path) -> dict[str, int]:
-        """Get size breakdown of current user's major subdirectories."""
+    def _get_current_user_breakdown(self, current_user: Path):
+        """Sizes of the current user's major folders, and the names not measured."""
         breakdown = {}
+        missed: list[str] = []
 
-        for subdir in SUBDIRS_TO_CHECK:
+        for subdir in sorted(SUBDIRS_TO_CHECK):
             subdir_path = current_user / subdir
             if subdir_path.exists():
                 try:
                     size = self._get_directory_size(subdir_path)
-                    if size > 0:
-                        breakdown[subdir] = size
                 except Exception:
-                    continue
+                    size = None
+                if size is None:
+                    missed.append(subdir)
+                elif size > 0:
+                    breakdown[subdir] = size
 
-        return breakdown
+        return breakdown, missed
 
 
 def _fmt_bytes(n: int) -> str:

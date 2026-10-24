@@ -379,3 +379,73 @@ def test_venv_inside_an_unknown_hidden_folder_is_a_warning():
     # it one. (Folder names are attacker-chosen; maker lines give context.)
     mod = _get_module()
     assert mod._hidden_kind("/Users/me/.hermes/hermes-agent/venv/bin/python", []) == "unusual"
+
+
+# --- items with nothing to run: say why, not just "missing file" --------------
+
+
+def _check_files(tmp_path):
+    """Run check() over whatever raw files are already in tmp_path."""
+    mod = _get_module()
+    real_scan = mod._scan_launchd_dir
+
+    def scan(directory):
+        if directory == Path.home() / "Library" / "LaunchAgents":
+            return real_scan(tmp_path)
+        return []
+
+    with patch.object(mod, "_scan_launchd_dir", side_effect=scan):
+        return mod.check(_make_profile())
+
+
+def test_emptied_updater_plist_is_not_a_missing_file(tmp_path):
+    # Real: Dropbox/Google updaters leave a 181-byte plist whose dict is empty.
+    (tmp_path / "com.example.updater.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n<dict/>\n</plist>\n'
+    )
+    result = _check_files(tmp_path)
+    item = _by_check(result, "non_apple_info")[0]
+    assert "missing file" not in item.title
+    assert item.data["reason"] == "no_program"
+    assert "nothing" in item.description.lower()
+
+
+def test_malformed_plist_is_reported_as_unreadable(tmp_path):
+    # Real: an unescaped "&&" inside <string> is invalid XML; macOS will not load it.
+    (tmp_path / "com.example.broken.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+        "<key>Label</key><string>com.example.broken</string>"
+        "<key>ProgramArguments</key><array><string>/bin/zsh</string><string>-c</string>"
+        "<string>rm -rf /x && npm i -g y</string></array></dict></plist>\n"
+    )
+    result = _check_files(tmp_path)
+    item = _by_check(result, "non_apple_info")[0]
+    assert item.data["reason"] == "unreadable"
+    assert "missing file" not in item.title
+    assert "could not be read" in item.title.lower() or "can't be read" in item.title.lower()
+
+
+def test_dangling_symlink_is_reported_as_a_broken_link(tmp_path):
+    # Real: /Library/LaunchDaemons/com.oracle.java.Helper-Tool.plist -> a deleted plug-in.
+    (tmp_path / "com.example.java.plist").symlink_to(tmp_path / "gone" / "x.plist")
+    result = _check_files(tmp_path)
+    item = _by_check(result, "non_apple_info")[0]
+    assert item.data["reason"] == "dangling_symlink"
+    assert "missing file" not in item.title
+
+
+def test_mainstream_ai_tool_folders_are_developer_tool_folders(tmp_path):
+    _, result = _check(
+        tmp_path,
+        {
+            "com.example.claude-updater": {
+                "Label": "com.example.claude-updater",
+                "ProgramArguments": ["/Users/me/.claude/local/claude", "update"],
+            }
+        },
+    )
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)
+    assert _by_check(result, "developer_tool_path")

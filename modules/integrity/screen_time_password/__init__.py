@@ -23,6 +23,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "5s"
 
+    emits_codes = ["integrity.screen_time_password.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         """Check Screen Time passcode and parental controls configuration.
 
@@ -39,7 +41,9 @@ class Module(ModuleBase):
             "com.apple.ScreenTimeAgent", "ScreenTimeEnabled"
         )
 
-        if screen_time_enabled == "1":
+        if screen_time_enabled is None:
+            findings.append(self._couldnt_check_finding())
+        elif screen_time_enabled == "1":
             findings.append(
                 Finding(
                     title="Screen Time is enabled",
@@ -55,7 +59,9 @@ class Module(ModuleBase):
 
             # Check if Screen Time passcode is set (critical for enforcing limits)
             passcode_set = self._check_screen_time_passcode()
-            if not passcode_set:
+            if passcode_set is None:
+                findings.append(self._couldnt_check_finding())
+            elif not passcode_set:
                 findings.append(
                     Finding(
                         title="Screen Time is on, but there is no passcode to protect it",
@@ -141,6 +147,23 @@ class Module(ModuleBase):
                     )
 
         return CheckResult(module_name=self.name, findings=findings)
+
+    def _couldnt_check_finding(self) -> Finding:
+        return Finding(
+            title="Couldn't check whether Screen Time is on",
+            description=(
+                "This Mac does not keep the Screen Time on/off setting or the "
+                "passcode status in a place this check can read, so neither "
+                "was checked. That is not the same as Screen Time being off or "
+                "unprotected.\n\n"
+                "What to do: Open System Settings > Screen Time to see whether "
+                "it is on and whether 'Lock Screen Time Settings' is set."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="integrity.screen_time_password.couldnt_check",
+            data={"check": "couldnt_check"},
+        )
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         """Provide informational guidance on Screen Time passcode and parental controls.
@@ -241,7 +264,7 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _read_defaults(self, domain: str, key: str) -> str:
+    def _read_defaults(self, domain: str, key: str) -> str | None:
         """Read a macOS defaults value.
 
         Args:
@@ -249,37 +272,32 @@ class Module(ModuleBase):
             key: The preference key to read
 
         Returns:
-            The value as a string, or empty string if not found or error occurs
+            The value as a string, or None if it could not be read
         """
         try:
             result = subprocess.run(
                 ["defaults", "read", domain, key],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
-            return ""
-        except OSError:
-            return ""
+            return None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
-    def _check_screen_time_passcode(self) -> bool:
+    def _check_screen_time_passcode(self) -> bool | None:
         """Check if Screen Time passcode is set.
 
         Returns:
-            True if passcode is set, False otherwise
+            True if passcode is set, False if it says not set, None if unreadable
         """
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.ScreenTimeAgent", "ScreenTimePasscodeSet"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip() == "1"
-            return False
-        except OSError:
-            return False
+        value = self._read_defaults("com.apple.ScreenTimeAgent", "ScreenTimePasscodeSet")
+        if value is None:
+            return None
+        return value == "1"
 
     def _get_content_restrictions(self) -> str:
         """Get content restrictions summary.
@@ -292,12 +310,14 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.applicationaccess"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0 and result.stdout.strip():
                 # Just return that restrictions are configured
                 return "Content restrictions are active"
             return ""
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ""
 
     def _admin_members(self) -> set[str]:
@@ -307,8 +327,10 @@ class Module(ModuleBase):
                 ["dscl", ".", "-read", "/Groups/admin", "GroupMembership"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return set()
         if result.returncode != 0:
             return set()
@@ -328,8 +350,10 @@ class Module(ModuleBase):
                  "IsHidden", "NFSHomeDirectory"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
         if result.returncode != 0:
             return False
@@ -371,12 +395,14 @@ class Module(ModuleBase):
                 ["dscl", ".", "-list", "/Users"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return []
 
             users = result.stdout.strip().split("\n")
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return []
 
         admins = self._admin_members()
@@ -394,7 +420,7 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                 )
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 continue
             managed = result.returncode == 0 and bool(result.stdout.strip())
             if managed:

@@ -291,3 +291,73 @@ def test_fix_does_not_tell_users_to_delete_unrecognised_entries(mod):
     fix = mod.fix(check, Mode.AUTO)
     action = next(a for a in fix.actions if a.data.get("check") == "new_persistence")
     assert "Identify first" in action.description
+
+
+# Real `netstat -an` output from macOS 26 (addresses are all local/wildcard).
+_NETSTAT_MAC = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  10.202.0.2.58018       17.253.4.223.443       ESTABLISHED
+tcp46      0      0  *.8765                 *.*                    LISTEN
+tcp4       0      0  127.0.0.1.9330         *.*                    LISTEN
+tcp6       0      0  *.62628                *.*                    LISTEN
+tcp4       0      0  *.62628                *.*                    LISTEN
+tcp46      0      0  *.52703                *.*                    LISTEN
+Active Internet connections (including servers)
+Active UNIX domain sockets
+Address          Type   Recv-Q Send-Q            Inode             Conn             Refs          Nextref Addr
+98b6268d29d9761f stream      0      0 e75961ebd3b527d2                0                0                0 /private/tmp/com.apple.launchd.4ArVH3dBaF/Listeners
+"""
+
+
+def _run_ports(netstat, lsof=""):
+    def run(args, **kw):
+        if args[0] == "netstat":
+            return _Result(ok=True, stdout=netstat)
+        if args[0] == "lsof":
+            return _Result(ok=bool(lsof), stdout=lsof)
+        return _Result(ok=False)
+    return run
+
+
+_LSOF = (
+    "COMMAND     PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+    "rapportd    620 me    4u  IPv4 0x1      0t0  TCP *:62628 (LISTEN)\n"
+    "node        100 me   10u  IPv6 0x2      0t0  TCP *:8765 (LISTEN)\n"
+)
+
+
+def test_listening_ports_ignore_unix_sockets_and_key_high_ports_by_program(mod):
+    with patch.object(_module_object(mod), "run", side_effect=_run_ports(_NETSTAT_MAC, _LSOF)):
+        ports = mod._capture_listening_ports(_make_profile())
+    assert not any("Listeners" in p or "launchd" in p for p in ports)
+    assert "*.8765" in ports
+    assert "*.(high port) rapportd" in ports
+    assert "*.62628" not in ports
+    # the one with no visible program keeps its raw port
+    assert "*.52703" in ports
+
+
+def test_new_program_on_a_high_port_is_reported_next_to_an_existing_one(mod):
+    before = "tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.52703 *.* LISTEN\n"
+    after = before + "tcp4 0 0 *.55555 *.* LISTEN\n"
+    lsof_before = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nrapportd 6 me 4u IPv4 0x1 0t0 TCP *:52703 (LISTEN)\n"
+    lsof_after = lsof_before + "backdoor 7 me 4u IPv4 0x2 0t0 TCP *:55555 (LISTEN)\n"
+    _check(mod, _run_ports(before, lsof_before))
+    result = _check(mod, _run_ports(after, lsof_after))
+    finding = _finding(result, "new_listening_port")
+    assert finding is not None and finding.severity == Severity.WARNING
+    assert "*.(high port) backdoor" in finding.data["added"]
+
+
+def test_unattributed_new_high_port_is_info_not_warning(mod):
+    _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\n"))
+    result = _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.61111 *.* LISTEN\n"))
+    assert _finding(result, "new_listening_port") is None
+    info = _finding(result, "new_listening_port_unattributed")
+    assert info is not None and info.severity == Severity.INFO
+
+
+def test_localhost_listener_is_not_a_new_port_finding(mod):
+    _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\n"))
+    result = _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\ntcp4 0 0 127.0.0.1.3000 *.* LISTEN\n"))
+    assert _finding(result, "new_listening_port") is None

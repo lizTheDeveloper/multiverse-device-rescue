@@ -395,3 +395,26 @@ def test_font_issues_all_three_warnings():
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
     # Should have 3 warnings: excessive count, large folder, duplicates
     assert len(warnings) >= 3
+
+
+def test_symlink_to_the_system_font_is_not_a_duplicate(tmp_path):
+    # Real: /Library/Fonts/Arial Unicode.ttf -> /System/Library/Fonts/Supplemental/Arial Unicode.ttf
+    mod = _get_module()
+    system = tmp_path / "System" / "Fonts"
+    system.mkdir(parents=True)
+    (system / "Arial Unicode.ttf").write_bytes(b"x")
+    library = tmp_path / "Library" / "Fonts"
+    library.mkdir(parents=True)
+    (library / "Arial Unicode.ttf").symlink_to(system / "Arial Unicode.ttf")
+    locations = {str(library): 0, str(system): 1}
+    assert mod._find_duplicate_fonts(locations) == {}
+
+
+def test_a_second_real_copy_is_still_a_duplicate(tmp_path):
+    mod = _get_module()
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        (d / "Arial.ttf").write_bytes(b"x")
+    assert set(mod._find_duplicate_fonts({str(a): 1, str(b): 1})) == {"Arial.ttf"}

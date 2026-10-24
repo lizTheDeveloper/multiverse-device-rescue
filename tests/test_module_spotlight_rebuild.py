@@ -44,14 +44,14 @@ def _fake_run_healthy():
 
         if "mdutil" in cmd_str and "-s /" in cmd_str:
             return _make_subprocess_result(
-                "/: Indexing enabled. (Spotlight is running)\n"
+                "/:\n\tIndexing enabled. \n"
             )
         elif "ps" in cmd_str and "-eo" in cmd_str:
             return _make_subprocess_result(
-                "PID %CPU COMMAND\n"
+                "  PID  %CPU COMM\n"
                 "1 0.0 kernel_task\n"
-                "123 2.5 mds\n"
-                "124 1.0 mds_stores\n"
+                "123 2.5 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds\n"
+                "124 1.0 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores\n"
             )
         return _make_subprocess_result()
     return fake_run
@@ -67,14 +67,14 @@ def _fake_run_stuck_indexing():
 
         if "mdutil" in cmd_str and "-s /" in cmd_str:
             return _make_subprocess_result(
-                "/: Indexing enabled. (Spotlight is waiting for network to stabilize)\n"
+                "/:\n\tIndexing enabled. \n"
             )
         elif "ps" in cmd_str and "-eo" in cmd_str:
             return _make_subprocess_result(
-                "PID %CPU COMMAND\n"
+                "  PID  %CPU COMM\n"
                 "1 0.0 kernel_task\n"
-                "123 2.5 mds\n"
-                "124 1.0 mds_stores\n"
+                "123 2.5 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds\n"
+                "124 1.0 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores\n"
             )
         return _make_subprocess_result()
     return fake_run
@@ -90,14 +90,14 @@ def _fake_run_high_cpu_mds():
 
         if "mdutil" in cmd_str and "-s /" in cmd_str:
             return _make_subprocess_result(
-                "/: Indexing enabled. (Spotlight is running)\n"
+                "/:\n\tIndexing enabled. \n"
             )
         elif "ps" in cmd_str and "-eo" in cmd_str:
             return _make_subprocess_result(
-                "PID %CPU COMMAND\n"
+                "  PID  %CPU COMM\n"
                 "1 0.0 kernel_task\n"
-                "123 65.5 mds\n"
-                "124 15.0 mds_stores\n"
+                "123 65.5 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds\n"
+                "124 15.0 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores\n"
             )
         return _make_subprocess_result()
     return fake_run
@@ -113,14 +113,14 @@ def _fake_run_large_index():
 
         if "mdutil" in cmd_str and "-s /" in cmd_str:
             return _make_subprocess_result(
-                "/: Indexing enabled. (Spotlight is running)\n"
+                "/:\n\tIndexing enabled. \n"
             )
         elif "ps" in cmd_str and "-eo" in cmd_str:
             return _make_subprocess_result(
-                "PID %CPU COMMAND\n"
+                "  PID  %CPU COMM\n"
                 "1 0.0 kernel_task\n"
-                "123 2.5 mds\n"
-                "124 1.0 mds_stores\n"
+                "123 2.5 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds\n"
+                "124 1.0 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores\n"
             )
         return _make_subprocess_result()
     return fake_run
@@ -146,20 +146,38 @@ def test_spotlight_rebuild_healthy():
     assert not any(f.severity == Severity.WARNING for f in result.findings)
 
 
-def test_spotlight_rebuild_stuck_indexing():
+def test_spotlight_rebuild_never_claims_stuck_indexing():
+    # `mdutil -s /` only says enabled or disabled; there is nothing to call "stuck".
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_stuck_indexing()):
         with patch("pathlib.Path.home") as mock_home:
             mock_home.return_value = Path("/Users/testuser")
             with patch("pathlib.Path.exists", return_value=False):
                 result = mod.check(_make_profile())
-    # Should have WARNING about stuck indexing
-    assert result.has_issues
-    assert any(
-        f.severity == Severity.WARNING
-        and f.data.get("issue_type") == "stuck_indexing"
-        for f in result.findings
-    )
+    assert not any(f.data.get("issue_type") == "stuck_indexing" for f in result.findings)
+    status = [f for f in result.findings if f.title == "Spotlight indexing status"]
+    assert status and "unknown" not in status[0].description
+
+
+def test_spotlight_rebuild_indexing_off_and_unreadable():
+    mod = _get_module()
+
+    def make(stdout, rc=0):
+        def fake_run(cmd, **kwargs):
+            cmd_str = " ".join(cmd)
+            if "mdutil" in cmd_str:
+                return _make_subprocess_result(stdout, returncode=rc)
+            return _make_subprocess_result("  PID  %CPU COMM\n")
+        return fake_run
+
+    with patch("pathlib.Path.exists", return_value=False):
+        with patch("subprocess.run", side_effect=make("/:\n\tIndexing disabled.\n")):
+            off = mod.check(_make_profile())
+        with patch("subprocess.run", side_effect=make("", rc=1)):
+            unknown = mod.check(_make_profile())
+    assert any(f.data.get("issue_type") == "indexing_off" for f in off.findings)
+    assert any(f.data.get("check") == "couldnt_check" for f in unknown.findings)
+    assert not any(f.title == "Spotlight indexing status" for f in unknown.findings)
 
 
 def test_spotlight_rebuild_high_cpu_mds():
@@ -189,7 +207,7 @@ def test_spotlight_rebuild_large_index():
         with patch("pathlib.Path.home") as mock_home:
             mock_home.return_value = Path("/Users/testuser")
             # Mock the index size check
-            def mock_walk(path):
+            def mock_walk(path, **kwargs):
                 # Return one "file" that's 6GB
                 return [
                     ("/Users/testuser/.Spotlight-V100", [], ["store.db"]),

@@ -185,3 +185,64 @@ def test_emitted_codes_are_declared():
     assert all(
         c.startswith("security.ai_worm_lateral.") for c in declared
     )
+
+
+def test_fix_does_not_delete_a_stolen_credential_file_the_finding_says_to_keep(tmp_path):
+    # The finding says "Don't delete the file yet; it shows what was taken", so
+    # fix() must not delete it either.
+    from rescue.models import ActionKind, CheckResult, Finding
+
+    mod = _get_module()
+    stolen = tmp_path / "token"
+    stolen.write_text("not a real secret")
+    check = CheckResult(
+        module_name="ai_worm_lateral",
+        findings=[
+            Finding(
+                title="Stolen credential file",
+                description="Don't delete the file yet; it shows what was taken.",
+                severity=Severity.CRITICAL,
+                category="security",
+                data={
+                    "check": "credential_harvesting",
+                    "confidence": "high",
+                    "path": str(stolen),
+                    "threat": "miasma",
+                },
+            ),
+        ],
+    )
+
+    fix = mod.fix(check, Mode.MANUAL)
+
+    assert stolen.exists()
+    assert all(a.kind != ActionKind.MUTATION and not a.executed for a in fix.actions)
+    text = " ".join(a.description for a in fix.actions).lower()
+    assert "keep" in text and ("revok" in text or "rotat" in text)
+
+
+def test_fix_still_removes_a_confirmed_malicious_package_file(tmp_path):
+    from rescue.models import CheckResult, Finding
+
+    mod = _get_module()
+    artifact = tmp_path / "setup_bun.js"
+    artifact.write_text("// not real")
+    check = CheckResult(
+        module_name="ai_worm_lateral",
+        findings=[
+            Finding(
+                title="Malicious code",
+                description="x",
+                severity=Severity.CRITICAL,
+                category="security",
+                data={
+                    "check": "supply_chain_artifact",
+                    "confidence": "high",
+                    "path": str(artifact),
+                    "threat": "shai-hulud",
+                },
+            ),
+        ],
+    )
+    mod.fix(check, Mode.MANUAL)
+    assert not artifact.exists()

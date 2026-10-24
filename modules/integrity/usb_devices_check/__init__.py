@@ -345,115 +345,114 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _run_system_profiler(self) -> str:
-        """Run system_profiler SPUSBDataType and return output."""
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPUSBDataType"],
-                capture_output=True,
-                text=True,
-            )
-            return result.stdout
-        except (OSError, subprocess.SubprocessError):
-            return ""
+        """USB report from system_profiler, or "" when it could not be read.
+
+        macOS 26 prints nothing for ``SPUSBDataType`` even with devices
+        attached; ``SPUSBHostDataType`` lists them. Older macOS only has the
+        former, so both are tried.
+        """
+        for data_type in ("SPUSBHostDataType", "SPUSBDataType"):
+            try:
+                result = subprocess.run(
+                    ["system_profiler", data_type],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+        return ""
+
+
+_FIELD_HEADER = re.compile(r"^(.+?):\s*$")
+_FIELD_VALUE = re.compile(r"^([^:]+?):\s+(.+)$")
 
 
 def _parse_usb_devices(output: str) -> list[dict]:
-    """Parse system_profiler SPUSBDataType output to extract USB device info."""
-    devices = []
+    """Parse system_profiler's USB report (SPUSBHostDataType or the older
+    SPUSBDataType) into devices.
 
-    # Split by lines
-    lines = output.split("\n")
-
-    current_device: Optional[dict] = None
-
-    for line in lines:
+    Both print a tree: a line ending in ":" is a bus or a device, indented
+    under its parent, followed by its ``Key: value`` lines. A device is a
+    header with a USB Product ID; buses ("USB 3.1 Bus:") are not devices.
+    """
+    nodes: list[dict] = []
+    stack: list[dict] = []
+    for line in output.splitlines():
         if not line.strip():
             continue
-
-        # Determine indent level (2 spaces per level)
         indent = len(line) - len(line.lstrip())
-        indent_level = indent // 2
+        text = line.strip()
+        header = _FIELD_HEADER.match(text)
+        if header:
+            node = {"name": header.group(1), "indent": indent, "fields": {}, "parent": None}
+            while stack and stack[-1]["indent"] >= indent:
+                stack.pop()
+            if stack:
+                node["parent"] = stack[-1]
+            stack.append(node)
+            nodes.append(node)
+            continue
+        value = _FIELD_VALUE.match(text)
+        if value and stack:
+            stack[-1]["fields"][value.group(1).strip()] = value.group(2).strip()
 
-        # Check for product names (main device indicator)
-        if "Product:" in line:
-            # Extract product name
-            product = line.split("Product:", 1)[1].strip()
+    def is_device(node: dict) -> bool:
+        fields = node["fields"]
+        # Buses never carry a USB Product ID, so the field alone tells them
+        # apart; the name is supplied by the device and proves nothing.
+        return "USB Product ID" in fields or "Product ID" in fields
 
-            # Save previous device
-            if current_device is not None:
-                devices.append(current_device)
+    device_nodes = [n for n in nodes if is_device(n)]
+    devices: list[dict] = []
+    by_node: dict[int, dict] = {}
+    for node in device_nodes:
+        fields = node["fields"]
+        location = ""
+        match = re.search(r"0x[0-9a-f]+", fields.get("Location ID", ""), re.IGNORECASE)
+        if match:
+            location = match.group(0)
+        power = 0
+        if "Current Required (mA)" in fields:
+            try:
+                power = int(fields["Current Required (mA)"])
+            except ValueError:
+                power = 0
+        else:
+            allocated = re.search(r"\((\d+)\s*mA\)", fields.get("Power Allocated", ""))
+            if allocated:
+                power = int(allocated.group(1))
+        available = 0
+        try:
+            available = int(fields.get("Current Available (mA)", "0"))
+        except ValueError:
+            available = 0
+        name = node["name"]
+        lowered_values = " ".join(fields.values()).lower()
+        device = {
+            "product": name,
+            "speed": fields.get("Link Speed") or fields.get("Speed", ""),
+            "location": location,
+            "power_required": power,
+            "power_available": available,
+            "manufacturer": fields.get("Manufacturer", ""),
+            "error_state": "(Error)" in name or "not recognized" in lowered_values,
+            "is_hub": "hub" in name.lower(),
+            "parent_location": None,
+        }
+        devices.append(device)
+        by_node[id(node)] = device
 
-            # Start new device
-            current_device = {
-                "product": product,
-                "speed": "",
-                "location": "",
-                "power_required": 0,
-                "power_available": 0,
-                "manufacturer": "",
-                "error_state": False,
-                "is_hub": False,
-                "parent_location": None,
-                "indent_level": indent_level,
-            }
-
-        elif current_device is not None:
-            # Extract various fields for current device
-            if "Manufacturer:" in line:
-                current_device["manufacturer"] = line.split("Manufacturer:", 1)[
-                    1
-                ].strip()
-
-            elif "Speed:" in line:
-                speed_info = line.split("Speed:", 1)[1].strip()
-                current_device["speed"] = speed_info
-
-            elif "Location ID:" in line:
-                location = line.split("Location ID:", 1)[1].strip()
-                # Extract just the hex number part
-                location_match = re.search(r"0x[0-9a-f]+", location, re.IGNORECASE)
-                if location_match:
-                    current_device["location"] = location_match.group(0)
-
-            elif "Current Required (mA):" in line:
-                try:
-                    power_str = line.split("Current Required (mA):", 1)[1].strip()
-                    current_device["power_required"] = int(power_str)
-                except ValueError:
-                    pass
-
-            elif "Current Available (mA):" in line:
-                try:
-                    power_str = line.split("Current Available (mA):", 1)[1].strip()
-                    current_device["power_available"] = int(power_str)
-                except ValueError:
-                    pass
-
-        # Check for hub designation (can be in Product line or elsewhere)
-        if "Hub" in line and current_device:
-            current_device["is_hub"] = True
-
-        # Check for error states
-        if current_device and ("(Error)" in line or "not recognized" in line.lower()):
-            current_device["error_state"] = True
-
-    # Add last device
-    if current_device:
-        devices.append(current_device)
-
-    # Post-process to set parent_location based on indent levels
-    for i, device in enumerate(devices):
-        if device["indent_level"] > 0:
-            # Find the most recent device with lower indent level that's a hub
-            for j in range(i - 1, -1, -1):
-                if devices[j]["indent_level"] < device["indent_level"]:
-                    if devices[j]["is_hub"]:
-                        device["parent_location"] = devices[j].get("location")
-                    break
-
-    # Remove indent_level from final devices
-    for device in devices:
-        device.pop("indent_level", None)
+    # A device's parent hub is its nearest enclosing device, if that is a hub.
+    for node in device_nodes:
+        parent = node["parent"]
+        while parent is not None and id(parent) not in by_node:
+            parent = parent["parent"]
+        if parent is not None and by_node[id(parent)]["is_hub"]:
+            by_node[id(node)]["parent_location"] = by_node[id(parent)]["location"]
 
     return devices
 

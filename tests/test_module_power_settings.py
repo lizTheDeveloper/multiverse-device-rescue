@@ -308,3 +308,30 @@ def test_power_settings_fix_multiple_issues():
     # Should have multiple warnings and actions
     assert any(f.severity == Severity.WARNING for f in check.findings)
     assert fix.all_succeeded
+
+
+def test_never_sleep_advice_is_about_system_sleep_not_the_display():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_never_sleeps()):
+        result = mod.check(_make_profile())
+    finding = next(f for f in result.findings if f.data.get("issue") == "never_sleeps")
+    text = finding.description
+    assert "Lock Screen" not in text
+    assert "Battery" in text or "Energy" in text
+    assert "automatic sleeping" in text
+
+
+def test_unreadable_pmset_is_unsupported_not_clean():
+    mod = _get_module()
+
+    def fail(cmd, **kwargs):
+        m = MagicMock()
+        m.stdout = ""
+        m.stderr = "error"
+        m.returncode = 1
+        return m
+
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason

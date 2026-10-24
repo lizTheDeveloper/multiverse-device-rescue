@@ -98,7 +98,79 @@ def test_linux_gateway_parsing():
     assert gateways[0].interface == "wlan0"
 
 
-def test_darwin_gateway_parsing():
+# Real `netstat -rn -f inet` output from a Mac with a VPN: the VPN owns the
+# first default route (no IP gateway, "link#28"); the router is the second.
+DARWIN_NETSTAT_VPN = (
+    "Routing tables\n\n"
+    "Internet:\n"
+    "Destination        Gateway            Flags               Netif Expire\n"
+    "default            link#28            UCSg                utun8       \n"
+    "default            192.168.0.1        UGScIg                en0       \n"
+    "3.41.202.147       link#28            UHWIig              utun8       \n"
+    "10.202.0.2         10.202.0.2         UH                  utun8       \n"
+)
+
+
+def test_darwin_gateway_parsing_sees_router_behind_a_vpn_default_route():
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["netstat", "-rn"]:
+            return MagicMock(stdout=DARWIN_NETSTAT_VPN, returncode=0)
+        # `route -n get default` on that Mac names only the VPN interface.
+        return MagicMock(
+            stdout="   route to: default\ndestination: default\n       mask: default\n  interface: utun8\n",
+            returncode=0,
+        )
+
+    with patch("subprocess.run", side_effect=fake_run):
+        gateways = NEIGHBORS.read_gateways("darwin")
+
+    assert [(g.ip, g.interface) for g in gateways] == [("192.168.0.1", "en0")]
+
+
+# Real shape: Ethernet is the main default (unscoped), Wi-Fi's default is scoped (I).
+DARWIN_NETSTAT_TWO_NETWORKS = (
+    "Routing tables\n\nInternet:\n"
+    "Destination        Gateway            Flags               Netif Expire\n"
+    "default            10.0.0.1           UGScg                 en5       \n"
+    "default            192.168.1.1        UGScIg                en0       \n"
+)
+
+
+def _no_gateway_route_then(netstat_text):
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["netstat", "-rn"]:
+            return MagicMock(stdout=netstat_text, returncode=0)
+        return MagicMock(stdout="   route to: default\n  interface: utun8\n", returncode=0)
+    return fake_run
+
+
+def test_wifi_plus_ethernet_gives_one_gateway():
+    with patch("subprocess.run", side_effect=_no_gateway_route_then(DARWIN_NETSTAT_TWO_NETWORKS)):
+        gateways = NEIGHBORS.read_gateways("darwin")
+    assert [(g.ip, g.interface) for g in gateways] == [("10.0.0.1", "en5")]
+
+
+def test_route_get_default_is_used_first_and_netstat_not_consulted():
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd[0])
+        return MagicMock(stdout="   route to: default\n  gateway: 10.0.0.1\n  interface: en5\n", returncode=0)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        gateways = NEIGHBORS.read_gateways("darwin")
+    assert [g.ip for g in gateways] == ["10.0.0.1"]
+    assert "netstat" not in calls
+
+
+def test_two_scoped_defaults_behind_a_vpn_still_give_one_gateway():
+    text = DARWIN_NETSTAT_VPN + "default            172.20.10.1        UGScIg                en6       \n"
+    with patch("subprocess.run", side_effect=_no_gateway_route_then(text)):
+        gateways = NEIGHBORS.read_gateways("darwin")
+    assert [g.ip for g in gateways] == ["192.168.0.1"]
+
+
+def test_darwin_gateway_parsing_plain_router():
     output = "   route to: default\n  gateway: 192.168.1.1\ninterface: en0\n"
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(stdout=output, returncode=0)

@@ -96,7 +96,8 @@ def _fake_run_no_destination():
         elif "tmutil" in cmd_str and "latestbackup" in cmd_str:
             return _make_subprocess_result(stdout="", returncode=1)
         elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
+            # Real macOS 26 output when Time Machine was never set up (exit 0)
+            return _make_subprocess_result(stdout="tmutil: No destinations configured.\n")
         return _make_subprocess_result()
     return fake_run
 
@@ -311,3 +312,39 @@ def test_backup_status_parse_destination_info():
     assert result["connected"] is True
     assert result["bytes_available"] == 1000000000
     assert result["bytes_total"] == 5000000000
+
+
+def test_never_set_up_time_machine_says_so_instead_of_couldnt_check():
+    # Real: on a Mac where Time Machine was never set up the AutoBackup key does
+    # not exist (defaults exits 1) and tmutil says "No destinations configured."
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "AutoBackup" in cmd_str:
+            return _make_subprocess_result(stderr="does not exist", returncode=1)
+        if "destinationinfo" in cmd_str:
+            return _make_subprocess_result(stdout="tmutil: No destinations configured.\n")
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    checks = [f.data.get("check") for f in result.findings]
+    assert "no_destination" in checks
+    assert "timemachine_status_unknown" not in checks
+
+
+def test_failed_destination_lookup_is_not_reported_as_no_drive():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        if "AutoBackup" in cmd_str:
+            return _make_subprocess_result(stdout="1\n")
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    checks = [f.data.get("check") for f in result.findings]
+    assert "no_destination" not in checks
+    assert "destination_unknown" in checks

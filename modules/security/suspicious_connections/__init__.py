@@ -438,6 +438,31 @@ class Module(ModuleBase):
                     )
                 )
 
+        if snap["limits"]:
+            findings.append(
+                Finding(
+                    title="This check could only see part of the connections",
+                    description=(
+                        "This check could not see everything that is connected to "
+                        "this computer, so a result with nothing flagged is not a "
+                        "full all-clear. "
+                        + " ".join(snap["limits"])
+                        + (
+                            " Programs run by other accounts on this computer (for "
+                            "example database servers or system services) can be "
+                            "accepting connections from other devices without showing "
+                            "up here."
+                            if platform == "darwin"
+                            else ""
+                        )
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.suspicious_connections.couldnt_check",
+                    data={"check": "partial_view", "limits": list(snap["limits"])},
+                )
+            )
+
         return CheckResult(module_name=self.name, findings=findings)
 
     def listening_verdict(self, platform: str, record: dict) -> str:

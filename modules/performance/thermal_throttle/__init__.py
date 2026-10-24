@@ -24,6 +24,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "3s"
 
+    emits_codes = ["performance.thermal_throttle.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -34,7 +36,7 @@ class Module(ModuleBase):
 
         current_freq = thermal_info.get("current_freq_mhz", 0)
         max_freq = thermal_info.get("max_freq_mhz", 0)
-        thermal_state = thermal_info.get("thermal_state", "unknown")
+        thermal_state = thermal_info.get("thermal_state", "Unknown")
         is_throttling = thermal_info.get("is_throttling", False)
 
         # WARNING: Thermal throttling is active
@@ -91,6 +93,39 @@ class Module(ModuleBase):
                         "max_freq_mhz": max_freq,
                         "frequency_pct": freq_pct,
                     },
+                )
+            )
+
+        if thermal_state == "Unknown":
+            findings.append(
+                Finding(
+                    title="Couldn't check whether your Mac is slowing down from heat",
+                    description=(
+                        "This Mac's thermal report could not be read or was in a "
+                        "form this check does not understand, so overheating was "
+                        "not checked. That is not the same as running cool."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.thermal_throttle.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+        elif not (current_freq > 0 and max_freq > 0):
+            findings.append(
+                Finding(
+                    title="CPU thermal status",
+                    description=(
+                        f"Thermal state: {thermal_state}. "
+                        + (
+                            "Your Mac is limiting its speed to stay cool."
+                            if is_throttling
+                            else "macOS has not recorded any heat-related slowdown."
+                        )
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "thermal_info", "thermal_state": thermal_state},
                 )
             )
 
@@ -237,35 +272,38 @@ class Module(ModuleBase):
             pass
 
         # Determine if throttling is active based on thermal state
-        thermal_state = info.get("thermal_state", "Unknown")
+        thermal_state = info.setdefault("thermal_state", "Unknown")
         info["is_throttling"] = thermal_state in ["Critical", "Throttled"]
 
         return info
 
     def _parse_pmset_therm(self, output: str, info: dict) -> None:
-        """Parse pmset -g therm output to extract thermal state."""
-        lines = output.split("\n")
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            # Look for lines like "Thermal state: Normal"
-            # Format can vary; common formats include:
-            # "Thermal state: Normal" or "Thermal state: Throttled"
-            # Also look for "System-wide Dynamic Power and Thermal Management:"
-            # followed by temperature lines
-            if "Thermal" in line and ":" in line:
-                # Extract thermal state
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    state = parts[-1].strip()
-                    info["thermal_state"] = state
-                    break
+        """Parse `pmset -g therm`.
 
-        # If no explicit "Thermal state:" line, check for other indicators
-        if "thermal_state" not in info:
-            # Some versions may not have explicit state; assume Normal if we got output
-            if output.strip():
-                info["thermal_state"] = "Normal"
-            else:
-                info["thermal_state"] = "Unknown"
+        Real output: when nothing is wrong, three "Note: No ... has been
+        recorded" lines; when the CPU is being held back, lines such as
+        ``CPU_Speed_Limit = 70`` (percent of full speed) and, on some Macs,
+        ``Thermal warning level = N``. Output that matches neither is left as
+        Unknown rather than assumed fine.
+        """
+        speed_limit = None
+        warning_level = None
+        saw_none_recorded = False
+        for line in output.splitlines():
+            line = line.strip()
+            match = re.match(r"CPU_Speed_Limit\s*=\s*(\d+)", line)
+            if match:
+                speed_limit = int(match.group(1))
+                continue
+            match = re.match(r"(?:Thermal|Performance) warning level\s*[:=]\s*(\d+)", line, re.I)
+            if match:
+                warning_level = max(warning_level or 0, int(match.group(1)))
+                continue
+            if re.match(r"Note: No (thermal|performance) warning level has been recorded", line):
+                saw_none_recorded = True
+        if (speed_limit is not None and speed_limit < 100) or (warning_level or 0) > 0:
+            info["thermal_state"] = "Throttled"
+        elif speed_limit == 100 or saw_none_recorded:
+            info["thermal_state"] = "Normal"
+        else:
+            info["thermal_state"] = "Unknown"

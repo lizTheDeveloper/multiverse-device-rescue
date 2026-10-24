@@ -197,7 +197,7 @@ def test_user_profile_size_handles_missing_users_root(tmp_path):
 
 
 def test_user_profile_size_survives_du_failure(tree):
-    """A failing du is tolerated; sizes fall back to zero."""
+    """A failing du is tolerated; nothing is measured, so nothing is reported as 0 B."""
     mod = _get_module(tree)
     with patch(
         "subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1)
@@ -205,3 +205,82 @@ def test_user_profile_size_survives_du_failure(tree):
         result = mod.check(_make_profile())
 
     assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_timed_out_du_is_not_reported_as_zero_bytes(tree):
+    # On a real Mac `du` on a 200 GB Library takes longer than the old 5 s
+    # timeout; the old code then printed "0.0 B" for the folder and the user.
+    import subprocess
+
+    mod = _get_module(tree)
+    ok = _fake_du(tree, user_blocks=SMALL, subdir_blocks=SMALL)
+
+    def fake_run(cmd, **kwargs):
+        if Path(cmd[-1]).name in ("Library", "alice"):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+        return ok(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+
+    text = "\n".join(f.title + "\n" + f.description for f in result.findings)
+    assert "alice: 0.0 B" not in text
+    assert "Library: 0.0 B" not in text
+    note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+    assert len(note) == 1
+    assert "Library" in note[0].description
+    assert note[0].severity == Severity.INFO
+
+
+def test_nothing_measured_is_unsupported_not_empty(tree):
+    mod = _get_module(tree)
+    with patch(
+        "subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1)
+    ):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_each_folder_is_measured_once(tree):
+    mod = _get_module(tree)
+    calls = []
+    inner = _fake_du(tree)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[-1])
+        return inner(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        mod.check(_make_profile())
+    assert len(calls) == len(set(calls))
+
+
+def test_total_time_stays_inside_the_scan_limit_even_if_every_du_hangs(tree):
+    # The scan gives each check 60 s. Every du here "hangs" until its timeout;
+    # the module must stop launching du once its own budget is spent.
+    import subprocess
+
+    import modules  # noqa: F401  (ensures package import path)
+
+    mod = _get_module(tree)
+    import sys as _sys
+
+    ns = _sys.modules[type(mod).__module__]
+    assert ns.TOTAL_BUDGET_SECONDS <= 45
+    clock = [1000.0]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[-1])
+        clock[0] += kwargs["timeout"]
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    with patch("subprocess.run", side_effect=fake_run), patch.object(
+        ns.time, "monotonic", side_effect=lambda: clock[0]
+    ):
+        start = clock[0]
+        result = mod.check(_make_profile())
+    assert clock[0] - start <= 45
+    note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+    assert note or result.supported is False

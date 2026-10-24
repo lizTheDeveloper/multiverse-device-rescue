@@ -206,10 +206,11 @@ class Module(ModuleBase):
             confidence = finding.data.get("confidence", "low")
             check = finding.data.get("check")
 
-            if confidence == "high" and check in (
-                "credential_harvesting",
-                "supply_chain_artifact",
-            ):
+            if check == "credential_harvesting":
+                # The finding tells the person to keep this file (it shows what
+                # was taken), so fixing it never deletes it.
+                actions.append(self._fix_keep_evidence(finding))
+            elif confidence == "high" and check == "supply_chain_artifact":
                 actions.append(self._fix_remove_artifact(finding))
             else:
                 actions.append(self._fix_investigate(finding, confidence))
@@ -217,6 +218,23 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     # -- fix actions ---------------------------------------------------
+
+    def _fix_keep_evidence(self, finding: Finding) -> Action:
+        path = finding.data.get("path") or "the file"
+        return Action(
+            title="Keep the file, then revoke what it holds",
+            description=(
+                f"Keep {path} for now: it shows what was taken, and nothing here "
+                "deletes it. From a different computer or your phone, revoke the "
+                "tokens and keys it could hold (GitHub, npm, SSH, cloud) and make "
+                "new ones. Rotate and revoke before you clean anything up on this "
+                "computer."
+            ),
+            risk_level=RiskLevel.SAFE,
+            kind=ActionKind.GUIDANCE,
+            success=True,
+            data={"path": path},
+        )
 
     def _fix_remove_artifact(self, finding: Finding) -> Action:
         path = finding.data.get("path")

@@ -87,7 +87,13 @@ def read_gateways(platform: str) -> list[Gateway]:
     if platform == "linux":
         return _parse_ip_route(_run(["ip", "route", "show", "default"]))
     if platform == "darwin":
-        return _parse_darwin_route(_run(["route", "-n", "get", "default"]))
+        # `route -n get default` names the one default route the system
+        # uses. It has no gateway line when a VPN owns the default route; only
+        # then read the routing table for the router behind it.
+        gateways = _parse_darwin_route(_run(["route", "-n", "get", "default"]))
+        if gateways:
+            return gateways
+        return _parse_darwin_netstat(_run(["netstat", "-rn", "-f", "inet"]))
     if platform == "win32":
         return _parse_windows_route(_run(["route", "print", "-4"]))
     return []
@@ -221,6 +227,33 @@ def _parse_darwin_route(output: str) -> list[Gateway]:
         elif stripped.startswith("interface:"):
             interface = stripped.split(":", 1)[1].strip()
     return [Gateway(ip=gateway_ip, interface=interface)] if gateway_ip else []
+
+
+def _parse_darwin_netstat(output: str) -> list[Gateway]:
+    """The router behind a VPN, from `netstat -rn -f inet`.
+
+    Every active interface with a router has a *scoped* default route (flag
+    ``I``), so Wi-Fi plus Ethernet or tethering lists several. Unscoped
+    defaults with an IP gateway are the system's own choice and win; when only
+    scoped ones exist (a VPN holds the main default) the first one is returned,
+    so there is never more than one gateway for the arp-spoofing check to
+    mistake for a second router.
+    """
+    unscoped: list[Gateway] = []
+    scoped: list[Gateway] = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "default":
+            continue
+        gateway_ip = parts[1]
+        if not _IPV4_PATTERN.fullmatch(gateway_ip):
+            continue
+        # Columns: Destination Gateway Flags Netif [Expire]
+        target = scoped if "I" in parts[2] else unscoped
+        target.append(Gateway(ip=gateway_ip, interface=parts[3]))
+    if unscoped:
+        return unscoped[:1]
+    return scoped[:1]
 
 
 def _parse_windows_route(output: str) -> list[Gateway]:

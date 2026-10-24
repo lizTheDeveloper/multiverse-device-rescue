@@ -16,12 +16,19 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 
-# macOS version support mapping
+# macOS version support mapping. Apple publishes no official list; in practice
+# it fixes security problems in the newest macOS and the two before it, and may
+# send a last update to the one before those when a new version ships. As of
+# macOS 27 (October 2026) that means 27, 26 and 15 are supported, 14 may still
+# get an occasional fix ("limited"), and 13 and older do not.
+LATEST_KNOWN_MAJOR = 27
 MACOS_SUPPORT_STATUS = {
-    "15": {"name": "Sequoia", "status": "current", "security_updates": True},
-    "14": {"name": "Sonoma", "status": "supported", "security_updates": True},
-    "13": {"name": "Ventura", "status": "supported", "security_updates": True},
-    "12": {"name": "Monterey", "status": "limited", "security_updates": True},
+    "27": {"name": "macOS 27", "status": "current", "security_updates": True},
+    "26": {"name": "Tahoe", "status": "supported", "security_updates": True},
+    "15": {"name": "Sequoia", "status": "supported", "security_updates": True},
+    "14": {"name": "Sonoma", "status": "limited", "security_updates": True},
+    "13": {"name": "Ventura", "status": "unsupported", "security_updates": False},
+    "12": {"name": "Monterey", "status": "unsupported", "security_updates": False},
     "11": {"name": "Big Sur", "status": "unsupported", "security_updates": False},
 }
 
@@ -95,8 +102,12 @@ class Module(ModuleBase):
 
         if support_info is None:
             # Newer or older version not in the map
-            if int(major_version) > 15:
-                # Newer than Sequoia
+            try:
+                major_number = int(major_version)
+            except ValueError:
+                major_number = 0
+            if major_number > LATEST_KNOWN_MAJOR:
+                # Newer than anything this table knows about
                 support_info = {"name": f"macOS {major_version}", "status": "current", "security_updates": True}
             else:
                 # Older than Big Sur
@@ -131,22 +142,26 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for limited security updates (macOS 12)
-        elif major_version == "12":
+        # Older version that may still get an occasional security fix
+        elif support_info.get("status") == "limited":
+            name = support_info.get("name", f"macOS {major_version}")
             findings.append(
                 Finding(
-                    title="Your Mac (Monterey) only gets security updates",
+                    title=f"Your Mac ({name}) gets few security updates now",
                     description=(
-                        "Your Mac is running macOS 12 (Monterey). Apple is only sending "
-                        "security fixes, not new features, and those will stop soon.\n\n"
-                        "What to do: Open System Preferences > Software Update and install "
-                        "the newest macOS offered for your Mac."
+                        f"Your Mac is running macOS {major_version} ({name}). Apple "
+                        "usually fixes security problems only in the newest three "
+                        "versions of macOS, so this one may get only an occasional "
+                        "fix, and none at all soon.\n\n"
+                        "What to do: Open System Settings > General > Software Update "
+                        "and install the newest macOS offered for your Mac."
                     ),
                     severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "limited_updates",
                         "version": major_version,
+                        "name": name,
                     },
                 )
             )
@@ -228,13 +243,14 @@ class Module(ModuleBase):
             elif check == "limited_updates":
                 actions.append(
                     Action(
-                        title="Consider upgrading from macOS Monterey",
+                        title="Consider upgrading to a newer macOS",
                         description=(
-                            "macOS Monterey is receiving extended security-only updates but no new "
-                            "features. To upgrade to a fully supported macOS:\n"
+                            f"macOS {finding.data.get('name', 'on this Mac')} gets few security "
+                            "updates now. To upgrade to a fully supported macOS:\n"
                             "1. Go to System Settings > General > Software Update\n"
                             "2. If an update is available, follow the prompts to install\n\n"
-                            "Upgrading will provide both security updates and new features."
+                            "Upgrading will provide regular security updates. If no newer "
+                            "macOS is offered, this Mac may be too old for one."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,

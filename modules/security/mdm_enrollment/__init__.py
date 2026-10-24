@@ -28,6 +28,7 @@ class Module(ModuleBase):
         "security.mdm_enrollment.supervised",
         "security.mdm_enrollment.no_mdm",
         "security.mdm_enrollment.profiles_installed",
+        "security.mdm_enrollment.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -35,8 +36,34 @@ class Module(ModuleBase):
 
         # Check DEP enrollment status
         dep_enrolled = self._check_dep_enrollment()
+        if dep_enrolled is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "This Mac would not say whether it is managed by an "
+                    "organization (the enrollment status could not be read), "
+                    "so nothing was checked."
+                ),
+            )
         supervised = self._check_supervised()
         profiles_info = self._get_profiles_list()
+        if profiles_info is None:
+            findings.append(
+                Finding(
+                    title="Settings profiles could not be listed",
+                    description=(
+                        "This Mac did not give a list of installed settings "
+                        "profiles, so that part of the check was skipped. The "
+                        "enrollment result above is still valid."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.mdm_enrollment.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+            profiles_info = {"profiles": []}
 
         # If device has MDM enrollment, flag as WARNING
         if dep_enrolled:
@@ -98,9 +125,12 @@ class Module(ModuleBase):
                 Finding(
                     title="No work or school management found",
                     description=(
-                        "This device does not appear to be enrolled in Mobile Device "
-                        "Management. It is a personal device with no organizational "
-                        "management policies applied."
+                        "This Mac reports that it is not enrolled in Mobile Device "
+                        "Management, either manually or through Apple's automatic "
+                        "enrollment. Settings profiles installed for your own account are "
+                        "listed separately if there are any; profiles installed for the "
+                        "whole computer need administrator access to list and are not "
+                        "shown here."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -120,7 +150,7 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=(
-                        f"Found {len(profiles_info['profiles'])} installed settings profile(s)"
+                        f"Found {len(profiles_info['profiles'])} settings profile(s) for your account"
                     ),
                     description=(
                         f"The following configuration profiles are installed:\n{profile_list}\n\n"
@@ -227,24 +257,33 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _check_dep_enrollment(self) -> bool:
+    def _check_dep_enrollment(self) -> bool | None:
         """
-        Check if device is DEP-enrolled by running: profiles status -type enrollment
-        Returns: True if enrolled, False otherwise
+        Read `profiles status -type enrollment`, which prints lines like
+        "Enrolled via DEP: No" and "MDM enrollment: Yes (User Approved)".
+        Returns True if either says Yes, False if both say No, and None if
+        the command failed or printed neither line (couldn't check).
         """
         try:
             result = subprocess.run(
                 ["/usr/bin/profiles", "status", "-type", "enrollment"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return False
-            output = result.stdout.lower()
-            # DEP enrollment will show "enrolled: yes" or similar
-            return "enrolled: yes" in output
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
+        if result.returncode != 0:
+            return None
+        answers = []
+        for line in result.stdout.splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() in ("enrolled via dep", "mdm enrollment"):
+                answers.append(value.strip().lower())
+        if not answers:
+            return None
+        return any(a.startswith("yes") for a in answers)
 
     def _check_supervised(self) -> bool:
         """
@@ -257,6 +296,8 @@ class Module(ModuleBase):
                 ["/usr/bin/profiles", "status"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -266,7 +307,7 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _get_profiles_list(self) -> dict:
+    def _get_profiles_list(self) -> dict | None:
         """
         Get list of installed configuration profiles.
         Returns: dict with 'profiles' key containing list of profiles with name and source
@@ -277,9 +318,11 @@ class Module(ModuleBase):
                 ["/usr/bin/profiles", "list", "-verbose"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
-                return {"profiles": []}
+                return None
 
             # Parse output to extract profile names and sources
             lines = result.stdout.split("\n")
@@ -310,4 +353,4 @@ class Module(ModuleBase):
 
             return {"profiles": profiles}
         except (OSError, subprocess.SubprocessError):
-            return {"profiles": []}
+            return None

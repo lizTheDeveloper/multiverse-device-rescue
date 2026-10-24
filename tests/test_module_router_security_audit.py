@@ -67,6 +67,33 @@ def test_no_gateway_is_reported_as_unavailable_not_healthy():
     assert not result.findings
 
 
+def test_router_is_audited_when_a_vpn_owns_the_first_default_route():
+    # Real `netstat -rn -f inet` shape from a Mac running a VPN.
+    netstat = (
+        "Routing tables\n\nInternet:\n"
+        "Destination        Gateway            Flags               Netif Expire\n"
+        "default            link#28            UCSg                utun8       \n"
+        "default            192.168.0.1        UGScIg                en0       \n"
+    )
+
+    def run(*args, **kwargs):
+        command = args[0]
+        if command[:1] == ["netstat"]:
+            return MagicMock(stdout=netstat, returncode=0)
+        return MagicMock(stdout="   route to: default\n  interface: utun8\n", returncode=0)
+
+    mod = _get_module()
+    namespace = _module_namespace(mod)
+    profile = _make_profile()
+    profile.platform = Platform.DARWIN
+    with patch("subprocess.run", side_effect=run):
+        with patch.object(namespace, "_tcp_open", return_value=False):
+            with patch.object(namespace, "_ssdp_discover", return_value=""):
+                result = mod.check(profile)
+    assert result.error is None
+    assert result.findings[0].data["gateway_ip"] == "192.168.0.1"
+
+
 def test_closed_router_reports_only_the_manual_review_reminder():
     _, result = _check(open_ports=())
     assert [f.data["check"] for f in result.findings] == ["router_manual_review"]
