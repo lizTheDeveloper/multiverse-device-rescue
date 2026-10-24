@@ -111,15 +111,17 @@ class Module(ModuleBase):
         well_known = []
         suspicious = []
         installed_signed = []
-        leftover = []
+        not_found = []
         for app in sorted(all_apps):
             if app in self.WELL_KNOWN_APPS or app.startswith("com.apple."):
                 well_known.append(app)
             elif app in installed and self._is_developer_signed(installed[app]):
                 installed_signed.append(app)
-            elif app not in installed and not self._exists_anywhere(app):
-                leftover.append(app)
             else:
+                # Spotlight doesn't index every folder, so "no app found" is
+                # not proof the entry is harmless: it stays in the warning.
+                if app not in installed and not self._exists_anywhere(app):
+                    not_found.append(app)
                 suspicious.append(app)
 
         def label(bundle_id: str) -> str:
@@ -158,7 +160,15 @@ class Module(ModuleBase):
                         "often used by screen readers or remote support tools, but it "
                         "can also be used to spy on you. If you do not recognize these "
                         "names, they might be software someone else installed.\n\n"
-                        "If you think someone close to you set this up to monitor you, "
+                        + (
+                            f"No app could be found on this Mac for {len(not_found)} of these "
+                            f"({', '.join(not_found)}). That usually means it was left over "
+                            "from an app you removed, but it can also mean the program is "
+                            "kept somewhere this check can't search.\n\n"
+                            if not_found
+                            else ""
+                        )
+                        + "If you think someone close to you set this up to monitor you, "
                         "removing it can alert them. Talk to an advocate first (US National "
                         "Domestic Violence Hotline: 1-800-799-7233, or text START to "
                         "88788).\n\n"
@@ -169,27 +179,11 @@ class Module(ModuleBase):
                     severity=Severity.WARNING,
                     category=self.category,
                     code="security.accessibility_permissions.suspicious_accessibility",
-                    data={"check": "suspicious_accessibility", "apps": suspicious},
-                )
-            )
-
-        if leftover:
-            findings.append(
-                Finding(
-                    title=f"Leftover Accessibility permissions for apps no longer installed ({len(leftover)})",
-                    description=(
-                        "These entries have Accessibility permission but no app with "
-                        "that ID was found anywhere on this Mac: "
-                        + ", ".join(leftover)
-                        + ". They are usually left behind by apps that were removed or "
-                        "renamed, and can't do anything without a program. You can "
-                        "remove them in System Settings > Privacy & Security > "
-                        "Accessibility."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.accessibility_permissions.accessibility_access",
-                    data={"check": "leftover_accessibility", "apps": leftover},
+                    data={
+                        "check": "suspicious_accessibility",
+                        "apps": suspicious,
+                        "not_found": not_found,
+                    },
                 )
             )
 

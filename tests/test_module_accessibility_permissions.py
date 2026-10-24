@@ -257,15 +257,20 @@ def test_one_unreadable_database_is_said_not_ignored():
     assert len(cc) == 1 and cc[0].severity == Severity.INFO
 
 
-def test_leftover_permission_for_uninstalled_app_is_info_without_hotline():
-    # Real: com.parallels.desktop.console has a TCC row but no bundle anywhere
-    # (mdfind finds nothing).
+def test_permission_whose_app_spotlight_cannot_find_still_warns():
+    # Real: com.parallels.desktop.console has a TCC row but mdfind finds no
+    # bundle. Spotlight doesn't index every folder, so a monitoring tool could
+    # sit where it can't see; the entry stays in the warning, noted as maybe
+    # left over, with the safety advice kept.
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_two_dbs("com.parallels.desktop.console\n")), \
          patch.object(type(mod), "_installed_apps", lambda self: {}), \
          patch.object(type(mod), "_exists_anywhere", lambda self, b: False):
         result = mod.check(_make_profile())
-    assert not [f for f in result.findings if f.data.get("check") == "suspicious_accessibility"]
-    lo = [f for f in result.findings if f.data.get("check") == "leftover_accessibility"]
-    assert len(lo) == 1 and lo[0].severity == Severity.INFO
-    assert "800-799-7233" not in lo[0].description
+    warn = [f for f in result.findings if f.data.get("check") == "suspicious_accessibility"]
+    assert len(warn) == 1 and warn[0].severity == Severity.WARNING
+    assert "com.parallels.desktop.console" in warn[0].data["apps"]
+    assert warn[0].data["not_found"] == ["com.parallels.desktop.console"]
+    assert "left over" in warn[0].description
+    assert "800-799-7233" in warn[0].description
+    assert not [f for f in result.findings if f.data.get("check") == "leftover_accessibility"]
