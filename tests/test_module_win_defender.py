@@ -155,14 +155,17 @@ def test_emitted_codes_are_declared():
 THIRD_PARTY_ON = [{"name": "Contoso Antivirus", "scanner": 1}]
 
 
-def test_third_party_av_makes_defender_off_normal():
-    """With another antivirus active, Defender reports itself off. That is not an alarm."""
+def test_defender_off_with_another_av_named_is_a_warning_naming_it():
+    """Malware can register a fake antivirus with Security Center, so a name
+    there isn't proof: Defender off stays a warning that names the product."""
     mod = _get_module()
     status = dict(HEALTHY_STATUS, AntivirusEnabled=False, RealTimeProtectionEnabled=False)
     with patch("subprocess.run", side_effect=_fake_run(status, av_products=THIRD_PARTY_ON)):
         result = mod.check(_make_profile())
-    assert [f.severity for f in result.findings] == [Severity.INFO]
-    assert result.findings[0].data["check"] == "defender_passive"
+    assert [f.severity for f in result.findings] == [Severity.WARNING]
+    f = result.findings[0]
+    assert f.data["check"] == "defender_off_other_av"
+    assert "Contoso Antivirus" in f.description and "installed" in f.description
 
 
 def test_passive_mode_is_not_an_alarm():
@@ -188,11 +191,12 @@ def test_defender_unreadable_with_no_other_av_is_warning():
     assert [f.severity for f in result.findings] == [Severity.WARNING]
 
 
-def test_defender_unreadable_but_other_av_active_is_couldnt_check():
+def test_defender_unreadable_but_other_av_named_is_a_warning_naming_it():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run(None, av_products=THIRD_PARTY_ON)):
         result = mod.check(_make_profile())
-    assert result.supported is False
+    assert [f.severity for f in result.findings] == [Severity.WARNING]
+    assert "Contoso Antivirus" in result.findings[0].description
 
 
 def test_passive_finding_has_no_fix_action():

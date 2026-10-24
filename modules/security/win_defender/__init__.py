@@ -16,6 +16,10 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 
+def _names(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
 class Module(ModuleBase):
     name = "win_defender"
     category = "security"
@@ -40,16 +44,30 @@ class Module(ModuleBase):
             # another antivirus owns protection. Say so rather than stay silent.
             others = self._active_third_party_av()
             if others:
-                return CheckResult(
-                    module_name=self.name,
-                    supported=False,
-                    unsupported_reason=(
-                        "Windows Defender's status couldn't be read; "
-                        + ", ".join(others)
-                        + " is reported as the active antivirus, so Defender was "
-                        "not checked."
-                    ),
+                # A name in Security Center isn't proof: malware can register
+                # a fake antivirus there. Say what was seen and ask.
+                findings.append(
+                    Finding(
+                        title="Couldn't read Windows Defender; another antivirus says it's active",
+                        description=(
+                            "Windows Defender didn't answer when asked for its status. "
+                            + _names(others)
+                            + " reports itself to Windows as the active antivirus, which "
+                            "would explain that. Some malware registers a fake antivirus "
+                            "to switch Defender off, so make sure "
+                            + ("it is one" if len(others) == 1 else "these are ones")
+                            + " you installed yourself.\n\n"
+                            "What to do: Open Windows Security from the Start menu and look "
+                            "at 'Virus & threat protection'. If you don't recognize the "
+                            "product named there, run a Microsoft Defender Offline scan."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.win_defender.antivirus_enabled",
+                        data={"check": "defender_off_other_av", "active_av": others},
+                    )
                 )
+                return CheckResult(module_name=self.name, findings=findings)
             findings.append(
                 Finding(
                     title="Couldn't read the state of Windows Defender",
@@ -81,22 +99,46 @@ class Module(ModuleBase):
         if (av_off or rtp_off) and not passive:
             others = self._active_third_party_av()
 
-        if (av_off or rtp_off) and (passive or others):
-            names = ", ".join(others) if others else "another antivirus"
+        if (av_off or rtp_off) and passive:
             findings.append(
                 Finding(
                     title="Windows Defender is not your active antivirus",
                     description=(
-                        f"Windows Defender is not doing the scanning because {names} "
-                        "is installed and active. That is normal when you use another "
-                        "antivirus, and Windows switches Defender back on if the other "
-                        "one is removed. This check does not look at how well the other "
-                        "antivirus is working."
+                        "Windows Defender reports that it is in passive mode, which means "
+                        "another antivirus is doing the scanning. That is normal when you "
+                        "use another antivirus, and Windows switches Defender back on if "
+                        "the other one is removed. This check does not look at how well "
+                        "the other antivirus is working."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.win_defender.antivirus_enabled",
-                    data={"check": "defender_passive", "active_av": others or []},
+                    data={"check": "defender_passive", "active_av": []},
+                )
+            )
+        elif (av_off or rtp_off) and others:
+            # A name in Security Center isn't proof: malware can register a
+            # fake antivirus there to keep Defender off.
+            findings.append(
+                Finding(
+                    title="Windows Defender is off; another antivirus says it's active",
+                    description=(
+                        "Windows Defender is not scanning. "
+                        + _names(others)
+                        + " reports itself to Windows as the active antivirus, which is "
+                        "normal if you chose to use it. Some malware registers a fake "
+                        "antivirus to keep Defender off, so make sure "
+                        + ("it is one" if len(others) == 1 else "these are ones")
+                        + " you installed yourself.\n\n"
+                        "What to do: Open Windows Security, go to 'Virus & threat "
+                        "protection' and check the product named there. If you don't "
+                        "recognize it, turn Defender's real-time protection back on and "
+                        "run a Microsoft Defender Offline scan."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.win_defender.antivirus_enabled",
+                    data={"check": "defender_off_other_av", "active_av": others},
                 )
             )
         elif av_off:

@@ -315,14 +315,19 @@ def test_non_admin_exclusion_placeholder_is_couldnt_check_not_zero():
     assert "exclusions" in cc.description
 
 
-def test_defender_passive_with_other_av_is_not_assessed():
+def test_defender_passive_still_has_its_exclusions_checked():
+    # Malware adds Defender exclusions whichever antivirus is active, so the
+    # list is read even when Defender isn't the active product.
     mod = _get_module()
-    prefs = dict(HEALTHY_PREFS, DisableRealtimeMonitoring=True)
+    prefs = dict(HEALTHY_PREFS, DisableRealtimeMonitoring=True, ExclusionPath=["C:\\Users\\Bob"])
     status = dict(HEALTHY_STATUS, AMRunningMode="Passive Mode")
     with patch("subprocess.run", side_effect=_fake_run(prefs, status)):
         result = mod.check(_make_profile())
-    assert result.supported is False
+    assert result.supported is True
+    assert any(f.data.get("check") == "excessive_exclusions" for f in result.findings)
     assert not any(f.severity == Severity.CRITICAL for f in result.findings)
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "protection settings" in cc.description
 
 
 def test_ps51_date_format_for_full_scan_is_parsed():

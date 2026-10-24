@@ -68,25 +68,25 @@ class Module(ModuleBase):
             others = ["another antivirus"]
         elif prefs and prefs.get("DisableRealtimeMonitoring") is True:
             others = self._active_third_party_av()
-        if others:
-            return CheckResult(
-                module_name=self.name,
-                supported=False,
-                unsupported_reason=(
-                    "Windows Defender is not the active antivirus ("
-                    + ", ".join(others)
-                    + " is), so its settings were not assessed."
-                ),
-            )
+        # Defender's own protection settings don't apply while another
+        # antivirus runs, but its exclusion list still does: a malware-added
+        # exclusion matters whichever product is active, so it's always read.
+        defender_active = not others
 
         not_checked: list[str] = []
         if prefs is None:
             not_checked.append("Defender's settings (cloud protection, exclusions, unwanted-app blocking)")
         if status is None:
             not_checked.append("Defender's status (tamper protection, last full scan)")
+        if not defender_active:
+            not_checked.append(
+                "Defender's own protection settings ("
+                + ", ".join(others)
+                + " reports itself as the active antivirus)"
+            )
 
         # Check 1: Real-time protection (CRITICAL if disabled)
-        if prefs and prefs.get("DisableRealtimeMonitoring") is True:
+        if defender_active and prefs and prefs.get("DisableRealtimeMonitoring") is True:
             findings.append(
                 Finding(
                     title="Your computer's main security shield is turned off",
@@ -110,7 +110,7 @@ class Module(ModuleBase):
             )
 
         # Check 2: Cloud protection (WARNING if off)
-        if prefs and prefs.get("MAPSReporting") == 0:
+        if defender_active and prefs and prefs.get("MAPSReporting") == 0:
             findings.append(
                 Finding(
                     title="Windows Defender's cloud help is turned off",
@@ -132,7 +132,7 @@ class Module(ModuleBase):
             )
 
         # Check 3: Tamper protection (WARNING if disabled)
-        if status and status.get("IsTamperProtected") is False:
+        if defender_active and status and status.get("IsTamperProtected") is False:
             findings.append(
                 Finding(
                     title="Windows Defender's self-defense is turned off",
@@ -200,7 +200,7 @@ class Module(ModuleBase):
             )
 
         # Check 5: PUA protection (WARNING if disabled)
-        if prefs and prefs.get("PUAProtection") == 0:
+        if defender_active and prefs and prefs.get("PUAProtection") == 0:
             findings.append(
                 Finding(
                     title="Protection against unwanted apps is off",
@@ -224,7 +224,7 @@ class Module(ModuleBase):
 
         # Check 6: Last full scan date. Windows only runs quick scans by itself, so
         # an old full scan is the normal state; this is an FYI.
-        if status and status.get("FullScanEndTime"):
+        if defender_active and status and status.get("FullScanEndTime"):
             last_scan = self._parse_scan_time(status.get("FullScanEndTime"))
             if last_scan:
                 days_since = (datetime.now(timezone.utc) - last_scan).days
@@ -252,7 +252,7 @@ class Module(ModuleBase):
                     )
 
         # Check 7: Controlled folder access (WARNING if disabled)
-        if prefs and prefs.get("EnableControlledFolderAccess") == 0:
+        if defender_active and prefs and prefs.get("EnableControlledFolderAccess") == 0:
             findings.append(
                 Finding(
                     title="Windows Defender's ransomware shield is off",
