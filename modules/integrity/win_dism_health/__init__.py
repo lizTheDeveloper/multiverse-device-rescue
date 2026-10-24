@@ -406,7 +406,7 @@ def _parse_health_output(output: str) -> dict:
     lowered = " ".join(output.lower().split())
     if "no component store corruption detected" in lowered:
         result["healthy"] = True
-    elif "not repairable" in lowered or "component store is corrupt" in lowered:
+    elif "not repairable" in lowered or "cannot be repaired" in lowered or "component store is corrupt" in lowered:
         result["corrupted"] = True
     elif "component store is repairable" in lowered:
         result["repairable"] = True

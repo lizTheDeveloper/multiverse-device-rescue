@@ -44,6 +44,9 @@ MICROSOFT_PATH_MARKERS = (
     "\\microsoft\\", "\\windows defender\\", "\\windowsapps\\", "\\microsoft office\\",
 )
 
+# Security services: stopped while set to start automatically is worth a WARNING
+SECURITY_SERVICES = {"windefend", "mpssvc", "wscsvc", "bfe", "securityhealthservice", "sense"}
+
 # Known Microsoft/Windows service names
 MICROSOFT_SERVICES = {
     "windefend",
@@ -229,7 +232,35 @@ class Module(ModuleBase):
                 )
             )
 
-        # Flag WARNING for stopped auto-start services
+        # Stopped automatic security services stay a WARNING
+        stopped_security = [
+            svc for svc in stopped_auto_start_services
+            if svc["name"].lower() in SECURITY_SERVICES
+        ]
+        if stopped_security:
+            names = ", ".join(svc["name"] for svc in stopped_security)
+            findings.append(
+                Finding(
+                    title=f"A Windows security service is set to start but is off ({names})",
+                    description=(
+                        f"These Windows security services are set to start automatically but "
+                        f"are not running: {names}. Malware sometimes stops them; "
+                        "they can also be stopped by another security product or a fault.\n\n"
+                        "What to do: Open Windows Security and check for warnings; "
+                        "restart the computer; if it persists, run a Microsoft Defender "
+                        "Offline scan."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.win_services_audit.stopped_autostart",
+                    data={"count": len(stopped_security), "services": stopped_security, "security": True},
+                )
+            )
+            stopped_auto_start_services = [
+                s_ for s_ in stopped_auto_start_services if s_ not in stopped_security
+            ]
+
+        # Flag INFO for the other stopped auto-start services
         if stopped_auto_start_services:
             findings.append(
                 Finding(

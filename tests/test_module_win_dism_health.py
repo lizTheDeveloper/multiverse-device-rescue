@@ -197,3 +197,8 @@ def test_subprocess_error_is_couldnt_check():
     with patch("subprocess.run", side_effect=boom):
         result = _get_module().check(_make_profile())
     assert _checks(result) == ["health_check_failed", "analyze_failed"]
+
+
+def test_cannot_be_repaired_wording_is_corrupted():
+    result = _check(check=_BANNER + "The component store cannot be repaired.\n")
+    assert "corrupted" in _checks(result)

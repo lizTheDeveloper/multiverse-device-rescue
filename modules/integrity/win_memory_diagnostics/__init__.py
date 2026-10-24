@@ -335,15 +335,18 @@ class Module(ModuleBase):
     def _get_memory_errors(self) -> Optional[dict]:
         """Count Windows Memory Diagnostic results that reported hardware errors.
 
-        The test logs event 1101 ("detected no errors") or 1102 ("detected
-        hardware errors") from Microsoft-Windows-MemoryDiagnostics-Results.
-        Only 1102 counts. None means the log could not be read.
+        The test logs 1101/1201 ("detected no errors") or 1102/1202 ("detected
+        hardware errors") from Microsoft-Windows-MemoryDiagnostics-Results
+        (older and newer Windows use different IDs). Results are judged by ID and,
+        for any other ID, by message. None means the log could not be read.
         """
         ps_cmd = (
             "try { "
             "$e = @(Get-WinEvent -FilterHashtable @{LogName='System'; "
-            "ProviderName='Microsoft-Windows-MemoryDiagnostics-Results'; Id=1102} "
-            "-ErrorAction Stop); $e.Count "
+            "ProviderName='Microsoft-Windows-MemoryDiagnostics-Results'} "
+            "-ErrorAction Stop | Where-Object { $_.Id -in 1102,1202 -or ($_.Id -notin 1101,1201 -and "
+            "$_.Message -match 'hardware (problems|errors)' -and $_.Message -notmatch 'no (memory )?(errors|problems)') }); "
+            "$e.Count "
             "} catch { "
             "if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { exit 1 } "
             "}"

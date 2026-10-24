@@ -272,14 +272,18 @@ class Module(ModuleBase):
         # Windows PowerShell 5.1 writes DateTime values to JSON as "\/Date(ms)\/",
         # so the time is formatted to an ISO string inside PowerShell.
         ps_cmd = (
+            "try { "
             "Get-WinEvent -FilterHashtable @{LogName='System'; "
             "ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; ID=1001} "
-            "-MaxEvents 10 -ErrorAction SilentlyContinue | "
+            "-MaxEvents 10 -ErrorAction Stop | "
             "ForEach-Object { [pscustomobject]@{ "
             "TimeCreated = $_.TimeCreated.ToUniversalTime().ToString('s') + 'Z'; "
             "StopCode = @($_.Message | Select-String -Pattern '0x[0-9A-Fa-f]{8}' | "
             "ForEach-Object { $_.Matches.Value } | Select-Object -First 1) } } | "
-            "ConvertTo-Json -Compress"
+            "ConvertTo-Json -Compress "
+            "} catch { "
+            "if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { exit 1 } "
+            "}"
         )
         try:
             result = subprocess.run(

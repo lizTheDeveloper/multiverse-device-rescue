@@ -64,6 +64,7 @@ class Module(ModuleBase):
     # not as a finding, so it carries no remediation code.
 
     os_release_path: str = "/etc/os-release"
+    distro_info_dir: str = "/usr/share/distro-info"
     apt_stamp_path: str = "/var/lib/apt/periodic/update-success-stamp"
     reboot_required_path: str = "/var/run/reboot-required"
 
@@ -286,11 +287,29 @@ class Module(ModuleBase):
                     security.append(fields[1])
         return pending, security
 
+    def _distro_info_eol(self, distro_id: str, version: str) -> date | None:
+        """EOL date for this release from distro-info-data, or None if unavailable."""
+        import csv
+
+        path = Path(self.distro_info_dir) / f"{distro_id}.csv"
+        try:
+            with path.open(newline="", encoding="utf-8", errors="replace") as fh:
+                for row in csv.DictReader(fh):
+                    ver = (row.get("version") or "").strip()
+                    # Ubuntu writes "24.04 LTS"; Debian writes "12"
+                    if ver.split(" ")[0] == version:
+                        text = (row.get("eol") or "").strip()
+                        return datetime.strptime(text, "%Y-%m-%d").date() if text else None
+        except (OSError, ValueError, csv.Error):
+            return None
+        return None
+
     def _end_of_life_finding(self) -> Finding | None:
         """Report a release that has reached (or is near) its published end of support.
 
-        Uses the SUPPORT_END= date that current distributions (Fedora, Debian 12+,
-        Ubuntu, openSUSE Leap...) put in /etc/os-release. Where there is no such
+        Uses the SUPPORT_END= date that some distributions (Fedora, for one) put in
+        /etc/os-release, and for Ubuntu and Debian the eol column of the
+        distro-info-data CSV files when installed. Where there is no such
         date, this says it could not tell, instead of guessing.
         """
         try:
@@ -322,6 +341,8 @@ class Module(ModuleBase):
 
         end_text = values.get("SUPPORT_END", "")
         end_date = None
+        if not end_text and distro_id in ("ubuntu", "debian") and version:
+            end_date = self._distro_info_eol(distro_id, version)
         if end_text:
             try:
                 end_date = datetime.strptime(end_text, "%Y-%m-%d").date()

@@ -332,3 +332,18 @@ def test_query_failure_is_not_reported_as_stable():
         result = mod.check(_make_profile())
     assert result.supported is False
     assert not any(f.data.get("check") == "no_bsod_events" for f in result.findings)
+
+
+def test_query_uses_stop_and_distinguishes_no_events_from_failure():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _make_run_result()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    q = next(c for c in seen if "Get-WinEvent" in c)
+    assert "-ErrorAction Stop" in q and "NoMatchingEventsFound" in q and "exit 1" in q
+    assert "SilentlyContinue" not in q

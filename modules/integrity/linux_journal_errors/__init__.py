@@ -148,6 +148,7 @@ class Module(ModuleBase):
         "integrity.linux_journal_errors.filesystem_error",
         "integrity.linux_journal_errors.oom_kill",
         "integrity.linux_journal_errors.segfault",
+        "integrity.linux_journal_errors.couldnt_check",
     ]
 
     # How far back to read, and how many lines to accept. The journal on a
@@ -231,7 +232,8 @@ class Module(ModuleBase):
             ],
             timeout=_TIMEOUT,
         )
-        if crash.error is None and crash.returncode == 0:
+        crash_unread = not (crash.error is None and crash.returncode == 0)
+        if not crash_unread:
             segfault = next(sg for sg in _SIGNALS if sg.key == "segfault")
             for line in crash.stdout.splitlines():
                 if line in seen:
@@ -240,6 +242,22 @@ class Module(ModuleBase):
                     matches.setdefault("segfault", []).append(line.strip()[:300])
 
         findings: list[Finding] = []
+        if crash_unread:
+            findings.append(
+                Finding(
+                    title="Couldn't check for program crashes in the journal",
+                    description=(
+                        "The part of this check that looks for crashed programs "
+                        "(segfaults) could not run, because journalctl on this system "
+                        "does not support searching the kernel log that way. Crashes "
+                        "were not checked, which is not the same as none."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.linux_journal_errors.couldnt_check",
+                    data={"check": "crash_search_unavailable"},
+                )
+            )
         for signal in _SIGNALS:
             lines = matches.get(signal.key, [])
             if not lines:

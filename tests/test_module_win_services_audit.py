@@ -294,3 +294,15 @@ def test_query_is_one_cim_call_not_one_per_service():
     with patch("subprocess.run", side_effect=spy):
         mod.check(_make_profile())
     assert len(seen) == 1 and "Win32_Service" in seen[0] and "Get-WmiObject" not in seen[0]
+
+
+def test_stopped_security_services_stay_warning():
+    mod = _get_module()
+    svcs = [_svc("WinDefend", "C:\\ProgramData\\Microsoft\\Windows Defender\\x.exe", status="Stopped"),
+            _svc("ServiceA", "C:\\Program Files\\A\\a.exe", status="Stopped")]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(svcs)):
+        result = mod.check(_make_profile())
+    sec = [f for f in result.findings if f.data.get("security")]
+    assert len(sec) == 1 and sec[0].severity == Severity.WARNING
+    other = [f for f in result.findings if f.code.endswith("stopped_autostart") and not f.data.get("security")]
+    assert other and other[0].severity == Severity.INFO

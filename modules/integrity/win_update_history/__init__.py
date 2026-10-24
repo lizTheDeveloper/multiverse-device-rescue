@@ -71,6 +71,7 @@ class Module(ModuleBase):
         # Get recent update history
         update_history = self._get_update_history()
         last_update_date = None
+        list_is_recent = False
 
         history_unreadable = update_history is None
         if history_unreadable:
@@ -135,6 +136,7 @@ class Module(ModuleBase):
                 # Parse date string (format: YYYY-MM-DD)
                 last_date = datetime.strptime(last_update_date, "%Y-%m-%d")
                 days_since_update = (datetime.now() - last_date).days
+                list_is_recent = days_since_update < 30
 
                 if days_since_update >= 90:
                     findings.append(
@@ -264,8 +266,10 @@ class Module(ModuleBase):
                 Finding(
                     title="No Windows Update problems found",
                     description=(
-                        "The Windows Update service is not disabled, the list of installed "
-                        "fixes is recent and no installation failures were logged in the last 30 days."
+                        "The Windows Update service is not disabled"
+                        + (", the list of installed fixes is recent" if list_is_recent else "")
+                        + " and no installation failures were logged in the last 30 days."
+                        + ("" if list_is_recent else " (How recently updates were installed could not be confirmed.)")
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -290,7 +294,7 @@ class Module(ModuleBase):
                             "To fix this: (1) Open Services (services.msc). "
                             "(2) Find 'Windows Update' in the list. "
                             "(3) Right-click and select 'Start'. "
-                            "(4) Set Startup type to 'Automatic'. "
+                            "(4) Set Startup type to 'Manual' (the Windows default). "
                             "Alternatively, run as Administrator: "
                             "net start wuauserv"
                         ),
@@ -327,9 +331,8 @@ class Module(ModuleBase):
                             "(4) Restart if prompted. "
                             "If updates fail to install, try: "
                             "(a) Disconnect from VPN if using one. "
-                            "(b) Disable antivirus temporarily. "
-                            "(c) Check disk space (need ~20GB free). "
-                            "(d) Visit https://support.microsoft.com/help/ for manual updates."
+                            "(b) Check disk space (need ~20GB free). "
+                            "(c) Visit https://support.microsoft.com/help/ for manual updates."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -380,10 +383,8 @@ class Module(ModuleBase):
                             "To fix: (1) Open Settings > Update & Security > Troubleshoot. "
                             "(2) Run 'Additional troubleshooters' > 'Windows Update'. "
                             "(3) Let it attempt to fix the issues. "
-                            "If problems persist, try running: "
-                            "powershell -Command \"Stop-Service -Name wuauserv; "
-                            "Remove-Item -Path C:\\Windows\\SoftwareDistribution -Recurse; "
-                            "Start-Service -Name wuauserv\" (as Administrator)"
+                            "If problems persist, restart the computer and try again, or "
+                            "ask a technical helper to look at the Windows Update log."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,

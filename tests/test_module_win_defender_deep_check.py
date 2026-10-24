@@ -332,3 +332,13 @@ def test_ps51_date_format_for_full_scan_is_parsed():
     with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, status)):
         result = mod.check(_make_profile())
     assert any(f.data.get("check") == "stale_full_scan" for f in result.findings)
+
+
+def test_whole_user_profile_and_env_folders_are_risky_on_their_own():
+    mod = _get_module()
+    for path in ("C:\\Users\\Bob", "%TEMP%", "C:\\Users\\Bob\\AppData\\Local\\Temp", "%APPDATA%", "D:\\"):
+        prefs = dict(HEALTHY_PREFS, ExclusionPath=[path])
+        with patch("subprocess.run", side_effect=_fake_run(prefs, HEALTHY_STATUS)):
+            result = mod.check(_make_profile())
+        f = next((f for f in result.findings if f.data.get("check") == "excessive_exclusions"), None)
+        assert f is not None and f.severity == Severity.WARNING, path

@@ -231,3 +231,18 @@ def test_info_level_kernel_segfaults_are_read_separately():
     assert "integrity.linux_journal_errors.segfault" in _codes(result)
     assert any("-k" in c and any(a.startswith("--grep=") for a in c) for c in calls)
     assert "--quiet" not in calls[0]
+
+
+def test_failing_grep_is_reported_not_silent():
+    mod = _get_module()
+    calls = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        rc = 1 if any(a.startswith("--grep=") for a in args) else 0
+        return CommandResult(args=list(args), returncode=rc, stdout="", stderr="",
+                             timed_out=False, error=None, duration_s=0.01, truncated=False)
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert "integrity.linux_journal_errors.couldnt_check" in _codes(result)

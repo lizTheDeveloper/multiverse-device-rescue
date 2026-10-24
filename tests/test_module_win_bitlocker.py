@@ -241,3 +241,18 @@ def test_not_admin_is_couldnt_check_not_clean():
         result = mod.check(_make_profile())
     assert result.supported is False
     assert result.unsupported_reason
+
+
+def test_folder_mounted_volume_does_not_merge_into_c():
+    mod = _get_module()
+    out = HEALTHY_SYSTEM.split("Volume D:")[0] + """Volume C:\\Mount\\Data\\ [Data]
+[Data Volume]
+
+    Conversion Status:    Fully Decrypted
+    Protection Status:    Protection Off
+    Key Protectors:       None Found
+
+"""
+    with patch("subprocess.run", side_effect=_fake_run(out)):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity != Severity.INFO]

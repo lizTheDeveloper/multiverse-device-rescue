@@ -1,7 +1,7 @@
 import json
 import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from rescue.models import (
@@ -382,6 +382,16 @@ class Module(ModuleBase):
 _SR_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")
 
 
+def _sr_time(line: str):
+    m = _SR_TIME.match(line.strip())
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
 def _parse_cbs_results(output: str) -> dict:
     r"""Parse the [SR] lines of the most recent System File Checker run.
 
@@ -408,8 +418,18 @@ def _parse_cbs_results(output: str) -> dict:
     if not lines:
         return results
 
-    starts = [i for i, ln in enumerate(lines) if "Beginning Verify and Repair" in ln]
-    block = lines[starts[-1]:] if starts else lines
+    # sfc writes "Beginning Verify and Repair transaction" once per batch of ~100
+    # components, so one run has many such markers. The latest run is every [SR] line
+    # back from the end until a gap of more than 30 minutes.
+    block = [lines[-1]]
+    prev = _sr_time(lines[-1])
+    for ln in reversed(lines[:-1]):
+        cur = _sr_time(ln)
+        if prev is not None and cur is not None and (prev - cur) > timedelta(minutes=30):
+            break
+        block.insert(0, ln)
+        if cur is not None:
+            prev = cur
 
     cannot = []
     repaired = []
@@ -419,7 +439,7 @@ def _parse_cbs_results(output: str) -> dict:
             cannot.append(m.group(1))
         m = re.search(r"Repairing corrupted file (.+?)(?: from store)?$", ln)
         if m:
-            name = re.sub(r"^\\\\\?\\", "", m.group(1).strip())
+            name = re.sub(r"^(\\\\\?\\|\\\?\?\\)", "", m.group(1).strip())
             if name not in repaired:
                 repaired.append(name)
 

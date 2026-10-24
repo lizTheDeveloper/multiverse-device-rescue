@@ -27,27 +27,33 @@ def _get_module():
     return next(m for m in modules if m.name == "win_sfc_check")
 
 
-def _ts(days_ago):
-    return (datetime.now() - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
+def _ts(days_ago, minutes=0):
+    return (datetime.now() - timedelta(days=days_ago) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-# Real CBS.log [SR] lines: "<time>, Info  CSI  <id> [SR] <message>". The module's PowerShell
-# prints just these lines, as plain text.
-def _run_lines(days_ago, cannot=(), repaired=()):
-    t = _ts(days_ago)
-    lines = [f"{t}, Info                  CSI    00000001 [SR] Beginning Verify and Repair transaction"]
-    for f in cannot:
-        lines.append(
-            f"{t}, Info                  CSI    00000002 [SR] Cannot repair member file "
-            f"[l:{len(f)}]'{f}' of Microsoft-Windows-Foo, Version = 10.0.22621.1, Pkt = {{l:8 b:31bf3856ad364e35}}"
-        )
-    for f in repaired:
-        lines.append(
-            f"{t}, Info                  CSI    00000003 [SR] Repairing corrupted file "
-            f"\\\\?\\C:\\Windows\\System32\\{f} from store"
-        )
-    lines.append(f"{t}, Info                  CSI    00000004 [SR] Verify complete")
-    return "\n".join(lines) + "\n"
+# Real CBS.log [SR] lines: "<time>, Info  CSI  <id> [SR] <message>". A real run writes
+# "Beginning Verify and Repair transaction" ... "Verify complete" once per batch of 100
+# components, so one run has many batches a minute or so apart. The corruption is put in
+# the FIRST batch; the last batches are clean.
+def _run_lines(days_ago, cannot=(), repaired=(), batches=4):
+    out = []
+    for b in range(batches):
+        t = _ts(days_ago, minutes=b * 2)
+        out.append(f"{t}, Info                  CSI    00000006 [SR] Verifying 100 components")
+        out.append(f"{t}, Info                  CSI    00000007 [SR] Beginning Verify and Repair transaction")
+        if b == 0:
+            for f in cannot:
+                out.append(
+                    f"{t}, Info                  CSI    00000008 [SR] Cannot repair member file "
+                    f"[l:{len(f)}]'{f}' of Microsoft-Windows-Foo, Version = 10.0.22621.1, Pkt = {{l:8 b:31bf3856ad364e35}}"
+                )
+            for f in repaired:
+                out.append(
+                    f"{t}, Info                  CSI    00000009 [SR] Repairing corrupted file "
+                    f"\\??\\C:\\Windows\\System32\\{f} from store"
+                )
+        out.append(f"{t}, Info                  CSI    0000000a [SR] Verify complete")
+    return "\n".join(out) + "\n"
 
 
 REG_PENDING = (
@@ -200,3 +206,15 @@ def test_fix_actions_are_informational():
             fix = mod.fix(check, Mode.AUTO)
         assert len(fix.actions) > 0
         assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
+
+
+def test_corruption_in_an_early_batch_of_the_latest_run_is_not_lost():
+    result = _check(cbs=_run_lines(2, cannot=["a.dll"]))
+    assert "cannot_repair" in _checks(result)
+    assert "no_violations" not in _checks(result)
+
+
+def test_repair_prefix_is_stripped_from_names():
+    from modules.integrity.win_sfc_check import _parse_cbs_results
+    r = _parse_cbs_results(_run_lines(2, repaired=["x.dll"]))
+    assert r["repaired_count"] == 1

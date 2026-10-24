@@ -428,3 +428,12 @@ def test_unreadable_hosts_file_is_not_clean():
         result = mod.check(_make_profile())
     assert result.supported is False
     assert result.unsupported_reason
+
+
+def test_windows_update_delivery_hosts_are_covered():
+    mod = _get_module()
+    content = "127.0.0.1 localhost\n0.0.0.0 dl.delivery.mp.microsoft.com\n0.0.0.0 fe2.update.microsoft.com\n"
+    with patch("subprocess.run", side_effect=_make_run_result(hosts_content=content, file_size=100)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "blocked_security_domains")
+    assert "dl.delivery.mp.microsoft.com" in f.data["blocked_domains"]

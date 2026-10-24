@@ -60,6 +60,7 @@ def _configure(mod, tmp_path, os_release="ID=ubuntu\nVERSION_ID=\"24.04\"\nPRETT
     path.write_text(os_release)
     mod.os_release_path = str(path)
     mod.reboot_required_path = str(tmp_path / "reboot-required")
+    mod.distro_info_dir = str(tmp_path / "no-distro-info")
     return mod
 
 
@@ -202,3 +203,35 @@ def test_fix_names_the_right_command_for_the_detected_manager(tmp_path):
     fix = mod.fix(check, Mode.CLI)
     assert fix.executed_mutations == []
     assert any("apt upgrade" in a.description for a in fix.actions)
+
+
+def _distro_csv(tmp_path, name, header, row):
+    d = tmp_path / "di"
+    d.mkdir(exist_ok=True)
+    (d / name).write_text(header + "\n" + row + "\n")
+    return str(d)
+
+
+def test_ubuntu_eol_comes_from_distro_info_csv(tmp_path):
+    mod = _configure(_get_module(), tmp_path, os_release='ID=ubuntu\nVERSION_ID="18.04"\nPRETTY_NAME="Ubuntu 18.04 LTS"\n')
+    mod.distro_info_dir = _distro_csv(
+        tmp_path, "ubuntu.csv",
+        "version,codename,series,created,release,eol,eol-server,eol-esm",
+        "18.04 LTS,Bionic Beaver,bionic,2017-10-19,2018-04-26,2023-05-31,2023-05-31,2028-04-01",
+    )
+    with _patched(mod, {"apt": lambda args: _result(args, "Listing... Done\n")}):
+        result = mod.check(_profile())
+    f = next(f for f in result.findings if f.code.endswith("release_end_of_life"))
+    assert f.severity is Severity.WARNING and f.data["support_end"] == "2023-05-31"
+
+
+def test_debian_current_release_without_eol_is_couldnt_tell(tmp_path):
+    mod = _configure(_get_module(), tmp_path, os_release='ID=debian\nVERSION_ID="12"\nPRETTY_NAME="Debian 12"\n')
+    mod.distro_info_dir = _distro_csv(
+        tmp_path, "debian.csv",
+        "version,codename,series,created,release,eol,eol-lts,eol-elts",
+        "12,Bookworm,bookworm,2021-08-14,2023-06-10,,,",
+    )
+    with _patched(mod, {"apt": lambda args: _result(args, "Listing... Done\n")}):
+        result = mod.check(_profile())
+    assert any(f.data.get("check") == "release_support_unknown" for f in result.findings)

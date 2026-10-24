@@ -93,7 +93,7 @@ def test_win_defender_realtime_protection_disabled():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert result.findings[0].data["check"] == "realtime_protection"
-    assert result.findings[0].severity == Severity.WARNING
+    assert result.findings[0].severity == Severity.CRITICAL
 
 
 def test_win_defender_stale_signatures_is_warning():

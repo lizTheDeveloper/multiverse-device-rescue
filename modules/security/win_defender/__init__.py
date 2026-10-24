@@ -132,7 +132,7 @@ class Module(ModuleBase):
                         "What to do: Open Windows Security, go to 'Virus & threat protection,' "
                         "and turn on 'Real-time protection'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.CRITICAL,
                     category=self.category,
                     code="security.win_defender.realtime_protection",
                     data={"check": "realtime_protection"},

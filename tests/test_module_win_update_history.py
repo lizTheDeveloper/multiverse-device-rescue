@@ -171,3 +171,21 @@ def test_subprocess_error_gives_only_couldnt_check_notes():
         result = _get_module().check(_make_profile())
     assert all(f.severity == Severity.INFO for f in result.findings)
     assert "all_healthy" not in _checks(result)
+
+
+def test_advice_does_not_disable_antivirus_or_delete_softwaredistribution():
+    mod = _get_module()
+    for kw in ({"hot": _hotfixes(120)}, {"failed": "2\n"}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            fix = mod.fix(mod.check(_make_profile()), Mode.AUTO)
+        text = " ".join(a.description for a in fix.actions).lower()
+        assert "disable antivirus" not in text and "softwaredistribution" not in text
+
+
+def test_healthy_message_does_not_claim_recent_list_when_empty_or_old():
+    r = _check(hot="[]")
+    f = next(f for f in r.findings if f.data.get("check") == "all_healthy")
+    assert "is recent" not in f.description
+    r = _check(hot=_hotfixes(5))
+    f = next(f for f in r.findings if f.data.get("check") == "all_healthy")
+    assert "is recent" in f.description

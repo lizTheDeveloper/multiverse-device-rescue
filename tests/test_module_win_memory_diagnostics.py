@@ -357,7 +357,7 @@ def test_no_error_result_is_not_a_failing_ram_alarm():
     with patch("subprocess.run", side_effect=spy):
         result = mod.check(_make_profile())
     q = next(c for c in seen if "MemoryDiagnostics-Results" in c)
-    assert "Id=1102" in q
+    assert "1102,1202" in q and "1101,1201" in q
     assert not [f for f in result.findings if f.severity == Severity.CRITICAL]
 
 

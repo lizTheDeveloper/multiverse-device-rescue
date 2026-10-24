@@ -531,7 +531,10 @@ _RISKY_PROCESSES = {
     "mshta.exe", "rundll32.exe", "regsvr32.exe", "svchost.exe",
 }
 _RISKY_PATH_TAILS = ("\\temp", "\\downloads", "\\appdata", "\\appdata\\local",
-                    "\\appdata\\roaming", "\\users", "\\windows", "\\programdata")
+                    "\\appdata\\roaming", "\\users", "\\windows", "\\programdata",
+                    "\\desktop", "\\documents")
+_RISKY_WHOLE = ("*", "%systemdrive%", "%userprofile%", "%temp%", "%tmp%", "%appdata%",
+                "%localappdata%", "%programdata%", "%homepath%")
 
 
 def _risky_exclusions(exclusions: dict) -> list[str]:
@@ -539,7 +542,12 @@ def _risky_exclusions(exclusions: dict) -> list[str]:
     risky = []
     for path in exclusions.get("ExclusionPath", []):
         norm = path.strip().lower().rstrip("\\/")
-        if re.fullmatch(r"[a-z]:", norm) or norm in ("*", "%systemdrive%", "%userprofile%"):
+        if (
+            re.fullmatch(r"[a-z]:", norm)
+            or norm in _RISKY_WHOLE
+            or re.fullmatch(r"[a-z]:\\users\\[^\\]+", norm)  # a whole user profile
+            or norm.startswith(("%temp%\\*", "%appdata%\\*", "%localappdata%\\*"))
+        ):
             risky.append(path)
         elif norm.endswith(_RISKY_PATH_TAILS) or "*" in norm:
             risky.append(path)

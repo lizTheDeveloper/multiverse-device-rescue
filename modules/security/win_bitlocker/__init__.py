@@ -273,8 +273,18 @@ def _parse_manage_bde_output(output: str) -> list[dict]:
 
     for line in output.splitlines():
         stripped = line.strip()
+        unindented = not line.startswith((" ", "\t"))
+        if unindented and re.match(r"^Volume\s", stripped) and not re.match(
+            r"^Volume\s+[A-Za-z]:(\s|\[|$)", stripped
+        ):
+            # A volume mounted to a folder or with no drive letter: its own, ignored block.
+            if current:
+                volumes.append(current)
+            current = None
+            in_protectors = False
+            continue
         header = re.match(r"^Volume\s+([A-Za-z]:)(?:\s*\[(.*?)\])?", stripped)
-        if header and not line.startswith((" ", "\t")):
+        if header and unindented:
             if current:
                 volumes.append(current)
             label = (header.group(2) or "").strip()
