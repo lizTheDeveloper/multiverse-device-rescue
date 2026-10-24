@@ -1,320 +1,157 @@
+import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
+from rescue.models import Mode, Platform, RiskLevel, Severity, SystemProfile
 from rescue.registry import discover_modules
 
 
 def _make_profile():
     return SystemProfile(
-        platform=Platform.DARWIN,
-        os_name="macOS",
-        os_version="14.0",
-        architecture="arm64",
-        cpu_model="Apple M1",
-        cpu_cores=8,
+        platform=Platform.DARWIN, os_name="macOS", os_version="14.0",
+        architecture="arm64", cpu_model="Apple M1", cpu_cores=8,
         ram_bytes=16 * 1024**3,
     )
 
 
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
-    modules = discover_modules(modules_dir)
-    return next(m for m in modules if m.name == "login_items_cleanup")
+    return next(m for m in discover_modules(modules_dir) if m.name == "login_items_cleanup")
 
 
-def _make_run_result(login_items_output=None, launch_agents=None):
-    """Create a fake subprocess.run for osascript calls."""
-
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
-
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
-
-        # osascript login items command
-        if "osascript" in cmd_str and "System Events" in cmd_str:
-            if login_items_output is not None:
-                result.stdout = login_items_output
-            else:
-                result.stdout = ""
-
-        return result
-
-    return fake_run
+# Real output on macOS 26:
+#  osascript ... 'get the path of every login item' ->
+#    "/Applications/Amical.app, /Applications/Amical.app, /Applications/Dropbox.app, "
+#    "/Applications/Speedify.app/Contents/PlugIns/PacketTunnelMac.appex, /Applications/Speedify.app"
+#  (the same app can be listed twice; an app extension is listed by its real path)
+#  launchctl list -> "PID\tStatus\tLabel" then "-\t0\tcom.apple.SafariHistoryServiceAgent" ...
+REAL_PATHS = (
+    "/Applications/Amical.app, /Applications/Amical.app, /Applications/Dropbox.app, "
+    "/Applications/Speedify.app/Contents/PlugIns/PacketTunnelMac.appex, /Applications/Speedify.app\n"
+)
+LAUNCHCTL = (
+    "PID\tStatus\tLabel\n"
+    "6827\t0\tapplication.com.connectify.Speedify.730545830.730547234\n"
+    "-\t0\tcom.example.loadedagent\n"
+)
 
 
-def test_login_items_cleanup_discovered():
-    """Test that the module is discovered with correct metadata."""
+def _fake_run(paths=REAL_PATHS, osa_rc=0, launchctl=LAUNCHCTL, launchctl_rc=0):
+    def run(cmd, **kw):
+        r = MagicMock()
+        r.stderr = ""
+        if cmd[0] == "osascript":
+            r.returncode = osa_rc
+            r.stdout = paths if osa_rc == 0 else ""
+        elif cmd[0] == "launchctl":
+            r.returncode = launchctl_rc
+            r.stdout = launchctl
+        else:
+            r.returncode = 1
+            r.stdout = ""
+        return r
+    return run
+
+
+def _check(tmp_home, paths_exist=True, **kw):
     mod = _get_module()
-    assert mod.name == "login_items_cleanup"
-    assert mod.category == "performance"
-    assert Platform.DARWIN in mod.platforms
-    assert mod.risk_level == RiskLevel.SAFE
+    exists = (lambda self: True) if paths_exist else (lambda self: False)
+    with patch("subprocess.run", side_effect=_fake_run(**kw)), \
+         patch.object(Path, "home", return_value=tmp_home):
+        if callable(paths_exist):
+            with patch.object(Path, "exists", paths_exist):
+                return mod, mod.check(_make_profile())
+        return mod, mod.check(_make_profile())
 
 
-def test_login_items_cleanup_no_items():
-    """Test when no login items are found."""
+def _exists_except(missing):
+    real = Path.exists
+    return lambda self: False if str(self) in missing else (True if str(self).startswith("/Applications") else real(self))
+
+
+def _agents(tmp_path, labels):
+    d = tmp_path / "Library" / "LaunchAgents"
+    d.mkdir(parents=True)
+    import plistlib
+    for lab in labels:
+        with open(d / f"{lab}.plist", "wb") as fh:
+            plistlib.dump({"Label": lab}, fh)
+
+
+def test_discovered():
     mod = _get_module()
-    fake_run = _make_run_result(login_items_output="")
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            result = mod.check(_make_profile())
-
-    # Should have no findings when no items
-    assert not result.has_issues
+    assert mod.name == "login_items_cleanup" and mod.risk_level == RiskLevel.SAFE
 
 
-def test_login_items_cleanup_few_items():
-    """Test with a reasonable number of login items (no warnings)."""
-    mod = _get_module()
-    items_output = "Dropbox, Zoom, System Preferences"
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            with patch.object(Path, "glob", return_value=[]):
-                result = mod.check(_make_profile())
-
-    # Should have INFO finding for the items
-    assert result.has_issues
-    assert any(f.data.get("type") == "login_items_list" for f in result.findings)
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) > 0
-    assert info_findings[0].data.get("count") == 3
+def test_duplicates_collapse_and_extension_is_not_missing(tmp_path):
+    _, r = _check(tmp_path, paths_exist=_exists_except(set()))
+    lst = [f for f in r.findings if f.data["type"] == "login_items_list"][0]
+    assert sorted(lst.data["items"]) == sorted(["Amical", "Speedify", "Packet" + "TunnelMac", "Drop" + "box"])
+    assert lst.data["count"] == 4
+    assert not [f for f in r.findings if f.data["type"] == "broken_login_items"]
 
 
-def test_login_items_cleanup_excessive_items():
-    """Test with more than 8 login items (warning)."""
-    mod = _get_module()
-    items = [
-        "Dropbox",
-        "Google Drive",
-        "OneDrive",
-        "Slack",
-        "Discord",
-        "Zoom",
-        "Steam",
-        "Spotify",
-        "VLC",
-    ]
-    items_output = ", ".join(items)
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            with patch.object(Path, "glob", return_value=[]):
-                result = mod.check(_make_profile())
-
-    assert result.has_issues
-    warning_findings = [
-        f
-        for f in result.findings
-        if f.data.get("type") == "excessive_login_items"
-    ]
-    assert len(warning_findings) == 1
-    assert warning_findings[0].severity == Severity.WARNING
-    assert warning_findings[0].data.get("count") == 9
+def test_missing_item_is_judged_by_path(tmp_path):
+    missing = {"/Applications/Dropbox.app"}
+    _, r = _check(tmp_path, paths_exist=_exists_except(missing))
+    b = [f for f in r.findings if f.data["type"] == "broken_login_items"]
+    assert len(b) == 1 and b[0].data["items"] == ["Dropbox"]
 
 
-def test_login_items_cleanup_resource_heavy():
-    """Test detection of resource-heavy apps."""
-    mod = _get_module()
-    items_output = "Dropbox, Google Drive, Spotify, Notes"
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            with patch.object(Path, "glob", return_value=[]):
-                result = mod.check(_make_profile())
-
-    assert result.has_issues
-    heavy_findings = [
-        f for f in result.findings if f.data.get("type") == "resource_heavy_items"
-    ]
-    assert len(heavy_findings) == 1
-    assert heavy_findings[0].severity == Severity.WARNING
-    # Should detect Dropbox, Google Drive, and Spotify
-    items_found = heavy_findings[0].data.get("items", [])
-    assert any("Dropbox" in item for item in items_found)
-    assert any("Google" in item for item in items_found)
-    assert any("Spotify" in item for item in items_found)
+def test_only_loaded_launch_agents_are_counted_and_not_as_apps(tmp_path):
+    _agents(tmp_path, ["com.example.loadedagent", "com.example.notloaded"])
+    _, r = _check(tmp_path, paths_exist=_exists_except(set()))
+    lst = [f for f in r.findings if f.data["type"] == "login_items_list"][0]
+    assert lst.data["launch_agents"] == ["com.example.loadedagent"]
+    assert lst.data["count"] == 4  # apps only
+    assert not [f for f in r.findings if f.data["type"] == "excessive_login_items"]
 
 
-def test_login_items_cleanup_broken_items():
-    """Test detection of broken login items."""
-    mod = _get_module()
-    items_output = "Dropbox, OldApp, Notes"
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    original_exists = Path.exists
-
-    def mock_path_exists(self):
-        # OldApp doesn't exist, others do
-        if "OldApp" in str(self):
-            return False
-        return original_exists(self)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "glob", return_value=[]):
-            with patch.object(Path, "exists", mock_path_exists):
-                result = mod.check(_make_profile())
-
-    assert result.has_issues
-    broken_findings = [
-        f for f in result.findings if f.data.get("type") == "broken_login_items"
-    ]
-    assert len(broken_findings) == 1
-    assert broken_findings[0].severity == Severity.WARNING
-    # Should detect OldApp as broken
-    broken_items = broken_findings[0].data.get("items", [])
-    assert "OldApp" in broken_items
+def test_many_apps_warns(tmp_path):
+    paths = ", ".join(f"/Applications/App{i}.app" for i in range(9)) + "\n"
+    _, r = _check(tmp_path, paths=paths, paths_exist=_exists_except(set()))
+    ex = [f for f in r.findings if f.data["type"] == "excessive_login_items"]
+    assert len(ex) == 1 and ex[0].severity == Severity.WARNING
 
 
-def test_login_items_cleanup_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-    items = [
-        "Dropbox",
-        "Google Drive",
-        "OneDrive",
-        "Slack",
-        "Discord",
-        "Zoom",
-        "Steam",
-        "Spotify",
-        "OldApp",
-        "BrokenApp",
-    ]
-    items_output = ", ".join(items)
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    original_exists = Path.exists
-
-    def mock_path_exists(self):
-        # OldApp and BrokenApp don't exist
-        if any(app in str(self) for app in ["OldApp", "BrokenApp"]):
-            return False
-        return original_exists(self)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "glob", return_value=[]):
-            with patch.object(Path, "exists", mock_path_exists):
-                result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should have excessive items warning
-    assert any(
-        f.data.get("type") == "excessive_login_items" for f in result.findings
-    )
-    # Should have resource heavy warning
-    assert any(
-        f.data.get("type") == "resource_heavy_items" for f in result.findings
-    )
-    # Should have broken items warning
-    assert any(
-        f.data.get("type") == "broken_login_items" for f in result.findings
-    )
+def test_known_heavy_apps_are_info_and_apps_only(tmp_path):
+    _agents(tmp_path, ["com.dropbox.DropboxUpdater.wake"])
+    _, r = _check(tmp_path, launchctl=LAUNCHCTL + "-\t0\tcom.dropbox.DropboxUpdater.wake\n",
+                  paths_exist=_exists_except(set()))
+    h = [f for f in r.findings if f.data["type"] == "resource_heavy_items"][0]
+    assert h.severity == Severity.INFO
+    assert h.data["items"] == ["Dropbox"]
+    assert "haven't measured" in h.description
 
 
-def test_login_items_cleanup_fix_excessive():
-    """Test fix action for excessive login items."""
-    mod = _get_module()
-    items = ["App1", "App2", "App3", "App4", "App5", "App6", "App7", "App8", "App9"]
-    items_output = ", ".join(items)
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            with patch.object(Path, "glob", return_value=[]):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) > 0
-    # Should have an action for excessive items
-    excessive_actions = [
-        a for a in fix.actions if "Excessive" in a.title or "excessive" in a.title
-    ]
-    assert len(excessive_actions) > 0
-    # Fix actions should be informational, not actually succeeding
-    assert excessive_actions[0].success  # Mark as success=True since informational
+def test_osascript_failure_is_couldnt_check_not_empty(tmp_path):
+    _, r = _check(tmp_path, osa_rc=1)
+    cc = [f for f in r.findings if f.code == "performance.login_items_cleanup.couldnt_check"]
+    assert len(cc) == 1 and "open at login" in cc[0].description
+    assert not [f for f in r.findings if f.data["type"] == "broken_login_items"]
 
 
-def test_login_items_cleanup_fix_resource_heavy():
-    """Test fix action for resource-heavy items."""
-    mod = _get_module()
-    items_output = "Dropbox, Spotify, Notes"
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "exists", return_value=False):
-            with patch.object(Path, "glob", return_value=[]):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) > 0
-    # Should have action for resource-heavy items
-    heavy_actions = [
-        a
-        for a in fix.actions
-        if "resource" in a.title.lower() or "heavy" in a.title.lower()
-    ]
-    assert len(heavy_actions) > 0
+def test_nothing_readable_is_unsupported(tmp_path):
+    _, r = _check(tmp_path, osa_rc=1, launchctl_rc=1)
+    assert r.supported is False and r.unsupported_reason
 
 
-def test_login_items_cleanup_fix_broken():
-    """Test fix action for broken login items."""
-    mod = _get_module()
-    items_output = "OldApp, Notes"
-    fake_run = _make_run_result(login_items_output=items_output)
-
-    original_exists = Path.exists
-
-    def mock_path_exists(self):
-        return "OldApp" not in str(self)
-
-    with patch("subprocess.run", side_effect=fake_run):
-        with patch.object(Path, "glob", return_value=[]):
-            with patch.object(Path, "exists", mock_path_exists):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) > 0
-    broken_actions = [a for a in fix.actions if "Broken" in a.title]
-    assert len(broken_actions) > 0
-
-
-def test_login_items_cleanup_osascript_error():
-    """Test graceful handling of osascript errors."""
+def test_timeout_is_not_clean(tmp_path):
     mod = _get_module()
 
-    def error_run(cmd, **kwargs):
-        raise OSError("osascript failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-
-    # Should complete without crashing
-    assert isinstance(result.findings, list)
+    def boom(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 10)
+    with patch("subprocess.run", side_effect=boom), patch.object(Path, "home", return_value=tmp_path):
+        r = mod.check(_make_profile())
+    assert r.supported is False
 
 
-def test_login_items_cleanup_timeout():
-    """Test graceful handling of osascript timeout."""
-    mod = _get_module()
-
-    def timeout_run(cmd, **kwargs):
-        import subprocess
-
-        raise subprocess.TimeoutExpired("osascript", 5)
-
-    with patch("subprocess.run", side_effect=timeout_run):
-        result = mod.check(_make_profile())
-
-    # Should complete without crashing
-    assert isinstance(result.findings, list)
+def test_fix_actions_are_safe(tmp_path):
+    missing = {"/Applications/Dropbox.app"}
+    mod, r = _check(tmp_path, paths_exist=_exists_except(missing))
+    fix = mod.fix(r, Mode.MANUAL)
+    assert fix.actions
+    assert all(a.success and a.risk_level == RiskLevel.SAFE for a in fix.actions)

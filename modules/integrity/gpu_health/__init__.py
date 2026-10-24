@@ -1,4 +1,6 @@
+import os
 import re
+import time
 import subprocess
 
 from rescue.models import (
@@ -47,19 +49,12 @@ class Module(ModuleBase):
             return CheckResult(module_name=self.name, findings=findings)
 
         # Report GPU model, VRAM, and configuration
-        gpu_summary = f"{gpu_info.get('model', 'Unknown')} with {gpu_info.get('vram', 'Unknown')} VRAM"
         gpu_type = gpu_info.get("type", "Unknown")
 
         findings.append(
             Finding(
                 title="Your graphics card details",
-                description=(
-                    f"GPU Model: {gpu_info.get('model', 'Unknown')}. "
-                    f"VRAM: {gpu_info.get('vram', 'Unknown')}. "
-                    f"Type: {gpu_type}. "
-                    f"Metal Support: {gpu_info.get('metal_support', 'Unknown')}. "
-                    f"Driver Status: {gpu_info.get('driver_status', 'Unknown')}."
-                ),
+                description=self._describe_gpu(gpu_info),
                 severity=Severity.INFO,
                 category=self.category,
                 data={
@@ -116,7 +111,23 @@ class Module(ModuleBase):
 
         # Check for GPU-related kernel panics
         gpu_panics = self._check_gpu_kernel_panics()
-        if gpu_panics:
+        if gpu_panics is None:
+            findings.append(
+                Finding(
+                    title="Couldn't check for graphics crashes",
+                    description=(
+                        "This check could not read the Mac's crash reports, so it "
+                        "doesn't know whether the Mac has crashed because of the "
+                        "graphics card in the last 7 days. That is not the same as "
+                        "no crashes."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.gpu_health.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+        elif gpu_panics:
             findings.append(
                 Finding(
                     title="Your computer crashed due to a graphics card issue",
@@ -360,49 +371,65 @@ class Module(ModuleBase):
 
         return None
 
-    def _check_gpu_kernel_panics(self) -> list[str]:
-        """Check for GPU-related kernel panics in the last 7 days."""
-        try:
-            result = subprocess.run(
-                [
-                    "log",
-                    "show",
-                    "--predicate",
-                    'eventMessage contains "GPU"',
-                    "--last",
-                    "7d",
-                    "--style",
-                    "compact",
-                ],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=10,
-            )
+    PANIC_DIRS = ["/Library/Logs/DiagnosticReports"]
+    _GPU_WORDS = ("gpu", "agx", "amdradeon", "intelgraphics", "iogpu", "ioaccelerator", "gfx")
 
-            if result.returncode != 0:
-                return []
+    def _describe_gpu(self, gpu_info: dict) -> str:
+        parts = []
+        if gpu_info.get("model"):
+            parts.append(f"GPU Model: {gpu_info['model']}.")
+        if gpu_info.get("vram"):
+            parts.append(f"VRAM: {gpu_info['vram']}.")
+        if gpu_info.get("type"):
+            parts.append(f"Type: {gpu_info['type']}.")
+        if gpu_info.get("metal_support") not in (None, "Unknown"):
+            parts.append(f"Metal Support: {gpu_info['metal_support']}.")
+        if gpu_info.get("driver_status") not in (None, "Unknown"):
+            parts.append(f"Driver Status: {gpu_info['driver_status']}.")
+        return " ".join(parts) or "Your Mac's graphics card details could not be read."
 
-            output = result.stdout
-            lines = output.split("\n")
+    def _check_gpu_kernel_panics(self) -> "list[str] | None":
+        """Kernel panic reports from the last 7 days whose panic message names
+        the graphics hardware. None if the reports could not be read.
 
-            # Filter for panic-related messages
-            panic_lines = []
-            for line in lines[:20]:  # Head 20 as per requirement
-                line_lower = line.lower()
-                if any(
-                    keyword in line_lower
-                    for keyword in [
-                        "panic",
-                        "crash",
-                        "fault",
-                        "error",
-                        "gpu hang",
-                        "device reset",
-                    ]
-                ):
-                    panic_lines.append(line.strip())
+        Uses the panic report files (not `log show`, which takes minutes and
+        matched any log line containing "error").
+        """
+        cutoff = time.time() - 7 * 86400
+        found: list[str] = []
+        readable_dirs = 0
+        for d in self.PANIC_DIRS:
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            readable_dirs += 1
+            for name in names:
+                if name.startswith("."):
+                    continue
+                if not (name.endswith(".panic") or (name.startswith("Kernel") and name.endswith(".ips"))):
+                    continue
+                path = os.path.join(d, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        continue
+                    with open(path, "r", errors="replace") as fh:
+                        text = fh.read(262144)
+                except OSError:
+                    continue
+                msg = self._panic_message(text)
+                if any(w in msg.lower() for w in self._GPU_WORDS):
+                    found.append(f"{name}: {msg[:200]}")
+        if readable_dirs == 0:
+            return None
+        return found
 
-            return panic_lines
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return []
+    @staticmethod
+    def _panic_message(text: str) -> str:
+        """The panic reason: the "panicString" of an .ips report or the
+        "panic(cpu N ...)" line of an older .panic file."""
+        m = re.search(r'"panicString"\s*:\s*"((?:[^"\\]|\\.){0,3000})', text)
+        if m:
+            return m.group(1).replace("\\n", " ")
+        m = re.search(r"^panic\(.*$", text, flags=re.M)
+        return m.group(0) if m else ""

@@ -34,176 +34,62 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_native_resolution():
-    """Normal case: using native resolution on Apple Silicon"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
+# Real `system_profiler SPDisplaysDataType` shape on macOS 26 (names/serials redacted):
+#   Displays:
+#     Color LCD:
+#       Resolution: 3024 x 1964 Retina          <- panel pixels; no "UI Looks like" line
+#     LG ULTRAGEAR:
+#       Resolution: 2560 x 1440 (QHD/WQHD - Wide Quad High Definition)
+#       UI Looks like: 2560 x 1440 @ 120.00Hz
+APPLE_SILICON = (
+    "Graphics/Displays:\n\n"
+    "    Apple M3 Max:\n\n"
+    "      Chipset Model: Apple M3 Max\n"
+    "      Type: GPU\n"
+    "      Bus: Built-In\n"
+    "      Displays:\n"
+    "        Color LCD:\n"
+    "          Display Type: Built-in Liquid Retina XDR Display\n"
+    "          Resolution: 3024 x 1964 Retina\n"
+    "          Main Display: Yes\n"
+    "          Mirror: Off\n"
+    "          Online: Yes\n"
+    "        LG ULTRAGEAR:\n"
+    "          Resolution: 2560 x 1440 (QHD/WQHD - Wide Quad High Definition)\n"
+    "          UI Looks like: 2560 x 1440 @ 120.00Hz\n"
+    "          Mirror: Off\n"
+)
 
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    Apple M2:\n"
-                "      Chipset Model: Apple M2\n"
-                "      Type: GPU\n"
-                "      Bus: Integrated\n"
-                "      Total VRAM: 8 MB\n"
-                "      Displays:\n"
-                "        Built-in Retina Display:\n"
-                "          Display Type: Retina LCD\n"
-                "          Resolution: 2560 x 1600 Retina\n"
-                "          Scaling: Off\n"
-                "          Native resolution: 2560 x 1600\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
+INTEL_SCALED = (
+    "Graphics/Displays:\n\n"
+    "    Intel Iris Plus Graphics:\n\n"
+    "      Chipset Model: Intel Iris Plus Graphics\n"
+    "      Type: GPU\n"
+    "      Displays:\n"
+    "        Color LCD:\n"
+    "          Display Type: Built-in Retina LCD\n"
+    "          Resolution: 2560 x 1600 Retina\n"
+    "          UI Looks like: 1680 x 1050 @ 60.00Hz\n"
+)
+
+INTEL_DEFAULT = INTEL_SCALED.replace("1680 x 1050", "1280 x 800")
+
+
+def _run_with(output, returncode=0):
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result(output, returncode=returncode)
     return fake_run
 
 
-def _fake_run_scaled_resolution_m2():
-    """Warning case: using scaled resolution on Apple M2"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    Apple M2:\n"
-                "      Chipset Model: Apple M2\n"
-                "      Type: GPU\n"
-                "      Bus: Integrated\n"
-                "      Total VRAM: 8 MB\n"
-                "      Displays:\n"
-                "        Built-in Retina Display:\n"
-                "          Display Type: Retina LCD\n"
-                "          Resolution: 1920 x 1200 Retina\n"
-                "          Scaling: On\n"
-                "          Native resolution: 2560 x 1600\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_more_space_scaling():
-    """Warning case: using 'More Space' scaling on integrated GPU"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    Apple M2:\n"
-                "      Chipset Model: Apple M2\n"
-                "      Type: GPU\n"
-                "      Bus: Integrated\n"
-                "      Total VRAM: 8 MB\n"
-                "      Displays:\n"
-                "        Built-in Retina Display:\n"
-                "          Display Type: Retina LCD\n"
-                "          Resolution: 2880 x 1800 Retina\n"
-                "          Scaling: More Space\n"
-                "          Native resolution: 2560 x 1600\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_external_display_native():
-    """Normal case: external display using native resolution"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    Apple M1:\n"
-                "      Chipset Model: Apple M1\n"
-                "      Type: GPU\n"
-                "      Bus: Integrated\n"
-                "      Displays:\n"
-                "        LG UltraFine Display:\n"
-                "          Display Type: LCD\n"
-                "          Resolution: 3840 x 2160\n"
-                "          Scaling: Off\n"
-                "          Native resolution: 3840 x 2160\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_intel_iris_scaled():
-    """Warning case: scaled resolution on Intel Iris Graphics"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    Intel Iris Graphics:\n"
-                "      Chipset Model: Intel Iris Graphics\n"
-                "      Type: GPU\n"
-                "      Bus: Integrated\n"
-                "      Displays:\n"
-                "        Built-in Display:\n"
-                "          Display Type: Retina LCD\n"
-                "          Resolution: 1440 x 900 Retina\n"
-                "          Scaling: On\n"
-                "          Native resolution: 1680 x 1050\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_amd_radeon():
-    """Normal case: discrete GPU (no performance concern)"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "SPDisplaysDataType" in cmd_str:
-            output = (
-                "Graphics/Displays:\n"
-                "    AMD Radeon Pro 580:\n"
-                "      Chipset Model: AMD Radeon Pro 580\n"
-                "      Type: GPU\n"
-                "      Bus: PCIe\n"
-                "      Displays:\n"
-                "        External Display:\n"
-                "          Display Type: LCD\n"
-                "          Resolution: 2560 x 1440\n"
-                "          Scaling: On\n"
-                "          Native resolution: 2560 x 1440\n"
-            )
-            return _make_subprocess_result(output)
-        return _make_subprocess_result()
-    return fake_run
+def _check(output, returncode=0):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(output, returncode)):
+        return mod, mod.check(_make_profile())
 
 
 def test_screen_resolution_module_discovered():
     modules_dir = Path(__file__).parent.parent / "modules"
-    modules = discover_modules(modules_dir)
-    names = [m.name for m in modules]
-    assert "screen_resolution_scaling" in names
+    assert "screen_resolution_scaling" in [m.name for m in discover_modules(modules_dir)]
 
 
 def test_screen_resolution_module_metadata():
@@ -214,70 +100,50 @@ def test_screen_resolution_module_metadata():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_screen_resolution_native_resolution():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_native_resolution()):
-        result = mod.check(_make_profile())
-    # Native resolution should only report info, no warnings
-    assert all(f.severity != Severity.CRITICAL for f in result.findings)
+def test_apple_silicon_native_and_scaling_are_read():
+    _, r = _check(APPLE_SILICON)
+    info = [f for f in r.findings if f.data["check"] == "display_info"]
+    assert len(info) == 2
+    builtin, external = info
+    assert builtin.data["native_resolution"] == "3024x1964"
+    assert external.data["native_resolution"] == "2560x1440"
+    assert external.data["scaling_mode"] == "Default"
+    for f in info:
+        assert "Unknown" not in f.description
+    assert all(f.severity == Severity.INFO for f in r.findings)
 
 
-def test_screen_resolution_scaled_m2():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_scaled_resolution_m2()):
-        result = mod.check(_make_profile())
-    # Scaled resolution on M2 (integrated GPU) should trigger warning
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_apple_silicon_never_gets_integrated_gpu_scaling_advice():
+    scaled = APPLE_SILICON.replace("2560 x 1440 @ 120.00Hz", "1920 x 1080 @ 120.00Hz")
+    _, r = _check(scaled)
+    assert not [f for f in r.findings if f.data["check"] == "scaled_with_integrated_gpu"]
 
 
-def test_screen_resolution_more_space():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_more_space_scaling()):
-        result = mod.check(_make_profile())
-    # More Space scaling should be detected as scaled
-    assert any("More Space" in str(f.data) for f in result.findings)
+def test_intel_scaled_retina_is_reported_as_info():
+    _, r = _check(INTEL_SCALED)
+    f = [x for x in r.findings if x.data["check"] == "scaled_with_integrated_gpu"]
+    assert len(f) == 1 and f[0].severity == Severity.INFO
+    assert f[0].data["resolution"] == "1680x1050"
+    assert f[0].data["native_resolution"] == "2560x1600"
 
 
-def test_screen_resolution_external_native():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_external_display_native()):
-        result = mod.check(_make_profile())
-    # Native external display should not trigger warnings
-    assert all(f.severity != Severity.CRITICAL for f in result.findings)
+def test_intel_retina_default_is_not_scaled():
+    _, r = _check(INTEL_DEFAULT)
+    assert not [x for x in r.findings if x.data["check"] == "scaled_with_integrated_gpu"]
 
 
-def test_screen_resolution_intel_iris_scaled():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_intel_iris_scaled()):
-        result = mod.check(_make_profile())
-    # Scaled on Intel Iris should trigger warning
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_unreadable_is_unsupported_not_clean():
+    _, r = _check("", returncode=1)
+    assert r.supported is False and r.unsupported_reason
 
 
-def test_screen_resolution_amd_radeon():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_amd_radeon()):
-        result = mod.check(_make_profile())
-    # Discrete GPU should not trigger warning even if scaled
-    # (only integrated GPUs are problematic)
-    assert all(f.severity != Severity.WARNING for f in result.findings)
+def test_fix_is_informational():
+    mod, r = _check(INTEL_SCALED)
+    fix = mod.fix(r, Mode.AUTO)
+    assert fix.all_succeeded and len(fix.actions) > 0
+    assert all("Unknown" not in a.description for a in fix.actions)
 
 
-def test_screen_resolution_fix_is_informational():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_scaled_resolution_m2()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-    # fix() should always succeed with informational messages
-    assert fix.all_succeeded
-    # Should have at least one action for any finding
-    if check.has_issues:
-        assert len(fix.actions) > 0
-
-
-def test_screen_resolution_report():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_native_resolution()):
-        check = mod.check(_make_profile())
-        report = mod.report(check)
-    assert "screen_resolution_scaling" in report
+def test_report():
+    mod, r = _check(APPLE_SILICON)
+    assert "screen_resolution_scaling" in mod.report(r)

@@ -1,5 +1,7 @@
-import subprocess
-from datetime import datetime
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
 
 from rescue.models import (
     Action,
@@ -12,6 +14,7 @@ from rescue.models import (
     Severity,
     SystemProfile,
 )
+from rescue.command import run as run_command
 from rescue.module_base import ModuleBase
 
 
@@ -28,54 +31,93 @@ class Module(ModuleBase):
         "security.certificate_audit.expired_certificates",
         "security.certificate_audit.user_root_cas",
         "security.certificate_audit.total_certificates",
+        "security.certificate_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
-        # List system keychain certificates
-        system_certs = self._get_system_certificates()
+        system = self._read_keychain("/Library/Keychains/System.keychain")
+        login_path = self._login_keychain_path()
+        login = self._read_keychain(login_path)
+
+        if system is None and login is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "The Mac's certificate lists could not be read, so nothing "
+                    "was checked."
+                ),
+            )
+
+        system_certs, system_bad = system if system else ([], 0)
+        login_certs, login_bad = login if login else ([], 0)
+        if system is None:
+            not_checked.append("the System keychain could not be read")
+        if login is None:
+            not_checked.append("your login keychain could not be read")
+        if system_bad or login_bad:
+            not_checked.append(
+                f"{system_bad + login_bad} certificate(s) could not be opened"
+            )
         total_cert_count = len(system_certs)
 
-        # Check for expired certificates
-        expired_certs = self._find_expired_certificates(system_certs)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        expired_certs = [
+            {"name": c["name"], "expiry": c["expiry"].strftime("%Y-%m-%d")}
+            for c in system_certs
+            if c["expiry"] < now
+        ]
         if expired_certs:
-            cert_names = ", ".join(
-                [c.get("name", "Unknown") for c in expired_certs]
-            )
+            cert_names = ", ".join(c["name"] for c in expired_certs)
             findings.append(
                 Finding(
                     title=(
                         f"Your Mac has {len(expired_certs)} expired security certificate(s)"
                     ),
                     description=(
-                        f"We found {len(expired_certs)} expired certificates: {cert_names}. "
+                        f"We found {len(expired_certs)} expired certificates in the "
+                        f"System keychain: {cert_names}. "
                         "A certificate is a digital ID that proves a website or app is "
                         "who it says it is. Expired ones aren't trusted for anything any "
                         "more, so this is just clutter.\n\n"
                         "What to do: Nothing. You can leave them, or delete them in "
                         "Keychain Access if you like a tidy list."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.certificate_audit.expired_certificates",
                     data={
                         "check": "expired_certificates",
                         "count": len(expired_certs),
-                        "certificates": [
-                            {"name": c.get("name"), "expiry": c.get("expiry")}
-                            for c in expired_certs
-                        ],
+                        "certificates": expired_certs,
                     },
                 )
             )
 
-        # Check for user-installed root CAs in login keychain
-        user_root_cas = self._get_user_installed_root_cas()
+        # Self-signed certificates in the login keychain that this account has
+        # explicitly told macOS to trust (those are the ones that can matter).
+        user_root_cas = []
+        self_signed = [
+            c for c in login_certs if c["issuer"] and c["issuer"] == c["subject"]
+        ]
+        if self_signed:
+            trusted = self._user_trusted_names()
+            if trusted is None:
+                not_checked.append(
+                    "which of your own certificates are trusted could not be read"
+                )
+            else:
+                user_root_cas = [
+                    {"name": c["name"]}
+                    for c in self_signed
+                    if c["name"] in trusted or c["subject"] in trusted
+                ]
         if user_root_cas:
-            ca_names = ", ".join(
-                [ca.get("name", "Unknown") for ca in user_root_cas]
-            )
+            ca_names = ", ".join(ca["name"] for ca in user_root_cas)
             findings.append(
                 Finding(
                     title=(
@@ -83,7 +125,8 @@ class Module(ModuleBase):
                     ),
                     description=(
                         f"We found {len(user_root_cas)} custom certificates in your personal "
-                        f"account: {ca_names}. These are 'root' certificates that tell "
+                        f"account that your account has told the Mac to trust: {ca_names}. "
+                        "These are 'root' certificates that tell "
                         "your Mac to trust specific websites or apps. If you work for "
                         "a company that manages your Mac, these are likely normal. However, "
                         "if you don't work for a company, or you don't recognize these "
@@ -109,8 +152,24 @@ class Module(ModuleBase):
                 )
             )
 
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some certificates couldn't be checked",
+                    description=(
+                        "Part of the certificate check could not run: "
+                        + "; ".join(not_checked)
+                        + ". That part is not checked, which is not the same as clean."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.certificate_audit.couldnt_check",
+                    data={"check": "couldnt_check", "reasons": not_checked},
+                )
+            )
+
         # Flag INFO for total certificate count
-        if total_cert_count > 0:
+        if system is not None and total_cert_count > 0:
             findings.append(
                 Finding(
                     title=f"Certificates in your system: {total_cert_count}",
@@ -178,166 +237,98 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_system_certificates(self) -> list[dict]:
-        """Get list of certificates in System keychain."""
+    # ---- reading the keychains -------------------------------------------------
+    # `security find-certificate -a -p <keychain>` prints every certificate in
+    # the keychain as PEM. (The old `-c ""` form prints nothing on current macOS.)
+
+    def _run(self, args: list[str], input: str | None = None):
+        return run_command(args, timeout=20, input=input)
+
+    def _read_keychain(self, path: str) -> tuple[list[dict], int] | None:
+        """(certificates, number we could not read) or None if unreadable.
+
+        `find-certificate` exits 0 with NO output for a path that doesn't exist
+        or isn't a keychain, so first make sure it is a real, readable keychain
+        (`show-keychain-info` fails with rc 49/50 otherwise).
+        """
+        if not (os.path.isfile(path) and os.access(path, os.R_OK)):
+            return None
+        info = self._run(["security", "show-keychain-info", path])
+        if not info.ok:
+            return None
+        result = self._run(["security", "find-certificate", "-a", "-p", path])
+        if not result.ok:
+            return None
+        pems = re.findall(
+            r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+            result.stdout,
+            flags=re.S,
+        )
         certs = []
-        try:
-            result = subprocess.run(
-                [
-                    "security",
-                    "find-certificate",
-                    "-a",
-                    "-c",
-                    "",
-                    "-Z",
-                    "/Library/Keychains/System.keychain",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                # Parse output to extract certificate information
-                # Format: sha1: <hash> "<certificate name>"
-                lines = result.stdout.split("\n")
-                for line in lines:
-                    line = line.strip()
-                    if '"' in line:
-                        # Extract certificate name from quotes
-                        parts = line.split('"')
-                        if len(parts) >= 2:
-                            cert_name = parts[1]
-                            if cert_name:
-                                certs.append({"name": cert_name})
-        except OSError:
-            pass
-        return certs
+        unreadable = 0
+        for pem in pems:
+            info = self._describe(pem)
+            if info is None:
+                unreadable += 1
+            else:
+                certs.append(info)
+        if pems and not certs:
+            return None
+        return certs, unreadable
 
-    def _find_expired_certificates(self, certs: list[dict]) -> list[dict]:
-        """Find expired certificates by checking their expiry dates."""
-        expired = []
-        for cert in certs:
-            expiry_date = self._get_certificate_expiry(cert.get("name", ""))
-            if expiry_date and expiry_date < datetime.now():
-                expired.append({
-                    "name": cert.get("name"),
-                    "expiry": expiry_date.strftime("%Y-%m-%d"),
-                })
-        return expired
+    def _login_keychain_path(self) -> str:
+        """The user's login keychain, as macOS reports it (falls back to the usual path)."""
+        result = self._run(["security", "login-keychain"])
+        if result.ok:
+            m = re.search(r'"([^"]+)"', result.stdout)
+            if m:
+                return m.group(1)
+        return str(Path.home() / "Library" / "Keychains" / "login.keychain-db")
 
-    def _get_certificate_expiry(self, cert_name: str) -> datetime | None:
-        """Get expiry date of a certificate by name."""
-        try:
-            result = subprocess.run(
-                [
-                    "security",
-                    "find-certificate",
-                    "-c",
-                    cert_name,
-                    "-p",
-                    "/Library/Keychains/System.keychain",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                # Use openssl to extract expiry date from PEM
-                openssl_result = subprocess.run(
-                    ["openssl", "x509", "-noout", "-enddate"],
-                    input=result.stdout,
-                    capture_output=True,
-                    text=True,
-                )
-                if openssl_result.returncode == 0:
-                    # Parse "notAfter=<date>" format
-                    output = openssl_result.stdout.strip()
-                    if output.startswith("notAfter="):
-                        date_str = output.replace("notAfter=", "")
-                        # Parse date (format: "Jan 15 10:30:00 2024 GMT")
-                        try:
-                            return datetime.strptime(
-                                date_str, "%b %d %H:%M:%S %Y %Z"
-                            )
-                        except ValueError:
-                            # Try without timezone
-                            try:
-                                return datetime.strptime(
-                                    date_str.split()[0:3] + [date_str.split()[3]],
-                                    "%b %d %H:%M:%S %Y",
-                                )
-                            except (ValueError, IndexError):
-                                pass
-        except OSError:
-            pass
-        return None
+    def _describe(self, pem: str) -> dict | None:
+        result = self._run(
+            ["openssl", "x509", "-noout", "-enddate", "-issuer", "-subject"],
+            input=pem + "\n",
+        )
+        if not result.ok:
+            return None
+        issuer = subject = ""
+        expiry = None
+        for line in result.stdout.splitlines():
+            if line.startswith("issuer="):
+                issuer = line[len("issuer="):].strip()
+            elif line.startswith("subject="):
+                subject = line[len("subject="):].strip()
+            elif line.startswith("notAfter="):
+                expiry = self._parse_date(line[len("notAfter="):].strip())
+        if not subject or expiry is None:
+            return None
+        return {
+            "name": self._common_name(subject),
+            "subject": subject,
+            "issuer": issuer,
+            "expiry": expiry,
+        }
 
-    def _get_user_installed_root_cas(self) -> list[dict]:
-        """Get list of user-installed root CA certificates in login keychain."""
-        root_cas = []
+    @staticmethod
+    def _parse_date(text: str) -> datetime | None:
+        # openssl prints e.g. "Jan 23 00:55:34 2024 GMT" (day is space-padded).
         try:
-            result = subprocess.run(
-                [
-                    "security",
-                    "find-certificate",
-                    "-a",
-                    "-c",
-                    "",
-                    "-Z",
-                    "/Library/Keychains/login.keychain-db",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                # Parse certificate names - Format: sha1: <hash> "<certificate name>"
-                lines = result.stdout.split("\n")
-                for line in lines:
-                    line = line.strip()
-                    if '"' in line:
-                        parts = line.split('"')
-                        if len(parts) >= 2:
-                            cert_name = parts[1]
-                            if cert_name:
-                                # Check if this is a root CA
-                                if self._is_root_ca(cert_name):
-                                    root_cas.append({"name": cert_name})
-        except OSError:
-            pass
-        return root_cas
+            return datetime.strptime(" ".join(text.split()), "%b %d %H:%M:%S %Y %Z")
+        except ValueError:
+            return None
 
-    def _is_root_ca(self, cert_name: str) -> bool:
-        """Check if a certificate is a root CA (issuer == subject)."""
-        try:
-            result = subprocess.run(
-                [
-                    "security",
-                    "find-certificate",
-                    "-c",
-                    cert_name,
-                    "-p",
-                    "/Library/Keychains/login.keychain-db",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                # Use openssl to check if issuer == subject
-                openssl_result = subprocess.run(
-                    ["openssl", "x509", "-noout", "-issuer", "-subject"],
-                    input=result.stdout,
-                    capture_output=True,
-                    text=True,
-                )
-                if openssl_result.returncode == 0:
-                    lines = openssl_result.stdout.split("\n")
-                    issuer = ""
-                    subject = ""
-                    for line in lines:
-                        if line.startswith("issuer="):
-                            issuer = line.replace("issuer=", "").strip()
-                        elif line.startswith("subject="):
-                            subject = line.replace("subject=", "").strip()
-                    # Root CA if issuer == subject
-                    return issuer == subject and issuer != ""
-        except OSError:
-            pass
-        return False
+    @staticmethod
+    def _common_name(subject: str) -> str:
+        m = re.search(r"CN\s*=\s*([^,/]+)", subject)
+        return (m.group(1).strip() if m else subject)[:120]
+
+    def _user_trusted_names(self) -> set[str] | None:
+        """Names of certificates this account has explicitly set trust for."""
+        result = self._run(["security", "dump-trust-settings"])
+        text = (result.stdout or "") + (result.stderr or "")
+        if "No Trust Settings were found" in text:
+            return set()
+        if not result.ok:
+            return None
+        return {m.strip() for m in re.findall(r"^Cert \d+:\s*(.+)$", result.stdout, flags=re.M)}

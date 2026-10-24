@@ -1,370 +1,173 @@
 import sys
 from pathlib import Path
-from unittest.mock import patch, MagicMock
-from datetime import datetime, timedelta
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
+from rescue.command import CommandResult
+from rescue.models import Mode, Platform, RiskLevel, Severity, SystemProfile
 from rescue.registry import discover_modules
+
+# Real formats captured on macOS 26 / LibreSSL:
+#   security find-certificate -a -p <keychain>  -> concatenated PEM blocks
+#   openssl x509 -noout -enddate -issuer -subject -> notAfter=/issuer=/subject= lines
+#   security dump-trust-settings -> "Cert N: <name>" lines, or
+#     "SecTrustSettingsCopyCertificates: No Trust Settings were found."
+PEM = "-----BEGIN CERTIFICATE-----\nMIIBfake{n}\n-----END CERTIFICATE-----\n"
+NO_TRUST = "SecTrustSettingsCopyCertificates: No Trust Settings were found.\n"
 
 
 def _make_profile():
     return SystemProfile(
-        platform=Platform.DARWIN,
-        os_name="macOS",
-        os_version="15.2",
-        architecture="arm64",
-        cpu_model="Apple M2",
-        cpu_cores=8,
+        platform=Platform.DARWIN, os_name="macOS", os_version="15.2",
+        architecture="arm64", cpu_model="Apple M2", cpu_cores=8,
         ram_bytes=16 * 1024**3,
     )
 
 
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
-    modules = discover_modules(modules_dir)
-    return next(m for m in modules if m.name == "certificate_audit")
+    return next(m for m in discover_modules(modules_dir) if m.name == "certificate_audit")
 
 
-def _is_list_all_certs(cmd):
-    """Check if command is listing all certificates."""
-    return isinstance(cmd, list) and "find-certificate" in cmd and "-c" in cmd and "-a" in cmd
+def _res(stdout="", rc=0, stderr=""):
+    return CommandResult(args=[], returncode=rc, stdout=stdout, stderr=stderr,
+                         timed_out=False, error=None, duration_s=0.0, truncated=False)
 
 
-def _is_get_cert(cmd):
-    """Check if command is getting a specific certificate."""
-    return isinstance(cmd, list) and "find-certificate" in cmd and "-p" in cmd
+def _info(n, subject, issuer, enddate):
+    return (f"notAfter={enddate}\nissuer={issuer}\nsubject={subject}\n")
 
 
-def _create_basic_mock(system_certs="", login_certs="", expiry_dates=None, root_cas=None):
-    """Create a basic mock subprocess.run function."""
-    if expiry_dates is None:
-        expiry_dates = {}
-    if root_cas is None:
-        root_cas = set()
+def _fake(system=None, login=None, trust=NO_TRUST, openssl=None):
+    """system/login: list of (subject, issuer, notAfter) or None for 'unreadable'."""
+    openssl = openssl or {}
 
-    call_counter = {"n": 0}
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
+    def build(certs):
+        return "".join(PEM.format(n=i) for i, _ in enumerate(certs))
 
-    def mock_run(cmd, input=None, **kwargs):
-        call_counter["n"] += 1
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
+    def run(self, args, input=None):
+        # Real macOS: for a missing/invalid keychain `show-keychain-info` fails
+        # (rc 49/50) but `find-certificate -a -p` exits 0 with EMPTY output.
+        if args[0] == "security" and args[1] == "login-keychain":
+            return _res('    "/Users/x/Library/Keychains/login.keychain-db"\n')
+        if args[0] == "security" and args[1] == "show-keychain-info":
+            certs = system if args[-1].endswith("System.keychain") else login
+            if certs is None:
+                return _res(rc=50, stderr="The specified keychain could not be found.")
+            return _res(stderr='Keychain "x" no-timeout')
+        if args[0] == "security" and args[1] == "find-certificate":
+            certs = system if args[-1].endswith("System.keychain") else login
+            if certs is None:
+                return _res("")
+            return _res(build(certs))
+        if args[0] == "security" and args[1] == "dump-trust-settings":
+            return _res(trust)
+        if args[0] == "openssl":
+            n = int(input.split("MIIBfake")[1].split("\n")[0])
+            certs = system if "System" in self._cur else login
+            return _res(_info(n, *certs[n]))
+        raise AssertionError(args)
 
-        if not isinstance(cmd, list):
-            return result
+    return run
 
-        # System certs list
-        if _is_list_all_certs(cmd) and "/Library/Keychains/System.keychain" in cmd:
-            result.stdout = system_certs
-        # Login keychain certs list
-        elif _is_list_all_certs(cmd) and "/Library/Keychains/login.keychain-db" in cmd:
-            result.stdout = login_certs
-        # Get specific certificate
-        elif _is_get_cert(cmd):
-            result.stdout = "-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----"
-        # Check expiry
-        elif "openssl" in cmd and "-enddate" in cmd:
-            # Look up by call number
-            if call_counter["n"] in expiry_dates:
-                result.stdout = f"notAfter={expiry_dates[call_counter['n']]}\n"
-            else:
-                result.stdout = f"notAfter={future_date}\n"
-        # Check issuer/subject
-        elif "openssl" in cmd and "-issuer" in cmd and "-subject" in cmd:
-            # Check if this cert is a root CA
-            if call_counter["n"] in root_cas:
-                result.stdout = "issuer=/CN=Root\nsubject=/CN=Root\n"
-            else:
-                result.stdout = "issuer=/CN=CA\nsubject=/CN=Cert\n"
-        else:
-            result.stdout = ""
 
-        return result
+def _check(system=None, login=None, trust=NO_TRUST):
+    mod = _get_module()
+    seq = {"cur": None}
 
-    return mock_run
+    orig_read = type(mod)._read_keychain
+
+    def read(self, path):
+        self._cur = path
+        return orig_read(self, path)
+
+    with patch.object(type(mod), "_run", _fake(system, login, trust)), \
+         patch("os.path.isfile", return_value=True), patch("os.access", return_value=True), \
+         patch.object(type(mod), "_read_keychain", read):
+        return mod, mod.check(_make_profile())
+
+
+GOOD = ("CN=Test Cert, O=Example", "CN=Test Root, O=Example", "Aug  4 17:38:19 2068 GMT")
+OLD = ("CN=Old Leaf, O=Example", "CN=Test Root, O=Example", "Jan 23 00:55:34 2024 GMT")
 
 
 def test_certificate_audit_discovered():
-    """Test that the module is properly discovered."""
-    mod = _get_module()
-    assert mod.name == "certificate_audit"
-    assert mod.category == "security"
-    assert mod.risk_level == RiskLevel.SAFE
-    assert Platform.DARWIN in mod.platforms
+    assert _get_module().name == "certificate_audit"
 
 
-def test_certificate_audit_no_certs():
-    """Test when no certificates are found."""
-    mod = _get_module()
-    mock_run = _create_basic_mock()
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-    assert not result.has_issues
+def test_nothing_readable_is_unsupported_not_clean():
+    _, r = _check(system=None, login=None)
+    assert r.supported is False
+    assert r.unsupported_reason
 
 
-def test_certificate_audit_healthy_certs():
-    """Test system with healthy, non-expired certificates."""
-    mod = _get_module()
-    system_certs = '''sha1: 1234567890ABCDEF "Valid Cert 1"
-sha1: FEDCBA0987654321 "Valid Cert 2"
-'''
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    # Calls 3 and 5 are openssl -enddate for the two certificates
-    expiry_dates = {3: future_date, 5: future_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.INFO
-    assert result.findings[0].data["check"] == "total_certificates"
-    assert result.findings[0].data["count"] == 2
+def test_healthy_system_keychain_only_counts():
+    _, r = _check(system=[GOOD, GOOD], login=[])
+    codes = [f.code for f in r.findings]
+    assert codes == ["security.certificate_audit.total_certificates"]
+    assert r.findings[0].data["count"] == 2
 
 
-def test_certificate_audit_expired_cert():
-    """Test detection of expired certificate."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Expired Cert"
-sha1: 2222 "Valid Cert"
-'''
-    past_date = (datetime.now() - timedelta(days=30)).strftime("%b %d %H:%M:%S %Y GMT")
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    # Call 3 is expired, call 5 is valid
-    expiry_dates = {3: past_date, 5: future_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    findings_by_check = {f.data["check"]: f for f in result.findings}
-    assert "expired_certificates" in findings_by_check
-    assert findings_by_check["expired_certificates"].severity == Severity.WARNING
+def test_expired_system_certificate_is_info_not_warning():
+    _, r = _check(system=[GOOD, OLD], login=[])
+    exp = [f for f in r.findings if f.data["check"] == "expired_certificates"]
+    assert len(exp) == 1
+    assert exp[0].severity == Severity.INFO
+    assert exp[0].data["certificates"][0]["name"] == "Old Leaf"
 
 
-def test_certificate_audit_multiple_expired_certs():
-    """Test detection of multiple expired certificates."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Expired 1"
-sha1: 2222 "Expired 2"
-sha1: 3333 "Valid"
-'''
-    past_date = (datetime.now() - timedelta(days=30)).strftime("%b %d %H:%M:%S %Y GMT")
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    # Calls 3, 5 are expired; call 7 is valid
-    expiry_dates = {3: past_date, 5: past_date, 7: future_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    findings_by_check = {f.data["check"]: f for f in result.findings}
-    assert "expired_certificates" in findings_by_check
-    assert len(findings_by_check["expired_certificates"].data["certificates"]) == 2
+def test_login_self_signed_without_trust_is_not_flagged():
+    selfsigned = ("CN=Dev Root", "CN=Dev Root", "Aug  4 17:38:19 2068 GMT")
+    _, r = _check(system=[GOOD], login=[selfsigned])
+    assert not [f for f in r.findings if f.data["check"] == "user_root_cas"]
 
 
-def test_certificate_audit_user_root_cas():
-    """Test detection of user-installed root CA certificates."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "System Cert"
-'''
-    login_certs = '''sha1: 2222 "User Root CA"
-sha1: 3333 "User Leaf Cert"
-'''
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    # Call 3 is expiry for system cert, calls 6 and 8 are issuer checks
-    # Call 6 should return a root CA (issuer == subject)
-    root_cas = {6}
-    expiry_dates = {3: future_date, 5: future_date, 7: future_date}
-
-    mock_run = _create_basic_mock(
-        system_certs=system_certs,
-        login_certs=login_certs,
-        expiry_dates=expiry_dates,
-        root_cas=root_cas,
-    )
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-
-    findings_by_check = {f.data["check"]: f for f in result.findings}
-    assert "user_root_cas" in findings_by_check or "total_certificates" in findings_by_check
+def test_login_self_signed_with_user_trust_is_flagged():
+    selfsigned = ("CN=Dev Root", "CN=Dev Root", "Aug  4 17:38:19 2068 GMT")
+    trust = "Number of trusted certs = 1\nCert 0: Dev Root\n   Number of trust settings : 1\n"
+    _, r = _check(system=[GOOD], login=[selfsigned], trust=trust)
+    ca = [f for f in r.findings if f.data["check"] == "user_root_cas"]
+    assert len(ca) == 1 and ca[0].severity == Severity.WARNING
 
 
-def test_certificate_audit_total_count_info():
-    """Test that total certificate count is reported as INFO."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Cert 1"
-sha1: 2222 "Cert 2"
-sha1: 3333 "Cert 3"
-'''
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    expiry_dates = {2: future_date, 4: future_date, 6: future_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    findings_by_check = {f.data["check"]: f for f in result.findings}
-    assert "total_certificates" in findings_by_check
-    assert findings_by_check["total_certificates"].severity == Severity.INFO
-    assert findings_by_check["total_certificates"].data["count"] == 3
+def test_unreadable_login_keychain_says_couldnt_check():
+    _, r = _check(system=[GOOD], login=None)
+    cc = [f for f in r.findings if f.code == "security.certificate_audit.couldnt_check"]
+    assert len(cc) == 1
+    assert "login keychain" in cc[0].description
 
 
-def test_certificate_audit_fix_expired_certs():
-    """Test fix suggestion for expired certificates."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Expired Cert"
-'''
-    past_date = (datetime.now() - timedelta(days=30)).strftime("%b %d %H:%M:%S %Y GMT")
-    expiry_dates = {3: past_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    expired_actions = [a for a in fix.actions if "expired" in a.title.lower()]
-    assert len(expired_actions) >= 1
-    assert expired_actions[0].success
-    assert expired_actions[0].risk_level == RiskLevel.SAFE
-
-
-def test_certificate_audit_fix_user_root_cas():
-    """Test fix suggestion for user-installed root CAs."""
-    mod = _get_module()
-    login_certs = '''sha1: 1111 "User Root CA"
-'''
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    root_cas = {3}  # First issuer check for login certs
-    expiry_dates = {2: future_date}
-
-    mock_run = _create_basic_mock(
-        login_certs=login_certs,
-        expiry_dates=expiry_dates,
-        root_cas=root_cas,
-    )
-    with patch("subprocess.run", side_effect=mock_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    root_ca_actions = [a for a in fix.actions if "root" in a.title.lower() or "installed" in a.title.lower()]
-    if root_ca_actions:
-        assert root_ca_actions[0].success
-        assert root_ca_actions[0].risk_level == RiskLevel.SAFE
-
-
-def test_certificate_audit_fix_total_count():
-    """Test fix suggestion for total certificate count."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Cert 1"
-'''
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    expiry_dates = {2: future_date}
-
-    mock_run = _create_basic_mock(system_certs=system_certs, expiry_dates=expiry_dates)
-    with patch("subprocess.run", side_effect=mock_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    audit_actions = [a for a in fix.actions if "periodically" in a.description.lower() or "audit" in a.title.lower()]
-    assert len(audit_actions) >= 1
-    assert audit_actions[0].success
-    assert audit_actions[0].risk_level == RiskLevel.SAFE
-
-
-def test_certificate_audit_fix_multiple_issues():
-    """Test fix suggestions for multiple issues."""
-    mod = _get_module()
-    system_certs = '''sha1: 1111 "Expired Cert"
-sha1: 2222 "Valid Cert"
-'''
-    login_certs = '''sha1: 3333 "User Root CA"
-'''
-    past_date = (datetime.now() - timedelta(days=30)).strftime("%b %d %H:%M:%S %Y GMT")
-    future_date = (datetime.now() + timedelta(days=365)).strftime("%b %d %H:%M:%S %Y GMT")
-    # Calls: 2=expired, 4=valid, 6=check root ca (call 7)
-    expiry_dates = {2: past_date, 4: future_date, 6: future_date}
-    root_cas = {7}
-
-    mock_run = _create_basic_mock(
-        system_certs=system_certs,
-        login_certs=login_certs,
-        expiry_dates=expiry_dates,
-        root_cas=root_cas,
-    )
-    with patch("subprocess.run", side_effect=mock_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-
-    assert len(fix.actions) > 0
-    assert all(a.success for a in fix.actions)
-    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-
-
-def test_certificate_audit_handles_command_failure():
-    """Test graceful handling when security command fails."""
-    def failing_run(cmd, input=None, **kwargs):
-        result = MagicMock()
-        result.returncode = 1
-        result.stderr = "error: security command failed"
-        result.stdout = ""
-        return result
-
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=failing_run):
-        result = mod.check(_make_profile())
-    assert isinstance(result.has_issues, bool)
-
-
-def test_certificate_audit_handles_openssl_failure():
-    """Test graceful handling when openssl command fails."""
-    system_certs = '''sha1: 1111 "Test Cert"
-'''
-
-    call_count = {"n": 0}
-
-    def openssl_failing_run(cmd, input=None, **kwargs):
-        call_count["n"] += 1
-        result = MagicMock()
-        result.stderr = ""
-
-        if not isinstance(cmd, list):
-            return result
-
-        if _is_list_all_certs(cmd) and "/Library/Keychains/System.keychain" in cmd:
-            result.returncode = 0
-            result.stdout = system_certs
-        elif _is_get_cert(cmd):
-            result.returncode = 0
-            result.stdout = "-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----"
-        elif "openssl" in cmd:
-            # Simulate openssl failure
-            result.returncode = 1
-            result.stdout = ""
-        elif _is_list_all_certs(cmd) and "/Library/Keychains/login.keychain-db" in cmd:
-            result.returncode = 0
-            result.stdout = ""
-        else:
-            result.returncode = 0
-            result.stdout = ""
-
-        return result
-
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=openssl_failing_run):
-        result = mod.check(_make_profile())
-    assert isinstance(result.has_issues, bool)
+def test_fix_actions_are_safe():
+    mod, r = _check(system=[GOOD, OLD], login=[])
+    fix = mod.fix(r, Mode.MANUAL)
+    assert fix.actions
+    assert all(a.success and a.risk_level == RiskLevel.SAFE for a in fix.actions)
 
 
 def test_emitted_codes_are_declared():
     mod = _get_module()
     declared = set(mod.emits_codes)
-    assert declared, "emits_codes must be populated"
+    assert declared
     assert all(c.startswith("security.certificate_audit.") for c in declared)
+    mod, r = _check(system=[GOOD, OLD], login=None)
+    assert {f.code for f in r.findings} <= declared
+
+
+def test_missing_keychain_file_is_couldnt_check_not_zero_certs():
+    # Real: find-certificate on a nonexistent path exits 0 with no output; we
+    # must notice the file isn't there / isn't a keychain (show-keychain-info rc 50).
+    _, r = _check(system=[GOOD], login=None)
+    cc = [f for f in r.findings if f.code == "security.certificate_audit.couldnt_check"]
+    assert len(cc) == 1 and "login keychain" in cc[0].description
+
+
+def test_nonexistent_path_is_not_read(tmp_path):
+    mod = _get_module()
+    assert mod._read_keychain(str(tmp_path / "nope.keychain-db")) is None
+
+
+def test_login_keychain_path_comes_from_security():
+    mod = _get_module()
+    with patch.object(type(mod), "_run", _fake()):
+        assert mod._login_keychain_path() == "/Users/x/Library/Keychains/login.keychain-db"

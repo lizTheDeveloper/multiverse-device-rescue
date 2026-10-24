@@ -37,7 +37,19 @@ class Module(ModuleBase):
 
         # Check if FileVault is enabled
         fv_status = self._run_fdesetup_status()
-        is_fv_enabled = "on" in fv_status.lower()
+        status_low = fv_status.lower()
+        is_fv_enabled = "filevault is on" in status_low or "encryption in progress" in status_low
+        is_fv_off = "filevault is off" in status_low
+
+        if not is_fv_enabled and not is_fv_off:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "FileVault's status could not be read, so nothing was checked."
+                ),
+            )
 
         # If FileVault is off, report INFO status
         if not is_fv_enabled:
@@ -137,7 +149,7 @@ class Module(ModuleBase):
         all_users = self._get_all_system_users()
         enabled_set = set()
 
-        if enabled_users and all_users:
+        if enabled_users is not None and enabled_users and all_users:
             # Filter to real accounts (remove system accounts and root)
             real_all_users = {
                 u for u in all_users
@@ -182,7 +194,7 @@ class Module(ModuleBase):
                     f"FileVault is enabled. "
                     f"Personal recovery key: {_key_word(has_personal_key)}. "
                     f"Institutional recovery key: {_key_word(has_institutional_key)}. "
-                    f"Enabled users: {', '.join(sorted(enabled_set)) if enabled_users else 'none detected'}."
+                    f"Enabled users: {', '.join(sorted(enabled_set)) if enabled_users is not None else 'couldn' + chr(39) + 't be read (macOS only lists them for an administrator)'}."
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -192,7 +204,7 @@ class Module(ModuleBase):
                     "fv_enabled": True,
                     "personal_recovery_key": has_personal_key,
                     "institutional_recovery_key": has_institutional_key,
-                    "enabled_users": sorted(enabled_set) if enabled_users else [],
+                    "enabled_users": sorted(enabled_set) if enabled_users else ([] if enabled_users is not None else None),
                 },
             )
         )
@@ -315,27 +327,33 @@ class Module(ModuleBase):
         except Exception:
             return "unknown"
 
-    def _run_fdesetup_list(self) -> list[str]:
-        """Get list of FileVault-enabled users."""
+    def _run_fdesetup_list(self) -> "list[str] | None":
+        """FileVault-enabled users; None if `fdesetup list` could not run.
+
+        Without root it prints "Error: This command requires root access." and
+        exits non-zero -- that is "couldn't read", not "no users".
+        """
         try:
             result = subprocess.run(
                 ["fdesetup", "list"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                # fdesetup list returns "username,uuid" pairs, one per line
-                users = []
-                for line in result.stdout.strip().split("\n"):
-                    if line:
-                        # Extract username (before comma)
-                        username = line.split(",")[0].strip()
-                        if username:
-                            users.append(username)
-                return users
-            return []
         except Exception:
-            return []
+            return None
+        if result.returncode != 0 or "requires root" in (result.stdout + result.stderr):
+            return None
+        # "username,uuid" pairs, one per line
+        users = []
+        for line in result.stdout.strip().split("\n"):
+            username = line.split(",")[0].strip() if line else ""
+            if username:
+                users.append(username)
+        # FileVault can't be on with nobody able to unlock it, so an empty
+        # list means the output wasn't what we expected.
+        return users or None
 
     def _get_all_system_users(self) -> list[str]:
         """Get all user accounts on the system."""

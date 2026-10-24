@@ -40,7 +40,15 @@ class Module(ModuleBase):
         # Get Docker disk usage
         docker_usage = self._get_docker_disk_usage()
         if docker_usage is None:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "Docker is installed but isn't running (or didn't answer), so "
+                    "its disk use was not checked. Start Docker and run this again."
+                ),
+            )
 
         total_usage_gb = docker_usage["total_bytes"] / (1024 ** 3)
 
@@ -52,6 +60,14 @@ class Module(ModuleBase):
 
         # Check Docker VM disk size
         vm_disk_size = self._get_docker_vm_disk_size()
+
+        not_checked = []
+        if dangling_images is None:
+            not_checked.append("unused images")
+            dangling_images = 0
+        if stopped_containers is None:
+            not_checked.append("stopped containers")
+            stopped_containers = 0
 
         # Flag WARNING if Docker disk usage exceeds 20GB
         if total_usage_gb > DOCKER_DISK_WARNING_GB:
@@ -161,6 +177,22 @@ class Module(ModuleBase):
                         "size_bytes": vm_disk_size,
                         "size_formatted": _fmt_bytes(vm_disk_size),
                     },
+                )
+            )
+
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Part of the Docker check couldn't run",
+                    description=(
+                        "Docker answered the disk-use question but not for: "
+                        + ", ".join(not_checked)
+                        + ". Those weren't checked, which is not the same as having none."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.docker_cleanup.couldnt_check",
+                    data={"type": "couldnt_check", "not_checked": not_checked},
                 )
             )
 
@@ -324,7 +356,7 @@ class Module(ModuleBase):
         except (subprocess.SubprocessError, TimeoutError, OSError):
             return None
 
-    def _get_dangling_images(self) -> int:
+    def _get_dangling_images(self) -> "int | None":
         """Check dangling images via 'docker images -f dangling=true -q'."""
         try:
             result = subprocess.run(
@@ -334,15 +366,15 @@ class Module(ModuleBase):
                 timeout=10,
             )
             if result.returncode != 0:
-                return 0
+                return None
 
             # Count lines in output (each line is an image ID)
             lines = result.stdout.strip().split("\n")
             return len([line for line in lines if line])
         except (subprocess.SubprocessError, TimeoutError, OSError):
-            return 0
+            return None
 
-    def _get_stopped_containers(self) -> int:
+    def _get_stopped_containers(self) -> "int | None":
         """Check stopped containers via 'docker ps -a -f status=exited -q'."""
         try:
             result = subprocess.run(
@@ -352,13 +384,13 @@ class Module(ModuleBase):
                 timeout=10,
             )
             if result.returncode != 0:
-                return 0
+                return None
 
             # Count lines in output (each line is a container ID)
             lines = result.stdout.strip().split("\n")
             return len([line for line in lines if line])
         except (subprocess.SubprocessError, TimeoutError, OSError):
-            return 0
+            return None
 
     def _get_docker_vm_disk_size(self) -> int | None:
         """Check Docker VM disk size at ~/Library/Containers/com.docker.docker."""

@@ -441,3 +441,39 @@ class TestDockerCleanupFix:
                 fix = mod.fix(check, Mode.MANUAL)
                 # fix() should not call subprocess.run
                 mock_run.assert_not_called()
+
+
+class TestDockerInstalledButNotRunning:
+    """Real Docker CLI with the daemon stopped: `docker system df` exits 1 with
+    'failed to connect to the docker API at unix:///.../docker.sock ...'."""
+
+    def _fake(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "which":
+                return _make_subprocess_result(stdout="/usr/local/bin/docker\n")
+            return _make_subprocess_result(
+                returncode=1,
+                stderr="failed to connect to the docker API at unix:///var/run/docker.sock; "
+                       "check if the path is correct and if the daemon is running",
+            )
+        return fake_run
+
+    def test_not_running_is_not_reported_as_clean(self):
+        mod = _get_module()
+        with patch("subprocess.run", side_effect=self._fake()):
+            result = mod.check(_make_profile())
+        assert result.supported is False
+        assert "isn't running" in result.unsupported_reason
+
+    def test_partial_failure_adds_couldnt_check(self):
+        mod = _get_module()
+        base = _fake_run_docker_healthy()
+
+        def fake(cmd, **kw):
+            if cmd[:2] == ["docker", "images"]:
+                return _make_subprocess_result(returncode=1, stderr="error")
+            return base(cmd, **kw)
+        with patch("subprocess.run", side_effect=fake):
+            result = mod.check(_make_profile())
+        cc = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+        assert len(cc) == 1 and "unused images" in cc[0].description

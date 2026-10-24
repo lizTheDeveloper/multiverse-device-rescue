@@ -32,6 +32,7 @@ class Module(ModuleBase):
         "security.suspicious_processes.suspicious_names",
         "security.suspicious_processes.high_cpu",
         "security.suspicious_processes.unsigned_apps",
+        "security.suspicious_processes.couldnt_check",
         "security.suspicious_processes.all_clean",
     ]
 
@@ -69,7 +70,12 @@ class Module(ModuleBase):
         # Get all running processes
         processes = self._get_processes()
         if not processes:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason="The list of running programs could not be read, so nothing was checked.",
+            )
 
         malware_procs = []
         suspicious_path_procs = []
@@ -117,7 +123,7 @@ class Module(ModuleBase):
                 pass
 
         # Check for unsigned apps in /Applications
-        unsigned_apps = self._get_unsigned_apps()
+        unsigned_apps, partial_apps, broken_apps, not_verified = self._get_unsigned_apps()
         for app_path, app_name in unsigned_apps:
             unsigned_app_procs.append({"path": app_path, "name": app_name})
 
@@ -222,15 +228,63 @@ class Module(ModuleBase):
                 )
             )
 
-        if unsigned_app_procs:
+        if not_verified:
+            names = ", ".join(a["name"] for a in not_verified[:15])
+            more = f" and {len(not_verified) - 15} more" if len(not_verified) > 15 else ""
             findings.append(
                 Finding(
-                    title=f"Apps without a signature: {len(unsigned_app_procs)}",
+                    title=f"Couldn't fully check {len(not_verified)} app(s)",
                     description=(
-                        f"Found {len(unsigned_app_procs)} app(s) in /Applications without a bundle ID "
-                        f"(unsigned or suspicious): "
-                        f"{', '.join(p['name'] for p in unsigned_app_procs)}. "
-                        "Consider verifying or removing these."
+                        "Checking an app's signature in depth takes a while for big "
+                        "apps, so this check stopped after a time limit. These apps "
+                        "were not checked in depth: " + names + more + ". That is "
+                        "not the same as them being fine."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.suspicious_processes.couldnt_check",
+                    data={"check": "couldnt_check", "apps": [a["name"] for a in not_verified]},
+                )
+            )
+
+        if unsigned_app_procs or broken_apps or partial_apps:
+            parts = []
+            if unsigned_app_procs:
+                parts.append(
+                    f"{len(unsigned_app_procs)} app(s) in /Applications have no "
+                    "code signature at all: "
+                    + ", ".join(p["name"] for p in unsigned_app_procs)
+                    + ". Many small and open-source apps are unsigned; that alone "
+                    "doesn't mean they're harmful."
+                )
+            if partial_apps:
+                parts.append(
+                    f"{len(partial_apps)} app(s) are signed but part of them is not "
+                    "(a helper program or one processor version): "
+                    + ", ".join(p["name"] for p in partial_apps)
+                    + ". That is common and usually harmless."
+                )
+            if broken_apps:
+                parts.append(
+                    f"{len(broken_apps)} app(s) have a signature that no longer "
+                    "matches their files: "
+                    + ", ".join(p["name"] for p in broken_apps)
+                    + ". This often happens after an app updates itself or is "
+                    "edited, and can be harmless."
+                )
+            title_bits = []
+            if unsigned_app_procs:
+                title_bits.append(f"{len(unsigned_app_procs)} without a signature")
+            if partial_apps:
+                title_bits.append(f"{len(partial_apps)} partly unsigned")
+            if broken_apps:
+                title_bits.append(f"{len(broken_apps)} with a signature that doesn't match")
+            findings.append(
+                Finding(
+                    title="Apps: " + ", ".join(title_bits),
+                    description=(
+                        " ".join(parts)
+                        + " If you don't recognize one, check with its publisher."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -238,6 +292,8 @@ class Module(ModuleBase):
                     data={
                         "check": "unsigned_apps",
                         "apps": unsigned_app_procs,
+                        "broken_signature_apps": broken_apps,
+                        "partly_unsigned_apps": partial_apps,
                     },
                 )
             )
@@ -340,12 +396,12 @@ class Module(ModuleBase):
                 )
 
             elif check == "unsigned_apps":
-                app_names = ", ".join(a["name"] for a in apps)
+                app_names = ", ".join(a["name"] for a in apps + finding.data.get("broken_signature_apps", []))
                 actions.append(
                     Action(
-                        title=f"Review unsigned apps: {app_names}",
+                        title=f"Review apps with signature problems: {app_names}",
                         description=(
-                            f"These apps in /Applications lack proper bundle IDs: {app_names}\n"
+                            f"These apps in /Applications are unsigned or no longer match their signature: {app_names}\n"
                             "Verify these applications through their publishers. "
                             "If untrusted, delete them from /Applications."
                         ),
@@ -408,40 +464,89 @@ class Module(ModuleBase):
             return True
         return False
 
-    def _get_unsigned_apps(self) -> list[tuple[str, str]]:
-        """Check for unsigned apps in /Applications.
+    # Total time the deep (hash-everything) signature check may use. A scan gives
+    # this whole module 60 s, and verifying a big app can take 20 s on its own.
+    VERIFY_BUDGET_SECONDS = 15.0
 
-        Returns list of (path, app_name) tuples.
+    def _get_unsigned_apps(self) -> tuple[list, list, list, list]:
+        """Look at every app in /Applications.
+
+        Step 1 (fast, ~30 ms per app): `codesign -dv` on the bundle. If the app's
+        own signature is missing it is "unsigned"; if codesign says part of it is
+        unsigned ("In subcomponent:" / "In architecture:") it is "partial".
+        Step 2 (slow, hashes the whole app): `codesign --verify` on the rest,
+        within VERIFY_BUDGET_SECONDS in total, to find "broken" seals.
+
+        Returns (unsigned, partial, broken, not_verified). unsigned is a list of
+        (path, name); the others are lists of dicts with path and name.
+        not_verified are apps the deep check did not get to or that timed out.
         """
-        unsigned_apps = []
+        import time
+
+        unsigned: list[tuple[str, str]] = []
+        partial: list[dict] = []
+        broken: list[dict] = []
+        not_verified: list[dict] = []
         try:
             apps_dir = Path("/Applications")
             if not apps_dir.exists():
-                return unsigned_apps
-
-            for app_path in apps_dir.glob("*.app"):
-                # Check if app has a bundle ID by looking at Info.plist
-                info_plist = app_path / "Contents" / "Info.plist"
-                if info_plist.exists():
-                    try:
-                        result = subprocess.run(
-                            [
-                                "defaults",
-                                "read",
-                                str(info_plist.parent.parent),
-                                "CFBundleIdentifier",
-                            ],
-                            capture_output=True,
-                            text=True,
-                        )
-                        if result.returncode != 0:
-                            unsigned_apps.append((str(app_path), app_path.name))
-                    except OSError:
-                        # If we can't read it, consider it unsigned
-                        unsigned_apps.append((str(app_path), app_path.name))
+                return unsigned, partial, broken, not_verified
+            apps = sorted(apps_dir.glob("*.app"))
         except OSError:
-            pass
-        except Exception:
-            pass
+            return unsigned, partial, broken, not_verified
 
-        return unsigned_apps
+        def partly(err: str) -> bool:
+            return "in subcomponent:" in err or "in architecture:" in err
+
+        signed = []
+        for app_path in apps:
+            entry = {"path": str(app_path), "name": app_path.name}
+            try:
+                r = subprocess.run(
+                    ["codesign", "-dv", str(app_path)],
+                    capture_output=True, text=True, timeout=10,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                not_verified.append(entry)
+                continue
+            err = (r.stderr or "").lower()
+            if "not signed at all" in err:
+                if partly(err):
+                    partial.append(entry)
+                else:
+                    unsigned.append((str(app_path), app_path.name))
+            else:
+                signed.append(entry)
+
+        deadline = time.monotonic() + self.VERIFY_BUDGET_SECONDS
+        for i, entry in enumerate(signed):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                not_verified.extend(signed[i:])
+                break
+            try:
+                r = subprocess.run(
+                    ["codesign", "--verify", entry["path"]],
+                    capture_output=True, text=True,
+                    timeout=min(remaining, 20),
+                    stdin=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                not_verified.append(entry)
+                continue
+            except (OSError, subprocess.SubprocessError):
+                not_verified.append(entry)
+                continue
+            if r.returncode == 0:
+                continue
+            err = (r.stderr or "").lower()
+            if "not signed at all" in err and partly(err):
+                partial.append(entry)
+            elif "sealed resource" in err or "invalid signature" in err or "modified" in err:
+                broken.append(entry)
+            elif "not signed at all" in err:
+                unsigned.append((entry["path"], entry["name"]))
+            else:
+                not_verified.append(entry)
+        return unsigned, partial, broken, not_verified

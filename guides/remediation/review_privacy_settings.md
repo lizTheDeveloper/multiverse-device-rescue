@@ -3,10 +3,8 @@ title: "Review privacy settings"
 estimated_time: "15 minutes"
 platforms: [macos]
 remediates:
-  - security.privacy_audit.location_services
   - security.privacy_audit.personalized_ads
   - security.privacy_audit.analytics
-  - security.privacy_audit.significant_locations
   - security.privacy_audit.siri_suggestions
   - security.privacy_permissions_audit.camera_access
   - security.privacy_permissions_audit.microphone_access
@@ -19,10 +17,8 @@ remediates:
   - security.privacy_permissions_audit.camera_microphone_combo
   - security.privacy_permissions_audit.screen_accessibility_combo
 steps_for:
-  security.privacy_audit.location_services: [1]
   security.privacy_audit.personalized_ads: [2]
   security.privacy_audit.analytics: [3]
-  security.privacy_audit.significant_locations: [4]
   security.privacy_audit.siri_suggestions: [5]
   security.privacy_permissions_audit.camera_access: [6]
   security.privacy_permissions_audit.microphone_access: [6]

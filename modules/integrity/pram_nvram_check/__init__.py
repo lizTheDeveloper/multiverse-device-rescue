@@ -32,6 +32,21 @@ class Module(ModuleBase):
         if startup_disk is None:
             findings.append(
                 Finding(
+                    title="Couldn't read your startup disk setting",
+                    description=(
+                        "This check could not read which disk your Mac starts from, "
+                        "so it doesn't know whether one is selected. You can look in "
+                        "System Settings > General > Startup Disk."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.pram_nvram_check.couldnt_check",
+                    data={"check": "couldnt_check", "what": "startup_disk"},
+                )
+            )
+        elif startup_disk == "":
+            findings.append(
+                Finding(
                     title="Your Mac does not have a startup disk selected",
                     description=(
                         "Your Mac does not currently have a startup disk selected. This "
@@ -47,7 +62,7 @@ class Module(ModuleBase):
                     data={"check": "startup_disk_not_set"},
                 )
             )
-        elif startup_disk:
+        else:
             findings.append(
                 Finding(
                     title="Your startup disk",
@@ -60,51 +75,65 @@ class Module(ModuleBase):
 
         # Check boot-args
         boot_args = self._get_boot_args()
-        if boot_args is not None:
-            # Check for unusual kernel flags
-            unusual_flags = self._check_unusual_boot_flags(boot_args)
-            if unusual_flags:
+        if boot_args is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read your startup settings",
+                    description=(
+                        "This check could not read the boot-args startup setting, so "
+                        "it doesn't know whether any special startup flags are set."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.pram_nvram_check.couldnt_check",
+                    data={"check": "couldnt_check", "what": "boot_args"},
+                )
+            )
+        else:
+            security_flags, dev_flags = self._check_unusual_boot_flags(boot_args)
+            if security_flags:
                 findings.append(
                     Finding(
-                        title=f"Unusual startup settings found: {', '.join(unusual_flags)}",
+                        title=f"Security protections are switched off at startup: {', '.join(security_flags)}",
                         description=(
-                            "We found some unusual settings in your Mac's startup instructions: "
-                            f"{', '.join(unusual_flags)}. These are special codes usually "
-                            "used by developers for testing. They are not part of a normal "
-                            "setup and can sometimes slow down your Mac or change how "
-                            "it boots.\n\n"
+                            "We found startup settings that turn off Mac security checks: "
+                            f"{', '.join(security_flags)}. Developers sometimes set these, "
+                            "but malware can also use them to run unsigned code.\n\n"
                             "What to do: If you didn't add these yourself, ask a technical "
-                            "helper to remove them with 'sudo nvram -d boot-args', which "
-                            "clears only these startup settings, then restart."
+                            "helper to clear them with 'sudo nvram -d boot-args', then restart."
                         ),
                         severity=Severity.WARNING,
                         category=self.category,
-                        data={"check": "unusual_boot_args", "flags": unusual_flags},
+                        data={"check": "unusual_boot_args", "flags": security_flags},
                     )
                 )
-            else:
+            if dev_flags:
+                findings.append(
+                    Finding(
+                        title=f"Developer startup flags found: {', '.join(dev_flags)}",
+                        description=(
+                            "Your Mac's startup instructions include developer flags: "
+                            f"{', '.join(dev_flags)}. These are used for testing and "
+                            "troubleshooting (for example, showing text while starting up). "
+                            "They aren't a security problem by themselves.\n\n"
+                            "What to do: If you didn't add these yourself, ask a technical "
+                            "helper to clear them with 'sudo nvram -d boot-args', then restart."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        data={"check": "dev_boot_args", "flags": dev_flags},
+                    )
+                )
+            if not security_flags and not dev_flags:
                 findings.append(
                     Finding(
                         title="Your startup settings look normal",
-                        description=f"Boot args: {boot_args if boot_args.strip() else '(none)'}",
+                        description=f"Boot args: {boot_args if boot_args.strip() else '(none set)'}",
                         severity=Severity.INFO,
                         category=self.category,
                         data={"check": "boot_args_normal", "args": boot_args},
                     )
                 )
-
-        # Check system audio volume
-        audio_volume = self._get_audio_volume()
-        if audio_volume is not None:
-            findings.append(
-                Finding(
-                    title="Your system audio volume",
-                    description=f"NVRAM SystemAudioVolume: {audio_volume}",
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={"check": "audio_volume", "volume": audio_volume},
-                )
-            )
 
         # Check for crash/panic indicators
         crash_indicators = self._check_crash_indicators()
@@ -150,16 +179,16 @@ class Module(ModuleBase):
                         success=True,
                     )
                 )
-            elif check == "unusual_boot_args":
+            elif check in ("unusual_boot_args", "dev_boot_args"):
                 actions.append(
                     Action(
-                        title="Reset NVRAM/PRAM",
+                        title="Clear the startup flags",
                         description=(
-                            "Unusual boot arguments have been detected in NVRAM. You can reset the NVRAM (Parameter RAM) by:\n"
-                            "1. Shut down your Mac completely\n"
-                            "2. Power on and immediately hold Command + Option + P + R\n"
-                            "3. Hold these keys until you see the Apple logo and startup screen appear twice, or hear the startup sound twice (on older Macs)\n"
-                            "Your NVRAM will be reset to default values, which may resolve boot-related issues."
+                            "Startup flags are stored in NVRAM as 'boot-args'. A technical "
+                            "helper can clear them with 'sudo nvram -d boot-args' and a restart. "
+                            "(On an Intel Mac, holding Command + Option + P + R while it "
+                            "starts also resets NVRAM; Apple Silicon Macs have no such key "
+                            "combination.)"
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -169,68 +198,64 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_startup_disk(self) -> str | None:
-        """Get the selected startup disk via bless."""
+        """The startup disk from `bless --info --getBoot`; None if unreadable,
+        "" if bless ran but reported none."""
         try:
             result = subprocess.run(
                 ["bless", "--info", "--getBoot"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            output = result.stdout.strip()
-            if output:
-                return output
-            else:
-                return None
         except (OSError, subprocess.SubprocessError):
             return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip()
 
     def _get_boot_args(self) -> str | None:
-        """Get boot-args from NVRAM."""
+        """boot-args from NVRAM: the string, "" if not set, None if unreadable.
+
+        When the variable isn't set, nvram exits 1 with
+        "nvram: Error getting variable - 'boot-args': (iokit/common) data was not found".
+        """
         try:
             result = subprocess.run(
                 ["nvram", "boot-args"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            output = result.stdout.strip()
-            if output and "boot-args" in output:
-                # Parse "boot-args\t<value>"
-                parts = output.split("\t", 1)
-                if len(parts) > 1:
-                    return parts[1]
-            return ""
         except (OSError, subprocess.SubprocessError):
             return None
-
-    def _check_unusual_boot_flags(self, boot_args: str) -> list[str]:
-        """Check for unusual boot flags like -v, -x, debug, etc."""
-        unusual_flags = []
-        # List of flags that typically indicate debugging/development
-        suspicious_flags = ["-v", "-x", "-s", "debug", "pmuflags"]
-        for flag in suspicious_flags:
-            if flag in boot_args:
-                unusual_flags.append(flag)
-        return unusual_flags
-
-    def _get_audio_volume(self) -> str | None:
-        """Get SystemAudioVolume from NVRAM."""
-        try:
-            result = subprocess.run(
-                ["nvram", "-xp"],
-                capture_output=True,
-                text=True,
-            )
-            # Parse plist output
-            if result.stdout:
-                try:
-                    nvram_dict = plistlib.loads(result.stdout.encode())
-                    if isinstance(nvram_dict, dict):
-                        return nvram_dict.get("SystemAudioVolume", None)
-                except Exception:
-                    pass
-        except (OSError, subprocess.SubprocessError):
-            pass
+        out = result.stdout.strip()
+        if result.returncode == 0 and out.startswith("boot-args"):
+            parts = out.split("\t", 1)
+            return parts[1] if len(parts) > 1 else ""
+        if "data was not found" in (result.stderr or "") + out:
+            return ""
         return None
+
+    # Flags that switch off macOS code-signing / system protections.
+    _SECURITY_FLAGS = (
+        "amfi_get_out_of_my_way", "amfi", "cs_enforcement_disable",
+        "ssv_disable", "kext-dev-mode", "sip",
+    )
+    # Developer / troubleshooting flags.
+    _DEV_FLAGS = ("-v", "-x", "-s", "debug", "pmuflags")
+
+    def _check_unusual_boot_flags(self, boot_args: str) -> tuple[list[str], list[str]]:
+        """Split boot-args into (security-disabling flags, developer flags)."""
+        security, dev = [], []
+        for token in boot_args.split():
+            name = token.split("=", 1)[0]
+            if name in self._SECURITY_FLAGS:
+                security.append(token)
+            elif name in self._DEV_FLAGS:
+                dev.append(token)
+        return security, dev
 
     def _check_crash_indicators(self) -> list[str]:
         """Check for NVRAM variables indicating previous crashes."""
@@ -278,7 +303,6 @@ class Module(ModuleBase):
                         important_keys = [
                             "efi-boot-device",
                             "efi-boot-device-data",
-                            "SystemAudioVolume",
                             "IOKitPersonalities",
                         ]
                         for key in important_keys:
@@ -286,10 +310,10 @@ class Module(ModuleBase):
                                 value = nvram_dict[key]
                                 # Convert to string representation
                                 if isinstance(value, bytes):
-                                    try:
-                                        settings[key] = value.decode("utf-8", errors="replace")[:50]
-                                    except Exception:
-                                        settings[key] = "<binary>"
+                                    text = value.decode("utf-8", errors="replace")
+                                    settings[key] = (
+                                        text[:50] if text.isprintable() else "<binary data>"
+                                    )
                                 elif isinstance(value, (dict, list)):
                                     settings[key] = f"<{type(value).__name__}>"
                                 else:

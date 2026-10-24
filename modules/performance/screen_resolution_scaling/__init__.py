@@ -27,39 +27,45 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        try:
-            display_info, gpu_info = self._get_display_and_gpu_info()
-        except Exception as e:
-            return CheckResult(module_name=self.name, findings=findings)
+        display_info, gpu_info = self._get_display_and_gpu_info()
 
         if not display_info:
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "The Mac's display settings could not be read (no screen "
+                    "was reported), so nothing was checked."
+                ),
+            )
 
         has_integrated_gpu = self._has_integrated_gpu(gpu_info)
-        gpu_type = gpu_info.get("gpu_type", "Unknown")
+        gpu_type = gpu_info.get("gpu_type")
 
         for display in display_info:
-            resolution = display.get("resolution", "Unknown")
-            native_resolution = display.get("native_resolution", "Unknown")
+            resolution = display.get("resolution")
+            native_resolution = display.get("native_resolution")
             is_scaled = display.get("is_scaled", False)
-            scaling_mode = display.get("scaling_mode", "Unknown")
+            scaling_mode = display.get("scaling_mode")
 
-            # WARNING: scaled resolution on integrated graphics
+            # Scaled (non-default) resolution on an older Intel integrated GPU.
+            # Apple Silicon Macs share one pool of memory, so this doesn't apply.
             if is_scaled and has_integrated_gpu:
                 findings.append(
                     Finding(
                         title=f"Your display is set to a scaled resolution ({resolution})",
                         description=(
-                            f"Your screen is currently showing {resolution}, which is "
-                            "a scaled setting, while your Mac has integrated graphics "
-                            f"({gpu_type}). Scaling makes images look larger by using "
-                            "extra video memory, which can slow down your Mac, especially "
-                            f"if it is older. Your screen's natural size is {native_resolution}.\n\n"
-                            "What to do: Go to System Settings > Displays. Select your "
-                            "monitor, then choose the resolution labeled 'Default' or "
-                            "'Native' to stop the scaling and improve speed."
+                            f"Your screen is set to look like {resolution}, which is "
+                            "not the default setting for its "
+                            f"{native_resolution} panel, and your Mac has integrated "
+                            f"graphics ({gpu_type}). Scaled settings make the graphics "
+                            "chip draw extra pixels, which can slow down an older Mac.\n\n"
+                            "What to do: Only if your Mac feels slow, go to System "
+                            "Settings > Displays, select the screen, and choose the "
+                            "'Default' setting."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "scaled_with_integrated_gpu",
@@ -70,18 +76,19 @@ class Module(ModuleBase):
                     )
                 )
 
-            # INFO: Report current display configuration
+            parts = []
+            if resolution:
+                parts.append(f"Looks like: {resolution}")
+            if native_resolution:
+                parts.append(f"Panel resolution: {native_resolution}")
+            if scaling_mode:
+                parts.append(f"Scaling: {scaling_mode}")
+            if gpu_type:
+                parts.append(f"GPU: {gpu_type}")
             findings.append(
                 Finding(
                     title="Display configuration",
-                    description=(
-                        f"Current resolution: {resolution}, "
-                        f"Native resolution: {native_resolution}, "
-                        f"Scaling mode: {scaling_mode}, "
-                        f"GPU: {gpu_type}. "
-                        "If using a scaled (non-native) resolution on older hardware, "
-                        "consider switching to native resolution for optimal performance."
-                    ),
+                    description=", ".join(parts) + "." if parts else "No details were reported for this display.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={
@@ -101,8 +108,8 @@ class Module(ModuleBase):
         for finding in findings.findings:
             check = finding.data.get("check")
             if check == "scaled_with_integrated_gpu":
-                gpu_type = finding.data.get("gpu_type", "Unknown")
-                native_res = finding.data.get("native_resolution", "Unknown")
+                gpu_type = finding.data.get("gpu_type") or "integrated graphics"
+                native_res = finding.data.get("native_resolution") or "the panel's default"
                 actions.append(
                     Action(
                         title="Switch to native display resolution",
@@ -129,10 +136,9 @@ class Module(ModuleBase):
                         title="Review display configuration",
                         description=(
                             "Your display is configured as follows:\n"
-                            f"  Resolution: {finding.data.get('resolution', 'Unknown')}\n"
-                            f"  Native Resolution: {finding.data.get('native_resolution', 'Unknown')}\n"
-                            f"  Scaling Mode: {finding.data.get('scaling_mode', 'Unknown')}\n"
-                            f"  GPU: {finding.data.get('gpu_type', 'Unknown')}\n\n"
+                            f"  Looks like: {finding.data.get('resolution') or 'not reported'}\n"
+                            f"  Panel resolution: {finding.data.get('native_resolution') or 'not reported'}\n"
+                            f"  Scaling: {finding.data.get('scaling_mode') or 'not reported'}\n\n"
                             "If your Mac has integrated graphics and you're experiencing "
                             "performance issues, consider switching to the native resolution "
                             "for your display. This is especially important on older Macs."
@@ -164,93 +170,90 @@ class Module(ModuleBase):
         return displays, gpu_info
 
     def _parse_display_and_gpu_output(self, output: str, displays: list, gpu_info: dict) -> None:
-        """Parse system_profiler SPDisplaysDataType output to extract display and GPU info."""
-        lines = output.split("\n")
-        current_display = None
+        """Parse system_profiler SPDisplaysDataType output.
+
+        Real format (macOS 26):
+            Displays:
+              Color LCD:
+                Resolution: 3024 x 1964 Retina
+              LG ULTRAGEAR:
+                Resolution: 2560 x 1440 (QHD/WQHD - Wide Quad High Definition)
+                UI Looks like: 2560 x 1440 @ 120.00Hz
+        "Resolution" is the panel's pixel size. "UI Looks like" (when present) is
+        the scaled size. A Retina panel's default is half the pixel size.
+        """
+        current = None
         in_display_section = False
 
-        for i, line in enumerate(lines):
-            line_stripped = line.strip()
+        def finish():
+            if current and current.get("native_resolution"):
+                displays.append(current)
 
-            # Extract GPU type from top-level GPU lines
-            if any(x in line for x in ["Chip:", "GPU:", "Graphics:", "Chipset Model:"]) and not line.startswith("          "):
-                if any(x in line for x in ["M1", "M2", "M3", "M4", "M5"]):
+        for line in output.split("\n"):
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+
+            # GPU type from the chipset line (indent 4-6, above the Displays list)
+            if not in_display_section and stripped.startswith(("Chipset Model:", "Chip:")):
+                if re.search(r"\bApple M\d", stripped):
                     gpu_info["gpu_type"] = "Apple Silicon"
                     gpu_info["is_integrated"] = True
-                elif "Intel" in line and "Iris" in line:
-                    gpu_info["gpu_type"] = "Intel Iris Graphics"
+                    gpu_info["is_apple_silicon"] = True
+                elif "Intel" in stripped:
+                    gpu_info["gpu_type"] = "Intel integrated graphics"
                     gpu_info["is_integrated"] = True
-                elif "Intel" in line and "UHD" in line:
-                    gpu_info["gpu_type"] = "Intel UHD Graphics"
-                    gpu_info["is_integrated"] = True
-                elif "Intel" in line and "HD" in line:
-                    gpu_info["gpu_type"] = "Intel HD Graphics"
-                    gpu_info["is_integrated"] = True
-                elif "AMD" in line or "Radeon" in line:
+                elif "AMD" in stripped or "Radeon" in stripped:
                     gpu_info["gpu_type"] = "AMD Radeon"
                     gpu_info["is_integrated"] = False
-                elif "NVIDIA" in line:
+                elif "NVIDIA" in stripped:
                     gpu_info["gpu_type"] = "NVIDIA"
                     gpu_info["is_integrated"] = False
+                continue
 
-            # Track if we're in the Displays section
-            if "Displays:" in line and ":" in line:
+            if stripped == "Displays:":
                 in_display_section = True
+                display_indent = None
+                continue
+            if not in_display_section or not stripped:
                 continue
 
-            # Detect actual display entries (those under Displays: with proper indentation)
-            if in_display_section and line_stripped and line.startswith("        ") and not line.startswith("          "):
-                # This is a display header like "Built-in Retina Display:"
-                if current_display and any(
-                    current_display.get(k) != "Unknown" for k in ["resolution", "scaling_mode"]
-                ):
-                    displays.append(current_display)
-                current_display = {
-                    "resolution": "Unknown",
-                    "native_resolution": "Unknown",
+            # A display header is the first indent level under "Displays:"
+            if display_indent is None:
+                display_indent = indent
+            if indent == display_indent and stripped.endswith(":"):
+                finish()
+                current = {
+                    "resolution": None,
+                    "native_resolution": None,
                     "is_scaled": False,
-                    "scaling_mode": "Unknown",
+                    "scaling_mode": None,
+                    "_retina": False,
                 }
-
-            if not current_display or not in_display_section:
+                continue
+            if current is None:
                 continue
 
-            # Extract resolution (looks like "2560 x 1600 Retina")
-            if "Resolution:" in line:
-                # Extract the resolution pattern
-                match = re.search(r"(\d+)\s*x\s*(\d+)", line_stripped)
-                if match:
-                    width = match.group(1)
-                    height = match.group(2)
-                    current_display["resolution"] = f"{width}x{height}"
-
-            # Extract scaling mode
-            if "Scaling:" in line:
-                # Scaling: Off or Scaling: On or similar
-                if "Off" in line or "Default" in line:
-                    current_display["scaling_mode"] = "Native"
-                    current_display["is_scaled"] = False
-                elif "On" in line or "Scaled" in line:
-                    current_display["scaling_mode"] = "Scaled"
-                    current_display["is_scaled"] = True
-                elif "More Space" in line:
-                    current_display["scaling_mode"] = "More Space (Scaled)"
-                    current_display["is_scaled"] = True
-
-            # Native resolution (if listed)
-            if "native resolution" in line.lower():
-                match = re.search(r"(\d+)\s*x\s*(\d+)", line_stripped)
-                if match:
-                    width = match.group(1)
-                    height = match.group(2)
-                    current_display["native_resolution"] = f"{width}x{height}"
-
-        # Don't forget the last display
-        if current_display and any(
-            current_display.get(k) != "Unknown" for k in ["resolution", "scaling_mode"]
-        ):
-            displays.append(current_display)
+            if stripped.startswith("Resolution:"):
+                m = re.search(r"(\d+)\s*x\s*(\d+)", stripped)
+                if m:
+                    current["native_resolution"] = f"{m.group(1)}x{m.group(2)}"
+                    current["_native"] = (int(m.group(1)), int(m.group(2)))
+                    current["_retina"] = "Retina" in stripped
+            elif stripped.startswith("UI Looks like:"):
+                m = re.search(r"(\d+)\s*x\s*(\d+)", stripped)
+                nat = current.get("_native")
+                if m and nat:
+                    w, h = int(m.group(1)), int(m.group(2))
+                    current["resolution"] = f"{w}x{h}"
+                    default = (nat[0] // 2, nat[1] // 2) if current["_retina"] else nat
+                    scaled = abs(w - default[0]) > 2 or abs(h - default[1]) > 2
+                    current["is_scaled"] = scaled
+                    current["scaling_mode"] = "Scaled (not the default)" if scaled else "Default"
+        finish()
+        for d in displays:
+            d.pop("_native", None)
+            d.pop("_retina", None)
 
     def _has_integrated_gpu(self, gpu_info: dict) -> bool:
         """Check if the system has integrated graphics."""
-        return gpu_info.get("is_integrated", False)
+        return gpu_info.get("is_integrated", False) and not gpu_info.get("is_apple_silicon", False)

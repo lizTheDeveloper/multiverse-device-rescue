@@ -230,3 +230,21 @@ def test_photos_library_check_fix_is_informational():
     # fix() should always succeed with informational messages
     assert fix.all_succeeded
     assert len(fix.actions) > 0
+
+
+# Real macOS 26: `defaults read com.apple.photolibraryd PQLCloudEnabled` exits 1
+# ("The domain/default pair ... does not exist") even when iCloud Photos is on.
+def test_unreadable_icloud_setting_is_not_reported_as_disabled(tmp_path):
+    mod = _get_module()
+    lib = tmp_path / "Pictures" / "Photos Library.photoslibrary"
+    lib.mkdir(parents=True)
+    with patch.object(Path, "home", return_value=tmp_path), \
+         patch("subprocess.run", side_effect=lambda *a, **k: _make_subprocess_result(returncode=1, stderr="does not exist")):
+        result = mod.check(_make_profile())
+    ic = [f for f in result.findings if f.data.get("check") == "icloud_photos"][0]
+    assert ic.data["enabled"] is None
+    assert "Disabled" not in ic.title and "couldn't tell" in ic.title
+    st = [f for f in result.findings if f.data.get("check") == "storage_optimization"][0]
+    assert "Unknown" not in st.title
+    fix = mod.fix(result, Mode.MANUAL)
+    assert not any("disabled" in a.title.lower() for a in fix.actions)

@@ -295,8 +295,9 @@ def test_disk_encryption_recovery_empty_fdesetup_list_does_not_crash():
     # Should still produce the INFO status summary without crashing.
     status_findings = [f for f in result.findings if f.data.get("check") == "disk_encryption_status"]
     assert len(status_findings) == 1
-    assert status_findings[0].data.get("enabled_users") == []
-    assert "none detected" in status_findings[0].description
+    assert status_findings[0].data.get("enabled_users") is None
+    assert "couldn't be read" in status_findings[0].description
+    assert "none detected" not in status_findings[0].description
     # No users_not_all_enabled finding should be raised since we couldn't
     # determine the enabled set (enabled_users was falsy).
     assert not any(f.data.get("check") == "users_not_all_enabled" for f in result.findings)
@@ -365,3 +366,36 @@ def test_macos26_recovery_key_needs_root_is_info_and_not_present():
     text = " ".join(f.description for f in result.findings)
     assert "recovery key: present" not in text
     assert "Personal recovery key: couldn't check" in text
+
+
+# Real macOS 26 without root: `fdesetup list` prints "Error: This command requires root
+# access." (exit status 11); `fdesetup status` works and prints "FileVault is On."
+def test_fdesetup_list_needing_root_is_not_reported_as_no_users():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        r = MagicMock(); r.stderr = ""; r.returncode = 0; r.stdout = ""
+        if cmd[:2] == ["fdesetup", "status"]:
+            r.stdout = "FileVault is On.\n"
+        elif cmd[:2] == ["fdesetup", "list"]:
+            r.returncode = 11
+            r.stdout = "Error: This command requires root access.\n"
+        elif cmd[:2] == ["fdesetup", "haspersonalrecoverykey"]:
+            r.returncode = 11
+            r.stdout = "Error: This command requires root access.\n"
+        elif cmd[0] == "dscl":
+            r.stdout = "daemon\nroot\nsomeone\n"
+        return r
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    st = [f for f in result.findings if f.data.get("check") == "disk_encryption_status"][0]
+    assert "couldn't be read" in st.description
+    assert "none" not in st.description.lower().split("enabled users:")[1]
+    assert not [f for f in result.findings if f.data.get("check") == "users_not_all_enabled"]
+
+
+def test_unreadable_filevault_status_is_unsupported():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError("no fdesetup"))):
+        result = mod.check(_make_profile())
+    assert result.supported is False

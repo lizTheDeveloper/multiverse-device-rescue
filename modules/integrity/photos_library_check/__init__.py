@@ -67,12 +67,22 @@ class Module(ModuleBase):
             )
         )
 
-        # Check iCloud Photos status
+        # Check iCloud Photos status (None = the setting could not be read)
         icloud_photos_enabled = self._is_icloud_photos_enabled()
+        if icloud_photos_enabled is None:
+            icloud_title = "iCloud Photos: couldn't tell"
+            icloud_desc = (
+                "This check could not read whether iCloud Photos is turned on. "
+                "You can see it in Photos > Settings > iCloud."
+            )
+        else:
+            word = "on" if icloud_photos_enabled else "off"
+            icloud_title = f"iCloud Photos: {'Enabled' if icloud_photos_enabled else 'Disabled'}"
+            icloud_desc = f"iCloud Photos is currently turned {word}."
         findings.append(
             Finding(
-                title=f"iCloud Photos: {'Enabled' if icloud_photos_enabled else 'Disabled'}",
-                description=f"iCloud Photo Library is currently {'enabled' if icloud_photos_enabled else 'disabled'}.",
+                title=icloud_title,
+                description=icloud_desc,
                 severity=Severity.INFO,
                 category=self.category,
                 data={"check": "icloud_photos", "enabled": icloud_photos_enabled},
@@ -83,18 +93,28 @@ class Module(ModuleBase):
         optimize_storage_enabled = self._is_optimize_storage_enabled()
         download_originals_enabled = self._is_download_originals_enabled()
 
-        storage_setting = "Unknown"
         if optimize_storage_enabled:
             storage_setting = "Optimize Storage"
         elif download_originals_enabled:
             storage_setting = "Download Originals"
+        elif optimize_storage_enabled is None and download_originals_enabled is None:
+            storage_setting = None
         else:
-            storage_setting = "Unknown"
+            storage_setting = "Not set"
 
+        if storage_setting is None:
+            storage_title = "Photos storage optimization: couldn't tell"
+            storage_desc = (
+                "This check could not read the Photos storage setting. "
+                "You can see it in Photos > Settings > iCloud."
+            )
+        else:
+            storage_title = f"Photos storage optimization: {storage_setting}"
+            storage_desc = f"Photos app storage setting is: {storage_setting}."
         findings.append(
             Finding(
-                title=f"Photos storage optimization: {storage_setting}",
-                description=f"Photos app storage setting is: {storage_setting}.",
+                title=storage_title,
+                description=storage_desc,
                 severity=Severity.INFO,
                 category=self.category,
                 data={
@@ -107,7 +127,7 @@ class Module(ModuleBase):
         )
 
         # Flag warning if library is very large and optimize storage is NOT enabled
-        if library_size_gb > 100 and not optimize_storage_enabled and icloud_photos_enabled:
+        if library_size_gb > 100 and optimize_storage_enabled is False and icloud_photos_enabled is True:
             findings.append(
                 Finding(
                     title=(
@@ -171,8 +191,21 @@ class Module(ModuleBase):
                 )
 
             elif check == "icloud_photos":
-                enabled = finding.data.get("enabled", False)
-                if enabled:
+                enabled = finding.data.get("enabled")
+                if enabled is None:
+                    actions.append(
+                        Action(
+                            title="Check iCloud Photos yourself",
+                            description=(
+                                "This check could not read the iCloud Photos setting. "
+                                "Open Photos > Settings (cmd+,) > iCloud to see whether "
+                                "'iCloud Photos' is ticked."
+                            ),
+                            risk_level=RiskLevel.SAFE,
+                            success=True,
+                        )
+                    )
+                elif enabled:
                     actions.append(
                         Action(
                             title="iCloud Photos is enabled",
@@ -260,50 +293,32 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _is_icloud_photos_enabled(self) -> bool:
-        """Check if iCloud Photos is enabled via defaults."""
+    def _read_flag(self, key: str) -> "bool | None":
+        """A com.apple.photolibraryd setting: True/False, or None if the key
+        isn't there (macOS doesn't store these where `defaults` can see them on
+        many Macs) or couldn't be read."""
         try:
             result = subprocess.run(
-                ["defaults", "read", "com.apple.photolibraryd", "PQLCloudEnabled"],
+                ["defaults", "read", "com.apple.photolibraryd", key],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                value = result.stdout.strip()
-                return value == "1"
-            return False
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip() == "1"
 
-    def _is_optimize_storage_enabled(self) -> bool:
-        """Check if Optimize Storage is enabled."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.photolibraryd", "CloudPhotoLibraryOptimizeStorageEnabled"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                value = result.stdout.strip()
-                return value == "1"
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
+    def _is_icloud_photos_enabled(self) -> "bool | None":
+        return self._read_flag("PQLCloudEnabled")
 
-    def _is_download_originals_enabled(self) -> bool:
-        """Check if Download Originals is enabled."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.photolibraryd", "CloudPhotoLibraryDownloadOriginalEnabled"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                value = result.stdout.strip()
-                return value == "1"
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
+    def _is_optimize_storage_enabled(self) -> "bool | None":
+        return self._read_flag("CloudPhotoLibraryOptimizeStorageEnabled")
+
+    def _is_download_originals_enabled(self) -> "bool | None":
+        return self._read_flag("CloudPhotoLibraryDownloadOriginalEnabled")
 
     def _get_dir_size(self, path: Path) -> int:
         """Recursively calculate directory size in bytes."""
