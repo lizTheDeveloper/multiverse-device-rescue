@@ -42,6 +42,7 @@ class Module(ModuleBase):
         profile_status = self._check_encrypted_dns_profiles()
         local_resolver = self._check_local_resolver()
         doh_status = self._check_doh_configuration()
+        via_vpn = self._dns_goes_through_tunnel()
 
         # Analyze DNS servers
         if dns_servers:
@@ -59,6 +60,15 @@ class Module(ModuleBase):
                     status="Encrypted DNS is set up",
                     is_encrypted=True,
                     source="Profile, resolver or system setting",
+                )
+
+            if via_vpn and not encryption_info["is_encrypted"]:
+                encryption_info = dict(
+                    encryption_info,
+                    status="Lookups go through your VPN",
+                    is_known_provider=False,
+                    provider_name=None,
+                    source="Main DNS server is reached through the VPN",
                 )
 
             # Add finding about DNS servers and encryption status
@@ -79,13 +89,34 @@ class Module(ModuleBase):
                         "encryption_status": encryption_info["status"],
                         "is_encrypted": encryption_info["is_encrypted"],
                         "provider": encryption_info.get("provider_name"),
+                        "via_vpn": bool(via_vpn),
                         "source": encryption_info["source"],
                     },
                 )
             )
 
             # Warn if using ISP DNS (unencrypted)
-            if not encryption_info["is_encrypted"]:
+            if not encryption_info["is_encrypted"] and via_vpn:
+                findings.append(
+                    Finding(
+                        title="Your web address lookups go through your VPN",
+                        description=(
+                            "Your Mac's main DNS server is reached through your VPN, so "
+                            "the VPN carries your web address lookups. The Wi-Fi or "
+                            "network you are on can't read them; the VPN service can. "
+                            "This is not a problem."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="network.dns_over_https_check.unencrypted_dns",
+                        data={
+                            "check": "unencrypted_dns",
+                            "servers": dns_servers,
+                            "via_vpn": True,
+                        },
+                    )
+                )
+            elif not encryption_info["is_encrypted"]:
                 findings.append(
                     Finding(
                         title="Your internet requests are not encrypted",
@@ -204,6 +235,7 @@ class Module(ModuleBase):
             and not profile_status["has_profile"]
             and not local_resolver["running"]
             and not doh_status["configured"]
+            and not via_vpn
         ):
             if not self._is_known_encrypted_provider(dns_servers):
                 findings.append(
@@ -338,6 +370,30 @@ class Module(ModuleBase):
             return servers
         except (subprocess.SubprocessError, Exception):
             return []
+
+    def _dns_goes_through_tunnel(self) -> bool:
+        """True if the Mac's main (unscoped, no-domain) DNS resolver is on a VPN tunnel."""
+        try:
+            result = subprocess.run(
+                ["scutil", "--dns"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+        except Exception:
+            return False
+        if result.returncode != 0:
+            return False
+        general = result.stdout.split("DNS configuration (for scoped queries)")[0]
+        for block in re.split(r"\n\s*resolver #\d+\s*\n", "\n" + general)[1:]:
+            if re.search(r"^\s*domain\s*:", block, re.M):
+                continue
+            if not re.search(r"nameserver\[\d+\]", block):
+                continue
+            iface = re.search(r"if_index\s*:\s*\d+\s*\((\S+)\)", block)
+            return bool(iface and iface.group(1).startswith(("utun", "ppp", "ipsec", "tun", "tap", "wg")))
+        return False
 
     def _analyze_dns_encryption(self, servers: list[str]) -> dict:
         """Analyze if DNS servers support encryption."""

@@ -522,3 +522,59 @@ def test_real_mac_plain_dns_to_quad9_is_not_called_encrypted():
     assert "Known encrypted" not in cfg.description
     assert not any(f.data["check"] == "encrypted_dns_profile" for f in result.findings)
     assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+# Real macOS 26 `scutil --dns` shape with a VPN carrying DNS (addresses replaced).
+_DNS_VIA_VPN = """DNS configuration
+
+resolver #1
+  nameserver[0] : 10.202.0.1
+  if_index : 28 (utun8)
+  flags    : Request A records
+  reach    : 0x00000003 (Reachable,Transient Connection)
+
+resolver #2
+  domain   : local
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  reach    : 0x00000000 (Not Reachable)
+  order    : 300000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 9.9.9.9
+  if_index : 14 (en0)
+  flags    : Scoped, Request A records
+  reach    : 0x00000002 (Reachable)
+
+resolver #2
+  nameserver[0] : 10.202.0.1
+  if_index : 28 (utun8)
+  flags    : Scoped, Request A records
+  reach    : 0x00000003 (Reachable,Transient Connection)
+"""
+
+
+def test_vpn_carrying_dns_is_not_described_as_isp_visible_or_quad9():
+    mod = _get_module()
+
+    def mock_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 0
+        result.stdout = _DNS_VIA_VPN if cmd[:2] == ["scutil", "--dns"] else ""
+        if cmd[0] == "profiles":
+            result.returncode = 1
+        return result
+
+    with patch("subprocess.run", side_effect=mock_run):
+        result = mod.check(_make_profile())
+
+    text = " ".join(f.title + " " + f.description for f in result.findings).lower()
+    assert "internet provider" not in text
+    assert "asks quad9" not in text
+    assert not any(f.data.get("check") == "encrypted_dns_provider" for f in result.findings)
+    assert "vpn" in text
+    cfg = next(f for f in result.findings if f.data.get("check") == "dns_configuration")
+    assert cfg.data["via_vpn"] is True
