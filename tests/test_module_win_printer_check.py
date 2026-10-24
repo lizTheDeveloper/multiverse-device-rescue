@@ -54,7 +54,7 @@ SERVICE_NAME: Spooler
         START_TYPE         : 2  AUTO_START
                 """
                 return result
-            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3] and "Get-PrintJob" not in cmd[-1]:
                 result.returncode = 0
                 printers = [
                     {
@@ -78,7 +78,7 @@ SERVICE_NAME: Spooler
                 result.returncode = 0
                 result.stdout = "HP LaserJet Pro"
                 return result
-            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[-1]:
                 result.returncode = 0
                 result.stdout = ""  # No print jobs
                 return result
@@ -158,7 +158,7 @@ SERVICE_NAME: Spooler
         START_TYPE         : 2  AUTO_START
                 """
                 return result
-            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3] and "Get-PrintJob" not in cmd[-1]:
                 result.returncode = 0
                 printers = [
                     {
@@ -182,7 +182,7 @@ SERVICE_NAME: Spooler
                 result.returncode = 0
                 result.stdout = ""
                 return result
-            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[-1]:
                 result.returncode = 0
                 result.stdout = ""
                 return result
@@ -212,7 +212,7 @@ SERVICE_NAME: Spooler
         START_TYPE         : 2  AUTO_START
                 """
                 return result
-            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3] and "Get-PrintJob" not in cmd[-1]:
                 result.returncode = 0
                 printers = [
                     {
@@ -229,7 +229,7 @@ SERVICE_NAME: Spooler
                 result.returncode = 0
                 result.stdout = "HP LaserJet"
                 return result
-            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[-1]:
                 result.returncode = 0
                 jobs = [
                     {
@@ -273,7 +273,7 @@ SERVICE_NAME: Spooler
         START_TYPE         : 2  AUTO_START
                 """
                 return result
-            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3] and "Get-PrintJob" not in cmd[-1]:
                 result.returncode = 0
                 result.stdout = ""  # No printers
                 return result
@@ -281,7 +281,7 @@ SERVICE_NAME: Spooler
                 result.returncode = 0
                 result.stdout = ""
                 return result
-            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[-1]:
                 result.returncode = 0
                 result.stdout = ""
                 return result
@@ -339,7 +339,7 @@ SERVICE_NAME: Spooler
         START_TYPE         : 2  AUTO_START
                 """
                 return result
-            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-Printer" in cmd[3] and "Get-PrintJob" not in cmd[-1]:
                 result.returncode = 0
                 printers = [
                     {
@@ -356,7 +356,7 @@ SERVICE_NAME: Spooler
                 result.returncode = 0
                 result.stdout = ""
                 return result
-            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[3]:
+            elif cmd[0] == "powershell" and "Get-PrintJob" in cmd[-1]:
                 result.returncode = 0
                 result.stdout = ""
                 return result
@@ -429,3 +429,29 @@ class TestPrinterStatusAsNumber(unittest.TestCase):
         offline = [f for f in result.findings if "Hall" in f.title or "Hall" in f.description]
         self.assertTrue(offline)
         self.assertFalse([f for f in result.findings if "Office" in f.title and f.severity == Severity.WARNING])
+
+
+class TestPrintJobQuery(unittest.TestCase):
+    def test_job_status_uses_job_flags_not_printer_status(self):
+        from modules.integrity.win_printer_check import _job_status_text, _job_is_stuck
+        self.assertEqual(_job_status_text(16), "Printing")
+        self.assertEqual(_job_status_text(8), "Spooling")
+        self.assertEqual(_job_status_text(4096 | 8192), "Complete, Retained")
+        self.assertFalse(_job_is_stuck("Printing"))
+        self.assertFalse(_job_is_stuck("Spooling, Retained"))
+        self.assertTrue(_job_is_stuck("Paused"))
+        self.assertTrue(_job_is_stuck("Printing, PaperOut"))
+
+    def test_query_enumerates_printers_and_failure_is_not_clean(self):
+        module = Module()
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(" ".join(cmd))
+            r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = ""
+            return r
+
+        with patch("subprocess.run", side_effect=run):
+            self.assertIsNone(module._get_print_jobs())
+        self.assertNotIn("-PrinterName '*'", seen[0])
+        self.assertIn("Get-Printer", seen[0])

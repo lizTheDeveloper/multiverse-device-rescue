@@ -176,7 +176,7 @@ class Module(ModuleBase):
                 )
 
                 # Flag WARNING for stuck jobs (not "completed" or "normal")
-                if job["status"].lower() not in ["completed", "normal", "printing"]:
+                if _job_is_stuck(job["status"]):
                     findings.append(
                         Finding(
                             title=f"A document is stuck waiting to print: {job['name']}",
@@ -399,24 +399,26 @@ class Module(ModuleBase):
 
     def _get_print_jobs(self) -> Optional[dict]:
         """Get print jobs from the queue."""
+        # Get-PrintJob does not accept wildcards: list the printers, then ask each.
+        ps_cmd = (
+            "@(Get-Printer -ErrorAction Stop | ForEach-Object { "
+            "Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue } | "
+            "Select-Object @{N='Name';E={$_.DocumentName}}, @{N='Id';E={$_.Id}}, PrinterName, "
+            "@{N='Status';E={[string]$_.JobStatus}}) | ConvertTo-Json"
+        )
         try:
-            ps_cmd = (
-                "Get-PrintJob -PrinterName '*' | "
-                "Select-Object Name, Id, PrinterName, @{Name='Status';Expression={$_.JobStatus}} | "
-                "ConvertTo-Json"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_print_jobs_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        return _parse_print_jobs_info(result.stdout)
 
 
 def _parse_service_status(output: str) -> dict:
@@ -508,7 +510,7 @@ def _parse_print_jobs_info(json_output: str) -> dict:
             name = job.get("Name", "Unknown")
             job_id = job.get("Id", "Unknown")
             printer_name = job.get("PrinterName", "Unknown")
-            status = _status_text(job.get("Status"))
+            status = _job_status_text(job.get("Status"))
 
             info["jobs"].append(
                 {
@@ -551,3 +553,28 @@ def _status_text(value) -> str:
     if isinstance(value, int):
         return _PRINTER_STATUS_NAMES.get(value, f"status code {value}")
     return str(value)
+
+
+# PrintJobStatus flags (Microsoft Learn: PrintJob.JobStatus). Not the printer status enum.
+_JOB_STATUS_FLAGS = {
+    1: "Paused", 2: "Error", 4: "Deleting", 8: "Spooling", 16: "Printing", 32: "Offline",
+    64: "PaperOut", 128: "Printed", 256: "Deleted", 512: "BlockedDeviceQueue",
+    1024: "UserIntervention", 2048: "Restarted", 4096: "Complete", 8192: "Retained",
+    16384: "RenderingLocally",
+}
+_JOB_STUCK = {"paused", "error", "offline", "paperout", "blockeddevicequeue", "userintervention"}
+
+
+def _job_status_text(value) -> str:
+    """A job's status as flag names; accepts the number (PowerShell 5.1 JSON) or text."""
+    if value is None or value == "":
+        return "not reported"
+    if isinstance(value, int) and not isinstance(value, bool):
+        names = [n for bit, n in _JOB_STATUS_FLAGS.items() if value & bit]
+        return ", ".join(names) if names else "Normal"
+    return str(value)
+
+
+def _job_is_stuck(status: str) -> bool:
+    parts = {p.strip().lower() for p in str(status).replace("|", ",").split(",")}
+    return bool(parts & _JOB_STUCK)
