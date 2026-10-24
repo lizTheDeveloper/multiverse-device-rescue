@@ -45,7 +45,7 @@ def _plist(drive=True, desktop=True):
 
 def _home(tmp_path, plist=None, raw=None):
     prefs = tmp_path / "Library" / "Preferences"
-    prefs.mkdir(parents=True)
+    prefs.mkdir(parents=True, exist_ok=True)
     if raw is not None:
         (prefs / "MobileMeAccounts.plist").write_bytes(raw)
     elif plist is not None:
@@ -53,10 +53,18 @@ def _home(tmp_path, plist=None, raw=None):
     return tmp_path
 
 
-def _check(tmp_path, **kw):
+def _check(tmp_path, budget=None, **kw):
     mod = _get_module()
+    ns = sys.modules[type(mod).__module__]
+    if budget is not None:
+        patcher = patch.object(ns, "TOTAL_BUDGET_SECONDS", budget)
+        patcher.start()
     with patch.object(Path, "home", classmethod(lambda cls: _home(tmp_path, **kw))):
-        return mod.check(_make_profile())
+        try:
+            return mod.check(_make_profile())
+        finally:
+            if budget is not None:
+                patcher.stop()
 
 
 def _by_check(result, name):
@@ -116,3 +124,29 @@ def test_icloud_storage_fix_is_informational(tmp_path):
 def test_emitted_codes_are_declared():
     mod = _get_module()
     assert "integrity.icloud_storage.couldnt_check" in mod.emits_codes
+
+
+def test_file_walks_stop_at_the_time_budget_and_say_what_was_not_measured(tmp_path):
+    # A scan gives each check 60 s; walking a 160 GB Documents folder took
+    # minutes. With the budget spent, sizes are left out and named, not guessed.
+    mod = _get_module()
+    ns = sys.modules[type(mod).__module__]
+    (tmp_path / "Documents").mkdir(parents=True)
+    (tmp_path / "Documents" / "a.bin").write_bytes(b"x" * 10)
+    docs = tmp_path / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+    docs.mkdir(parents=True)
+    (docs / "big.bin").write_bytes(b"x" * 10)
+    assert ns.TOTAL_BUDGET_SECONDS <= 45
+    result = _check(tmp_path, budget=-1, plist=_plist())
+    note = _by_check(result, "not_measured")
+    assert len(note) == 1
+    assert "Documents" in note[0].description
+    assert not _by_check(result, "desktop_docs_size")
+    assert not _by_check(result, "cache_size")
+
+
+def test_walks_within_the_budget_still_measure(tmp_path):
+    (tmp_path / "Documents").mkdir(parents=True)
+    (tmp_path / "Documents" / "a.bin").write_bytes(b"x" * 10)
+    result = _check(tmp_path, plist=_plist())
+    assert not _by_check(result, "not_measured")

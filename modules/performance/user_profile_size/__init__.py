@@ -21,11 +21,12 @@ from rescue.fsbounds import is_dir_nofollow
 USER_DIR_WARNING_THRESHOLD = 50 * 1024**3  # 50 GB
 LIBRARY_WARNING_THRESHOLD = 10 * 1024**3  # 10 GB
 
-# `du` on a big home folder takes far longer than a few seconds, so each call
-# gets a generous limit and the whole check a total budget; whatever is not
+# `du` on a big home folder can take minutes, but a scan gives each check 60 s.
+# Each call gets a limit and the whole check a total budget well inside that
+# (subprocess.run kills du when its timeout passes); whatever is not
 # measured in time is reported as not measured, never as 0.
-DU_TIMEOUT_SECONDS = 60
-TOTAL_BUDGET_SECONDS = 240
+DU_TIMEOUT_SECONDS = 20
+TOTAL_BUDGET_SECONDS = 40
 
 # System directories to skip
 SKIP_DIRS = {"Shared", "Guest"}

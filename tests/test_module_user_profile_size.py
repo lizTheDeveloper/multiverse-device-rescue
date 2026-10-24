@@ -254,3 +254,33 @@ def test_each_folder_is_measured_once(tree):
     with patch("subprocess.run", side_effect=fake_run):
         mod.check(_make_profile())
     assert len(calls) == len(set(calls))
+
+
+def test_total_time_stays_inside_the_scan_limit_even_if_every_du_hangs(tree):
+    # The scan gives each check 60 s. Every du here "hangs" until its timeout;
+    # the module must stop launching du once its own budget is spent.
+    import subprocess
+
+    import modules  # noqa: F401  (ensures package import path)
+
+    mod = _get_module(tree)
+    import sys as _sys
+
+    ns = _sys.modules[type(mod).__module__]
+    assert ns.TOTAL_BUDGET_SECONDS <= 45
+    clock = [1000.0]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[-1])
+        clock[0] += kwargs["timeout"]
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    with patch("subprocess.run", side_effect=fake_run), patch.object(
+        ns.time, "monotonic", side_effect=lambda: clock[0]
+    ):
+        start = clock[0]
+        result = mod.check(_make_profile())
+    assert clock[0] - start <= 45
+    note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+    assert note or result.supported is False

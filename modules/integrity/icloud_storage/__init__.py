@@ -1,6 +1,8 @@
 import json
+import os
 import plistlib
 import subprocess
+import time
 from pathlib import Path
 
 from rescue.models import (
@@ -18,6 +20,12 @@ from rescue.module_base import ModuleBase
 from rescue.fsbounds import is_file_nofollow
 
 
+# A scan gives each check 60 s; walking big iCloud/Documents folders can take
+# minutes, so all file walks share this budget and anything unfinished is
+# reported as not measured.
+TOTAL_BUDGET_SECONDS = 40
+
+
 class Module(ModuleBase):
     name = "icloud_storage"
     category = "integrity"
@@ -31,57 +39,27 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+        self._not_measured: list[str] = []
 
         # The plan size and what is used are not stored on this Mac in any
         # place this check can read, so they are reported as not readable.
-        quota_bytes, usage_bytes = None, None
-
-        if quota_bytes is not None and usage_bytes is not None:
-            usage_percent = (usage_bytes / quota_bytes * 100) if quota_bytes > 0 else 0
-            quota_gb = quota_bytes / (1024**3)
-            usage_gb = usage_bytes / (1024**3)
-            available_gb = (quota_bytes - usage_bytes) / (1024**3)
-
-            findings.append(
-                Finding(
-                    title=f"iCloud storage is {usage_percent:.1f}% full",
-                    description=(
-                        f"You are using {usage_gb:.2f} GB of your {quota_gb:.2f} GB iCloud "
-                        f"plan. That leaves {available_gb:.2f} GB free. If your storage "
-                        "gets too full, new photos and backups may stop syncing.\n\n"
-                        "What to do: If you are low on space, go to System Settings > "
-                        "Apple Account > iCloud > Manage Storage to see what is taking "
-                        "up room."
-                    ),
-                    severity=Severity.WARNING if usage_percent > 90 else Severity.INFO,
-                    category=self.category,
-                    data={
-                        "check": "icloud_storage",
-                        "quota_bytes": quota_bytes,
-                        "usage_bytes": usage_bytes,
-                        "usage_percent": usage_percent,
-                        "quota_gb": quota_gb,
-                        "usage_gb": usage_gb,
-                        "available_gb": available_gb,
-                    },
-                )
+        findings.append(
+            Finding(
+                title="Could not check iCloud storage usage",
+                description=(
+                    "This Mac does not keep your iCloud plan size or how much "
+                    "of it is used in a place this check can read, so that was "
+                    "not checked. You can see it in System Settings > Apple "
+                    "Account > iCloud."
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                code="integrity.icloud_storage.couldnt_check",
+                data={"check": "icloud_storage", "available": False},
             )
-        else:
-            findings.append(
-                Finding(
-                    title="Could not check iCloud storage usage",
-                    description=(
-                        "This Mac does not keep your iCloud plan size or how much "
-                        "of it is used in a place this check can read, so that was "
-                        "not checked. You can see it in System Settings > Apple "
-                        "Account > iCloud."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="integrity.icloud_storage.couldnt_check",
-                    data={"check": "icloud_storage", "available": False},
-                )
-            )
+        )
+
 
         # Check iCloud Drive enabled status and cache size
         services = self._read_icloud_services()
@@ -223,6 +201,23 @@ class Module(ModuleBase):
                 )
             )
 
+        if self._not_measured:
+            findings.append(
+                Finding(
+                    title="Some folder sizes could not be measured",
+                    description=(
+                        "These were too big to measure in the time allowed, so they "
+                        "are left out rather than guessed: "
+                        + ", ".join(sorted(set(self._not_measured)))
+                        + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.icloud_storage.couldnt_check",
+                    data={"check": "not_measured", "folders": sorted(set(self._not_measured))},
+                )
+            )
+
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -232,52 +227,18 @@ class Module(ModuleBase):
             check = finding.data.get("check")
 
             if check == "icloud_storage":
-                if not finding.data.get("available", True):
-                    actions.append(
-                        Action(
-                            title="iCloud storage info unavailable",
-                            description=(
-                                "Could not read iCloud storage information. "
-                                "Ensure iCloud is signed in via System Settings > [Your Name] > iCloud."
-                            ),
-                            risk_level=RiskLevel.SAFE,
-                            success=True,
-                        )
+                actions.append(
+                    Action(
+                        title="iCloud plan size isn't readable here",
+                        description=(
+                            "This Mac doesn't keep your iCloud plan size or how much "
+                            "is used where this check can read it. You can see both in "
+                            "System Settings > Apple Account > iCloud."
+                        ),
+                        risk_level=RiskLevel.SAFE,
+                        success=True,
                     )
-                else:
-                    usage_percent = finding.data.get("usage_percent", 0)
-                    usage_gb = finding.data.get("usage_gb", 0)
-                    available_gb = finding.data.get("available_gb", 0)
-
-                    if usage_percent > 90:
-                        actions.append(
-                            Action(
-                                title="iCloud storage is nearly full",
-                                description=(
-                                    f"Your iCloud storage is {usage_percent:.1f}% full ({usage_gb:.2f} GB used, "
-                                    f"{available_gb:.2f} GB available). Consider: (1) Deleting files from iCloud Drive, "
-                                    "(2) Disabling Desktop & Documents sync if not needed, "
-                                    "(3) Deleting old photos from Photos app, "
-                                    "(4) Upgrading your iCloud storage plan. "
-                                    "Visit iCloud.com to manage your storage."
-                                ),
-                                risk_level=RiskLevel.SAFE,
-                                success=True,
-                            )
-                        )
-                    else:
-                        actions.append(
-                            Action(
-                                title="iCloud storage status",
-                                description=(
-                                    f"Your iCloud storage is {usage_percent:.1f}% full ({usage_gb:.2f} GB used). "
-                                    f"You have {available_gb:.2f} GB available."
-                                ),
-                                risk_level=RiskLevel.SAFE,
-                                success=True,
-                            )
-                        )
-
+                )
             elif check == "icloud_drive_enabled":
                 if finding.data.get("enabled"):
                     actions.append(
@@ -423,62 +384,71 @@ class Module(ModuleBase):
         try:
             cache_path = Path.home() / "Library" / "Mobile Documents"
             if cache_path.exists() and cache_path.is_dir():
-                return self._get_dir_size(cache_path)
+                return self._get_dir_size(cache_path, "iCloud Drive cache") or 0
         except Exception:
             pass
 
         return 0
 
     def _get_desktop_documents_size(self) -> int:
-        """Get the combined size of Desktop and Documents folders in bytes."""
+        """Get the combined size of Desktop and Documents folders in bytes
+        (0, with the folders named as not measured, if the budget ran out)."""
         total = 0
         try:
             home = Path.home()
             for folder in ["Desktop", "Documents"]:
                 folder_path = home / folder
                 if folder_path.exists() and folder_path.is_dir():
-                    total += self._get_dir_size(folder_path)
+                    size = self._get_dir_size(folder_path, folder)
+                    if size is None:
+                        return 0
+                    total += size
         except Exception:
             pass
 
         return total
 
     def _find_large_files_in_icloud(self, size_threshold: int = 100 * 1024 * 1024) -> list[str]:
-        """Find files larger than size_threshold in iCloud Drive.
-
-        Args:
-            size_threshold: Minimum file size in bytes (default 100 MB)
-
-        Returns:
-            List of file paths larger than threshold
-        """
+        """Files larger than size_threshold (default 100 MB) in iCloud Drive,
+        within the time budget."""
         large_files = []
+        icloud_path = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
         try:
-            icloud_path = Path.home() / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
-            if icloud_path.exists() and icloud_path.is_dir():
-                for entry in icloud_path.rglob("*"):
-                    if is_file_nofollow(entry):
-                        try:
-                            if entry.stat().st_size > size_threshold:
-                                # Store just the relative path for readability
-                                rel_path = entry.relative_to(icloud_path)
-                                large_files.append(str(rel_path))
-                        except (OSError, ValueError):
-                            pass
+            if not (icloud_path.exists() and icloud_path.is_dir()):
+                return large_files
+            for root, dirs, files in os.walk(icloud_path):
+                if time.monotonic() > self._deadline:
+                    self._not_measured.append("iCloud Drive large-file search (partly searched)")
+                    break
+                for name in files:
+                    full = os.path.join(root, name)
+                    try:
+                        if os.path.islink(full):
+                            continue
+                        if os.lstat(full).st_size > size_threshold:
+                            large_files.append(os.path.relpath(full, icloud_path))
+                    except OSError:
+                        pass
         except Exception:
             pass
 
         return large_files
 
-    def _get_dir_size(self, path: Path) -> int:
-        """Recursively calculate directory size in bytes."""
+    def _get_dir_size(self, path: Path, label: str = "") -> int | None:
+        """Recursive size in bytes, or None (and `label` noted as not
+        measured) if the time budget ran out first."""
         total = 0
         try:
-            for entry in path.rglob("*"):
-                if is_file_nofollow(entry):
+            for root, dirs, files in os.walk(path):
+                if time.monotonic() > self._deadline:
+                    self._not_measured.append(label or str(path))
+                    return None
+                for name in files:
+                    full = os.path.join(root, name)
                     try:
-                        total += entry.stat().st_size
-                    except (OSError, ValueError):
+                        if not os.path.islink(full):
+                            total += os.lstat(full).st_size
+                    except OSError:
                         pass
         except Exception:
             pass
