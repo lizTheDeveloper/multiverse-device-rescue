@@ -138,7 +138,7 @@ class Module(ModuleBase):
                 return Finding(
                     title="Your computer can't look up website addresses",
                     description=(
-                        "We tried to translate a website name (google.com) into a computer "
+                        "We tried to translate a website name (www.microsoft.com) into a computer "
                         "address, but it failed. This usually means your internet connection "
                         "is having trouble. It prevents "
                         "you from opening websites by name.\n\n"

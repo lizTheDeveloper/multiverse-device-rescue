@@ -348,3 +348,18 @@ def test_clean_message_says_which_tools_are_not_covered():
         result = mod.check(_make_profile())
     clean = [f for f in result.findings if f.data.get("check") == "no_tools_found"][0]
     assert "ScreenConnect" in clean.description and "not looked for" in clean.description
+
+
+def test_every_subprocess_call_has_a_timeout_and_no_stdin():
+    mod = _get_module()
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(kw)
+        from unittest.mock import MagicMock
+        r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = ""
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    assert seen and all(kw.get("timeout") and kw.get("stdin") is not None for kw in seen)

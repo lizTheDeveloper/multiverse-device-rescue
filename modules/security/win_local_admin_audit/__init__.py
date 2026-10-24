@@ -334,6 +334,8 @@ class Module(ModuleBase):
                 ["net", "localgroup", "Administrators"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return []
@@ -368,6 +370,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -387,6 +391,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -409,6 +415,8 @@ class Module(ModuleBase):
                 ["net", "user", username],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
 
             if result.returncode != 0:

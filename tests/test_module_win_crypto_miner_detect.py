@@ -139,7 +139,9 @@ def test_listening_sockets_are_not_treated_as_pool_connections():
 
 
 def test_high_cpu_is_a_low_confidence_lead_and_skips_known_processes():
-    _, result = _check(counters=BUSY_COUNTERS)
+    # PercentProcessorTime is per LOGICAL processor, so divide by os.cpu_count (8 here)
+    with patch("os.cpu_count", return_value=8):
+        _, result = _check(counters=BUSY_COUNTERS)
     high_cpu = [f for f in result.findings if f.data["check"] == "high_cpu_process"]
     # chrome and svchost are expected to spike; the unrecognised one is not.
     assert [f.data["process"] for f in high_cpu] == ["winlogen"]
@@ -149,7 +151,8 @@ def test_high_cpu_is_a_low_confidence_lead_and_skips_known_processes():
 
 
 def test_fix_separates_confirmed_miners_from_high_cpu_leads():
-    _, result = _check(processes=MINER_PROCESSES, counters=BUSY_COUNTERS)
+    with patch("os.cpu_count", return_value=8):
+        _, result = _check(processes=MINER_PROCESSES, counters=BUSY_COUNTERS)
     mod = _get_module()
     fix = mod.fix(result, Mode.CLI)
 

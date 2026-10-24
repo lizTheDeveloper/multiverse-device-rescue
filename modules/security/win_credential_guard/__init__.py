@@ -252,7 +252,7 @@ class Module(ModuleBase):
         """Enabled local accounts whose password never expires; None if unreadable."""
         result = self._run([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
-            "Get-LocalUser | Where-Object {$_.Enabled -and $_.PasswordNeverExpires -eq $true} "
+            "Get-LocalUser | Where-Object {$_.Enabled -and -not $_.PasswordExpires} "
             "| Select-Object -ExpandProperty Name",
         ])
         if result is None or result.returncode != 0:

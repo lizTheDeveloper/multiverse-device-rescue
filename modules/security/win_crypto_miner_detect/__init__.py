@@ -81,11 +81,10 @@ _KNOWN_HIGH_CPU_PROCESSES = {
     "unrealeditor",
     "unity",
     # The scan itself runs PowerShell/WMI to take the measurement.
-    "powershell",
-    "pwsh",
     "wmiprvse",
     "conhost",
-    "antimalware service executable",
+    "msmpeng",
+    "nissrv",
 }
 
 
@@ -135,7 +134,7 @@ class Module(ModuleBase):
             not_checked.append("network connections to mining-pool ports")
         else:
             findings.extend(pool)
-        cores = profile.cpu_cores or os.cpu_count() or 1
+        cores = os.cpu_count() or profile.cpu_cores or 1  # logical processors, as the counter uses
         cpu = self._check_high_cpu(cores)
         if cpu is None:
             not_checked.append("programs using a lot of processor time")

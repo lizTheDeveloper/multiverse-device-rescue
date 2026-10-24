@@ -374,6 +374,8 @@ class Module(ModuleBase):
                 ["powercfg", "/getactivescheme"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             return result.stdout
         except (OSError, subprocess.SubprocessError):
@@ -386,6 +388,8 @@ class Module(ModuleBase):
                 ["powercfg", "/query", "SCHEME_CURRENT", "SUB_PROCESSOR", "PROCTHROTTLEMAX"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             return _ac_setting_index(result.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -399,6 +403,8 @@ class Module(ModuleBase):
                 ["powercfg", "/query", "SCHEME_CURRENT", "SUB_DISK", "DISKIDLE"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             # Value is in seconds
             return _ac_setting_index(result.stdout)
@@ -413,6 +419,8 @@ class Module(ModuleBase):
                 ["powercfg", "/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             # Value is in seconds
             return _ac_setting_index(result.stdout)
@@ -433,6 +441,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             # 0 = disabled, 1 = enabled
             value = _ac_setting_index(result.stdout)

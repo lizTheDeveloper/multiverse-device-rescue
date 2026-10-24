@@ -58,7 +58,7 @@ def _make_run_result(
             ).format(password_min_length)
 
         # Check for password never expires via PowerShell
-        elif "powershell" in cmd_str and "PasswordNeverExpires" in cmd_str:
+        elif "powershell" in cmd_str and "PasswordExpires" in cmd_str:
             if password_never_expire_users:
                 result.stdout = "\n".join(password_never_expire_users) + "\n"
             else:
@@ -306,3 +306,20 @@ def test_vbs_alone_is_not_credential_guard():
     with patch("subprocess.run", side_effect=run):
         result = mod.check(_make_profile())
     assert any(f.data.get("check") == "credential_guard" for f in result.findings)
+
+
+def test_never_expires_query_uses_a_real_property():
+    """LocalUser has PasswordExpires (null when the password never expires); PasswordNeverExpires
+    is only a Set-LocalUser parameter, so filtering on it never matched."""
+    mod = _get_module()
+    seen = []
+    base = _make_run_result()
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    q = [c for c in seen if "Get-LocalUser" in c][0]
+    assert "-not $_.PasswordExpires" in q and "PasswordNeverExpires" not in q

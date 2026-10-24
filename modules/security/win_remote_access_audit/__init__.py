@@ -373,6 +373,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\WOW6432Node\\TeamViewer"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -385,6 +387,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "teamviewer" in result.stdout.lower():
                 return True
@@ -401,6 +405,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\AnyDesk"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -413,6 +419,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "anydesk" in result.stdout.lower():
                 return True
@@ -431,6 +439,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             output_lower = result.stdout.lower()
             for vnc_name in vnc_names:
@@ -449,6 +459,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\LogMeIn"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -461,6 +473,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\WOW6432Node\\LogMeIn"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -473,6 +487,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "logmein" in result.stdout.lower():
                 return True
@@ -488,6 +504,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             # Real Chrome Remote Desktop host processes: remoting_host.exe,
             # remote_assistance_host.exe, remoting_desktop.exe
@@ -509,6 +527,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server", "/v", "fDenyTSConnections"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 # Parse the output to get the value
