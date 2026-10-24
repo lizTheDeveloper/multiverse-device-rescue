@@ -69,7 +69,7 @@ launchctl unload -w …
 ### `win_bloatware`
 
 ```text
-powershell -Command 'Get-AppxPackage | Select-Object Name, Publisher | ConvertTo-Csv -NoTypeInformation'
+powershell -NoProfile -NonInteractive -Command 'Get-AppxPackage | Select-Object Name, Publisher | ConvertTo-Csv -NoTypeInformation'
 ```
 
 ## Integrity
@@ -628,18 +628,20 @@ networksetup -listpreferredwirelessnetworks …
 ### `win_activation`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_activation_check`
 
-
-Plus 1 command(s) built at runtime.
+```text
+powershell -NoProfile -NonInteractive -Command …
+```
 
 ### `win_audio_check`
 
 ```text
 powershell -NoProfile -Command …
+sc qc …
 sc query …
 ```
 
@@ -652,7 +654,8 @@ powershell -NoProfile -Command …
 ### `win_bluetooth_check`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
+sc qc bthserv
 sc query bthserv
 ```
 
@@ -689,7 +692,8 @@ Dism.exe /Online /Cleanup-Image …
 ### `win_display_check`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
+reg query 'HKCU\\Control Panel\\Desktop' /v LogPixels
 ```
 
 ### `win_dns_config`
@@ -703,9 +707,8 @@ powershell -NoProfile -Command 'Resolve-DnsName localhost -ErrorAction SilentlyC
 ### `win_driver_check`
 
 ```text
-driverquery
 driverquery /v /fo CSV
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_event_errors`
@@ -717,7 +720,7 @@ powershell -NoProfile -Command …
 ### `win_event_log_health`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 sc query EventLog
 ```
 
@@ -738,8 +741,8 @@ powershell -NoProfile -Command …
 ```text
 ipconfig /all
 netsh winhttp show proxy
-nslookup google.com
 ping -n 1 8.8.8.8
+powershell -NoProfile -NonInteractive -Command "try { [void][System.Net.Dns]::GetHostAddresses('www.microsoft.com'); exit 0 } catch { exit 1 }"
 ```
 
 ### `win_network_reset`
@@ -765,16 +768,17 @@ sc query Spooler
 
 ```text
 powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 sc query Spooler
 ```
 
 ### `win_printer_issues`
 
 ```text
-powershell -NoProfile -Command 'Get-PrintJob | Measure-Object | Select-Object Count'
 powershell -NoProfile -Command 'Get-Printer | Select-Object Name, DriverName, PortName, PrinterStatus, Shared | Format-List'
 powershell -NoProfile -Command 'Get-Printer | Select-Object Name, PrinterStatus | ConvertTo-Csv -NoTypeInformation'
 powershell -NoProfile -Command 'Get-Service Spooler | Select-Object Status'
+powershell -NoProfile -NonInteractive -Command '@(Get-Printer -ErrorAction Stop | ForEach-Object { Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue } | Where-Object { $_.SubmittedTime -lt (Get-Date).AddMinutes(-10) }).Count'
 ```
 
 ### `win_recovery_options`
@@ -850,7 +854,9 @@ netsh wlan show profiles
 ### `win_windows_update_status`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
+reg query 'HKLM\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings' /v PauseUpdatesExpiryTime
+sc qc wuauserv
 sc query wuauserv
 ```
 
@@ -1226,7 +1232,7 @@ powershell -NoProfile -Command …
 ### `win_disk_space`
 
 ```text
-wmic logicaldisk get size,freespace,caption
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_pagefile`
@@ -1269,27 +1275,27 @@ powershell -NoProfile -Command …
 ### `win_startup`
 
 ```text
-wmic startup list full
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_startup_programs_audit`
 
 ```text
-powershell -NoProfile -Command "$items = @(); $paths = @(  [System.Environment]::GetFolderPath('Startup'),   [System.Environment]::GetFolderPath('CommonStartup') ); foreach ($path in $paths) {   if (Test-Path $path) {     Get-ChildItem $path -ErrorAction SilentlyContinue |     ForEach-Object {       $items += @{         name = $_.Name;         path = $_.FullName;         command = $_.FullName       }     }   } }; ConvertTo-Json $items -AsArray"
-powershell -NoProfile -Command '$items = @(); Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue | ForEach-Object {   $items += @{     name = $_.Name;     command = $_.Command;     location = $_.Location;     user = $_.User   } }; ConvertTo-Json $items -AsArray'
+powershell -NoProfile -NonInteractive -Command …
 reg query …
-schtasks /query /fo CSV /v
 ```
 
 ### `win_temp_cleanup`
 
-
-Plus 2 command(s) built at runtime.
+```text
+powershell -NoProfile -NonInteractive -Command …
+```
 
 ### `win_temp_files`
 
-
-Plus 2 command(s) built at runtime.
+```text
+powershell -NoProfile -NonInteractive -Command …
+```
 
 ### `win_temp_files_cleanup`
 
@@ -1667,18 +1673,14 @@ Runs no external commands; reads files and system APIs only.
 
 ```text
 fscryptctl get_policy …
-lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT -P
+lsblk -o NAME,KNAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT -P
 zfs get -H -o value encryption …
 ```
 
 ### `linux_firewall_check`
 
-```text
-firewall-cmd --state
-iptables -S INPUT
-nft list ruleset
-ufw status verbose
-```
+
+Plus 2 command(s) built at runtime.
 
 ### `linux_persistence_audit`
 
@@ -1689,10 +1691,11 @@ crontab -l
 ### `linux_ssh_hardening`
 
 ```text
-sshd -T
 systemctl is-active ssh
 systemctl is-active sshd
 ```
+
+Plus 1 command(s) built at runtime.
 
 ### `location_services`
 
@@ -2039,9 +2042,8 @@ reg query … /v …
 
 ```text
 net accounts
-powershell -Command 'Get-LocalUser | Where-Object {$_.PasswordNeverExpires -eq $true} | Select-Object -ExpandProperty Name'
-reg query 'HKLM\\SOFTWARE\\Microsoft\\PolicyManager\\default\\Settings\\AllowSignInOptions' /v value
-reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard' /v EnableVirtualizationBasedSecurity
+powershell -NoProfile -NonInteractive -Command 'Get-LocalUser | Where-Object {$_.Enabled -and -not $_.PasswordExpires} | Select-Object -ExpandProperty Name'
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_credential_manager_audit`
@@ -2094,9 +2096,8 @@ powershell -NoProfile -Command …
 auditpol /get '/category:*'
 gpresult /r …
 net accounts
-powershell -NoProfile -Command '(Get-WmiObject Win32_ComputerSystem).PartOfDomain'
-powershell -NoProfile -Command 'Get-AppLockerPolicy -Effective -Xml 2>/dev/null | Select-Object -ExpandProperty RuleCollections | Measure-Object | Select-Object -ExpandProperty Count'
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_ComputerSystem).PartOfDomain'
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_hosts_file`
@@ -2125,8 +2126,7 @@ powershell -Command 'Get-LocalUser -Name Guest | Select-Object -ExpandProperty E
 ### `win_malware_indicators`
 
 ```text
-bcdedit
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 reg query …
 ```
 
@@ -2148,9 +2148,7 @@ reg query 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings
 ### `win_rdp_check`
 
 ```text
-reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server' /v fDenyTSConnections
-reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp' /v PortNumber
-reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp' /v UserAuthentication
+reg query … /v …
 ```
 
 ### `win_remote_access_audit`
@@ -2176,13 +2174,13 @@ reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' /v UEFIS
 ### `win_scheduled_tasks`
 
 ```text
-powershell -NoProfile -Command …
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_scheduled_tasks_security`
 
 ```text
-schtasks /query /fo CSV /v
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_services_audit`
@@ -2194,7 +2192,7 @@ powershell -NoProfile -Command …
 ### `win_services_security_audit`
 
 ```text
-powershell -Command 'Get-WmiObject Win32_Service | Select-Object Name, DisplayName, PathName, StartMode, State, StartName | ConvertTo-Json'
+powershell -NoProfile -NonInteractive -Command 'Get-CimInstance Win32_Service | Select-Object Name, DisplayName, PathName, StartMode, State, StartName | ConvertTo-Json'
 ```
 
 ### `win_suspicious_processes`
@@ -2216,10 +2214,9 @@ reg query … /v …
 ```text
 net accounts
 net localgroup Administrators
-net user
 net user Guest
-reg query 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' /v AutoAdminLogon
-reg query 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' /v DefaultUserName
+reg query … /v AutoAdminLogon
+reg query … /v DefaultUserName
 ```
 
 ### `xprotect_status`
