@@ -40,7 +40,7 @@ class Module(ModuleBase):
         if state:
             line = "A Focus mode (such as Do Not Disturb) is on right now."
         else:
-            line = "No Focus mode (Do Not Disturb) is on right now."
+            line = "No Focus mode (Do Not Disturb) appears to be on right now. A Focus started by a schedule or automation may not show up here."
         description = (
             f"{line}\n\nThis check only looks at Focus. It does not read your "
             "per-app notification choices or lock-screen preview setting; see "
