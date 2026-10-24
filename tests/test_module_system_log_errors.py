@@ -2,16 +2,9 @@ import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-# Add project root so modules/ is importable via discover_modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import (
-    SystemProfile,
-    Platform,
-    Severity,
-    RiskLevel,
-    Mode,
-)
+from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
 from rescue.registry import discover_modules
 
 
@@ -33,276 +26,95 @@ def _get_module():
     return next(m for m in modules if m.name == "system_log_errors")
 
 
+# Captured from `/usr/bin/log show --last 20s --predicate 'messageType == error'
+# --style compact` on macOS 26 (messages trimmed). Note the header row and the
+# continuation lines (which do not start with a timestamp).
+REAL = """Timestamp               Ty Process[PID:TID]
+2026-10-23 16:39:02.000 E  codesign[26790:2cf8ee7] [com.apple.libsqlite3:logging-persist] cannot open file at line 51044 of [f0ca7bba1c]
+2026-10-23 16:39:02.000 E  codesign[26790:2cf8ee7] [com.apple.libsqlite3:logging-persist] os_unix.c:51044: (2) open(/private/var/db/DetachedSignatures
+2026-10-23 16:39:02.222 E  com.opalcamera.Opal.v2.opalCameraExtension[73132:2b81af9] [com.apple.coreaudio:AMCP]          HALC_ProxyObjectMap.cpp:516
+2026-10-23 16:39:05.197 E  audioanalyticsd[91201:2cf7667] [com.apple.audioanalytics:cars] Session not found! Abandoning message. { reporterID=29351806
+    DefaultValue = 0;
+    MaxValue = 1;
+}
+2026-10-23 16:39:06.000 E  codesign[26832:2cf8fae] [com.apple.libsqlite3:logging-persist] cannot open file at line 51044 of [f0ca7bba1c]
+"""
+
+
 def test_system_log_errors_discovered():
-    """Module is discoverable by the registry."""
     mod = _get_module()
     assert mod.name == "system_log_errors"
     assert mod.category == "integrity"
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_no_errors_in_log():
-    """Empty log indicates healthy system."""
+def test_real_output_counts_records_and_names_real_processes():
     mod = _get_module()
-    with patch.object(mod, "_get_recent_errors", return_value=""):
+    with patch.object(mod, "_get_recent_errors", return_value=REAL):
         result = mod.check(_make_profile())
+    f = result.findings[0]
+    assert f.data["error_count"] == 5  # not 9: header and continuation lines are not errors
+    assert f.data["top_sources"]["codesign"] == 3
+    assert list(f.data["top_sources"])[0] == "codesign"
+    for junk in ("}", "2026-10-23", "DefaultValue", "Timestamp"):
+        assert junk not in f.data["top_sources"]
 
-    assert result.has_issues
+
+def test_large_volume_is_not_a_warning():
+    mod = _get_module()
+    big = "\n".join(
+        f"2026-10-23 16:39:02.{i:03d} E  mobileassetd[100:1f] [com.apple.x:y] msg" for i in range(999)
+    )
+    with patch.object(mod, "_get_recent_errors", return_value=big):
+        result = mod.check(_make_profile())
+    assert result.findings[0].data["error_count"] == 999
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    assert "restart" not in result.findings[0].description.lower()
+
+
+def test_kernel_word_is_not_a_known_issue():
+    mod = _get_module()
+    line = "2026-10-23 16:39:02.000 E  syslogd[1:2] [com.apple.x:y] kernel extension crashd xpc connection\n"
+    with patch.object(mod, "_get_recent_errors", return_value=line):
+        result = mod.check(_make_profile())
     assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.INFO
-    assert "No recent errors" in result.findings[0].title
+
+
+def test_header_only_means_no_errors():
+    mod = _get_module()
+    with patch.object(mod, "_get_recent_errors", return_value="Timestamp               Ty Process[PID:TID]\n"):
+        result = mod.check(_make_profile())
     assert result.findings[0].data["error_count"] == 0
 
 
-def test_few_errors_no_warning():
-    """A few errors don't trigger warnings."""
+def test_log_failure_is_not_clean():
     mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed to fetch mail
-Safari[456]: ERROR: Timeout loading page
-System[789]: ERROR: Unknown service"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
+    with patch.object(mod, "_get_recent_errors", return_value=None):
         result = mod.check(_make_profile())
-
-    assert result.has_issues
-    # Should be INFO level, not WARNING
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    assert result.findings[0].data["error_count"] == 3
+    assert result.supported is False and not result.findings
 
 
-def test_high_error_volume_warning():
-    """More than 50 errors triggers WARNING."""
+def test_command_failure_and_timeout():
+    import subprocess
     mod = _get_module()
-    # Create 60 error lines
-    error_lines = [f"Service{i}[{i}]: ERROR: Something went wrong" for i in range(60)]
-    log_output = "\n".join(error_lines)
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    warning = next(f for f in result.findings if f.severity == Severity.WARNING)
-    assert "errors in the last hour" in warning.title
-    assert "60 errors" in warning.title
-
-
-def test_known_bad_kernel_error():
-    """Kernel errors trigger known-bad warning."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed
-kernel[0]: ERROR: Page fault detected
-System[456]: ERROR: Service stopped"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    known_bad = next(f for f in result.findings if "known mac issues" in f.title.lower())
-    assert "kernel" in known_bad.data["sample_errors"][0].lower()
-
-
-def test_known_bad_xpc_error():
-    """XPC connection errors trigger known-bad warning."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed
-System[456]: ERROR: com.apple.xpc.connection failed
-Safari[789]: ERROR: Timeout"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    known_bad = next(f for f in result.findings if "known mac issues" in f.title.lower())
-    assert known_bad.data["known_bad_count"] == 1
-
-
-def test_error_source_extraction():
-    """Correctly extract error sources from log."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed to fetch
-Mail[124]: ERROR: Failed to fetch
-Safari[456]: ERROR: Timeout loading page
-System[789]: ERROR: Unknown service"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    # Mail appears twice, others once
-    finding = result.findings[0]
-    assert "4" in finding.title or "error" in finding.title.lower()
-    assert finding.data["error_count"] == 4
-    # Should identify unique sources
-    assert "Mail" in str(finding.data.get("top_sources", {}))
-
-
-def test_top_sources_ranking():
-    """Top error sources are ranked by frequency."""
-    mod = _get_module()
-    # Create errors where Chrome has most occurrences
-    error_lines = []
-    for i in range(20):
-        error_lines.append(f"Chrome[100]: ERROR: Timeout {i}")
-    for i in range(15):
-        error_lines.append(f"Safari[200]: ERROR: Failed {i}")
-    for i in range(10):
-        error_lines.append(f"Mail[300]: ERROR: Error {i}")
-
-    log_output = "\n".join(error_lines)
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    finding = result.findings[0]
-    top_sources = finding.data["top_sources"]
-    # Chrome should be first (most errors)
-    sources_list = list(top_sources.keys())
-    assert sources_list[0] == "Chrome"
-
-
-def test_command_execution_failure():
-    """Gracefully handle subprocess errors."""
-    mod = _get_module()
-    with patch.object(mod, "_get_recent_errors", return_value=""):
-        result = mod.check(_make_profile())
-
-    # Should return empty findings or healthy message
-    assert result.findings[0].data["error_count"] == 0
-
-
-def test_multiple_known_bad_patterns():
-    """Multiple known-bad patterns are all detected."""
-    mod = _get_module()
-    log_output = """kernel[0]: ERROR: Page fault
-System[456]: ERROR: com.apple.xpc.connection failed
-crashd[100]: ERROR: Crash detected"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    assert result.has_issues
-    known_bad = next(f for f in result.findings if "known mac issues" in f.title.lower())
-    # Should detect multiple known-bad errors
-    assert known_bad.data["known_bad_count"] == 3
+    bad = MagicMock(returncode=1, stdout="")
+    with patch("subprocess.run", return_value=bad):
+        assert mod._get_recent_errors() is None
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("log", 1)):
+        assert mod._get_recent_errors() is None
 
 
 def test_fix_is_informational():
-    """fix() returns informational actions (success=True)."""
     mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed
-Safari[456]: ERROR: Timeout"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
+    with patch.object(mod, "_get_recent_errors", return_value=REAL):
         check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    assert fix.all_succeeded
-    assert all(a.success for a in fix.actions)
-    assert len(fix.actions) > 0
+    fix = mod.fix(check, Mode.MANUAL)
+    assert fix.all_succeeded and fix.actions
 
 
-def test_fix_provides_guidance_for_high_errors():
-    """Fix action for high error volume provides troubleshooting steps."""
+def test_unrecognised_log_format_is_not_no_errors():
     mod = _get_module()
-    # Create >50 errors
-    error_lines = [f"Service{i}[{i}]: ERROR: Issue" for i in range(60)]
-    log_output = "\n".join(error_lines)
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    assert len(fix.actions) > 0
-    action = fix.actions[0]
-    assert action.success
-    assert "Investigate" in action.title or "high error" in action.title.lower()
-    # Should mention troubleshooting steps
-    assert "log show" in action.description.lower() or "service" in action.description.lower()
-
-
-def test_fix_provides_guidance_for_known_bad():
-    """Fix action for known-bad errors provides specific guidance."""
-    mod = _get_module()
-    log_output = """kernel[0]: ERROR: Page fault
-System[456]: ERROR: Issue"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.AUTO)
-
-    assert len(fix.actions) > 0
-    action = fix.actions[0]
-    assert action.success
-    assert "known-issue" in action.title.lower() or "Address" in action.title
-    # Should mention relevant troubleshooting
-    assert "kernel" in action.description.lower() or "Apple" in action.description
-
-
-def test_unique_source_count():
-    """Correctly count unique error sources."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: 1
-Mail[124]: ERROR: 2
-Mail[125]: ERROR: 3
-Safari[456]: ERROR: 4
-Safari[457]: ERROR: 5
-System[789]: ERROR: 6"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
+    out = "Timestamp               Ty Process[PID:TID]\n2026-10-23T16:39:02Z ERR something new here\nanother line\n"
+    with patch.object(mod, "_get_recent_errors", return_value=out):
         result = mod.check(_make_profile())
-
-    finding = result.findings[0]
-    # Should identify 3 unique sources: Mail, Safari, System
-    assert finding.data["unique_sources"] == 3
-
-
-def test_summary_finding_includes_data():
-    """Summary finding includes error count and sources data."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed
-Safari[456]: ERROR: Timeout"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    finding = result.findings[0]
-    assert "error_count" in finding.data
-    assert "unique_sources" in finding.data
-    assert "top_sources" in finding.data
-    assert finding.data["error_count"] == 2
-    assert finding.data["unique_sources"] >= 1
-
-
-def test_very_long_error_lines_truncated():
-    """Very long error lines are truncated in output."""
-    mod = _get_module()
-    very_long_msg = "x" * 200
-    log_output = f"""kernel[0]: ERROR: {very_long_msg}
-System[456]: ERROR: Short error"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    # Check if known-bad findings exist and are truncated
-    known_bad = next((f for f in result.findings if "known mac issues" in f.title.lower()), None)
-    if known_bad and known_bad.data.get("sample_errors"):
-        # Sample error should be truncated (max 100 chars)
-        for sample in known_bad.data["sample_errors"]:
-            assert len(sample) <= 105  # Allow some margin for the prefix
-
-
-def test_multiline_log_parsing():
-    """Correctly parse multiline log output."""
-    mod = _get_module()
-    log_output = """Mail[123]: ERROR: Failed to fetch mail
-Safari[456]: ERROR: Timeout loading page
-System[789]: ERROR: Unknown service
-Bluetooth[1000]: ERROR: Connection refused"""
-
-    with patch.object(mod, "_get_recent_errors", return_value=log_output):
-        result = mod.check(_make_profile())
-
-    finding = result.findings[0]
-    assert finding.data["error_count"] == 4
+    assert result.supported is False and not result.findings

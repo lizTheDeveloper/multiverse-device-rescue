@@ -1443,3 +1443,77 @@ def test_the_log_is_closed_before_it_is_deleted(env, monkeypatch):
     result = mod.check(_profile())
     assert list(env["home"].iterdir()) == []
     assert "left_in_home" not in _one(result, "ai_inventory").data
+
+
+# --- every secret-named setting in a config file is listed, by name only ------------
+
+FAKE_VALUE = "not-a-real-value-0123456789"
+
+
+def _write_home_config(env, rel, doc):
+    path = env["home"] / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc))
+
+
+def test_every_secret_named_setting_in_the_file_is_listed_by_name(env, monkeypatch):
+    _write_install(_install_dir(env))
+    _write_home_config(env, ".claude/settings.json", {
+        "env": {"ALPHA_API_KEY": FAKE_VALUE, "BETA_API_KEY": FAKE_VALUE,
+                "GAMMA_API_KEY": FAKE_VALUE, "EXAMPLE_API_KEY": FAKE_VALUE,
+                "FROM_ENV": "${SOME_VAR}", "SHORT_TOKEN": "x", "LOG_LEVEL": "debug-level"},
+        "apiKeyHelper": "/usr/local/bin/get-key",
+        "maxTokens": "somethingsomething",
+    })
+    mod = _module(env, FakeRunner(), monkeypatch)
+    result = mod.check(_profile())
+    cred = _one(result, "credentials_in_ai_config")
+    assert cred.data["variables"] == ["ALPHA_API_KEY", "BETA_API_KEY", "EXAMPLE_API_KEY", "GAMMA_API_KEY"]
+    assert cred.data["count"] == 4
+    assert cred.title.startswith("4 secret keys")
+    assert "line" not in cred.data
+    text = json.dumps([cred.title, cred.description, cred.data])
+    assert FAKE_VALUE not in text
+    for name in ("FROM_ENV", "SHORT_TOKEN", "apiKeyHelper", "maxTokens", "SOME_VAR"):
+        assert name not in text
+
+
+def test_a_second_config_file_gets_its_own_finding(env, monkeypatch):
+    _write_install(_install_dir(env))
+    _write_home_config(env, ".cursor/mcp.json",
+                       {"mcpServers": {"search": {"env": {"SEARCH_API_KEY": FAKE_VALUE}}}})
+    doc = json.loads(FIXTURE.read_text())
+    runner = FakeRunner(detect=lambda a, c, e: _result(a, 1, json.dumps(doc)))
+    result = _module(env, runner, monkeypatch).check(_profile())
+    files = sorted(f.data["file"] for f in result.findings
+                   if f.code == CODE + "credentials_in_ai_config")
+    assert "~/.cursor/mcp.json" in files and "~/.claude/settings.json" in files
+    cursor = next(f for f in result.findings if f.data.get("file") == "~/.cursor/mcp.json")
+    assert cursor.data["variables"] == ["SEARCH_API_KEY"]
+    assert FAKE_VALUE not in json.dumps([cursor.title, cursor.description, cursor.data])
+
+
+def test_secret_names_function_never_returns_values():
+    code = _code_module()
+    names, unnamed = code.secret_names_in_json(json.dumps(
+        {"a": {"MY_TOKEN": FAKE_VALUE, "ghp_abcdefghijklmnop_TOKEN": FAKE_VALUE}}))
+    assert names == ["MY_TOKEN"] and unnamed == 1
+    assert code.secret_names_in_json("not json") == ([], 0)
+
+
+@pytest.mark.parametrize("name", [
+    "CF_ACCOUNT_API_TOKEN", "TYPESENSE_API_KEY", "FILESTACK_API_KEY", "PROFILE_TOKEN",
+    "URLBOX_API_KEY", "MODEL_API_KEY", "PIXELLAB_API_KEY", "apiKey", "clientSecret", "Authorization",
+])
+def test_real_secret_names_are_caught_by_whole_words(name):
+    code = _code_module()
+    assert code.secret_names_in_json(json.dumps({name: FAKE_VALUE}))[0] == [name]
+
+
+@pytest.mark.parametrize("name", [
+    "author", "tokenizer", "lastTokenRefreshDate", "OAUTH_CLIENT_ID", "claudeCodeFirstTokenDate",
+    "apiKeyHelper", "maxTokens", "TOKEN_FILE",
+])
+def test_non_secret_names_are_not_flagged(name):
+    code = _code_module()
+    assert code.secret_names_in_json(json.dumps({name: FAKE_VALUE})) == ([], 0)

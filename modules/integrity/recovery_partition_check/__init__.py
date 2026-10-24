@@ -32,6 +32,16 @@ class Module(ModuleBase):
 
         # Get diskutil list output to find recovery partition
         diskutil_list = self._run_diskutil_list()
+        if not diskutil_list.strip():
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't get the disk list from your Mac (diskutil failed or "
+                    "timed out), so the Recovery partition was not checked."
+                ),
+            )
         recovery_info = _parse_diskutil_list(diskutil_list)
 
         # If no recovery partition found
@@ -40,11 +50,12 @@ class Module(ModuleBase):
                 # Apple Silicon always has firmware recovery
                 findings.append(
                     Finding(
-                        title="Apple Silicon Mac with firmware recovery",
+                        title="Recovery partition not listed on this Apple Silicon Mac",
                         description=(
-                            "This Mac uses Apple Silicon (T2/M-series) with firmware-based "
-                            "recovery. A Recovery partition is not required as recovery is "
-                            "built into the firmware. Internet Recovery is always available."
+                            "The disk list on this Mac (Apple Silicon) did not show a "
+                            "Recovery volume. Apple Silicon Macs can still open recovery "
+                            "by turning the Mac off, then pressing and holding the power "
+                            "button until startup options appear, and choosing Options."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -71,7 +82,7 @@ class Module(ModuleBase):
                             "tools back. Until then, Internet Recovery still works if your "
                             "Mac won't start."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={
                             "check": "no_recovery_partition",
@@ -132,8 +143,9 @@ class Module(ModuleBase):
                 Finding(
                     title="Apple Silicon Mac detected",
                     description=(
-                        "This Mac has Apple Silicon (T2/M-series). Recovery is built into "
-                        "the firmware, so you can always use Internet Recovery as a backup."
+                        "This Mac has Apple Silicon. To open recovery, turn the Mac off, "
+                        "then press and hold the power button until startup options "
+                        "appear, and choose Options."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -233,10 +245,10 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _is_apple_silicon(self, profile: SystemProfile) -> bool:
-        """Check if system is Apple Silicon (T2/M-series)."""
+        """Check if system is Apple Silicon (M-series). Intel Macs with a T2 chip are not."""
         cpu = profile.cpu_model.lower() if profile.cpu_model else ""
         # Check for Apple Silicon indicators: M1, M2, M3, M4, etc., or T2
-        return bool(re.search(r"\b(apple m|m1|m2|m3|m4|t2)\b", cpu))
+        return bool(re.search(r"\bapple m\d", cpu))
 
     def _run_diskutil_list(self) -> str:
         """Run diskutil list and return output."""
@@ -246,8 +258,10 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
@@ -265,57 +279,33 @@ class Module(ModuleBase):
             return ""
 
 
+_UNIT_MB = {"KB": 1 / 1024, "MB": 1, "GB": 1024, "TB": 1024 * 1024}
+
+
+def _size_mb(value: str, unit: str) -> int:
+    return int(float(value) * _UNIT_MB[unit.upper()])
+
+
 def _parse_diskutil_list(output: str) -> dict:
-    """Parse diskutil list output to find recovery partition."""
+    """Find a Recovery volume in `diskutil list`.
+
+    Real lines (macOS 26, APFS):
+        3:        Apple_APFS_Recovery Container disk2   5.4 GB   disk2
+        4:                APFS Volume Recovery          2.6 GB   disk3s3
+    Older Macs: "Apple_Boot Recovery HD   650.0 MB   disk0s3".
+    The volume line is preferred for the size; the container line proves it exists.
+    """
     info = {"recovery_found": False, "recovery_size_mb": 0}
-
-    # Look for Recovery partition (both "Apple_Boot Recovery HD" and "APFS Recovery")
-    # Pattern: Recovery partitions typically show as:
-    # - Apple_Boot Recovery HD (traditional)
-    # - APFS Recovery (APFS-based)
-    # The size is typically listed on the same line
-
-    # Look for APFS Recovery entries
-    apfs_recovery_pattern = r"(APFS\s+Recovery.*?)\s+(\d+(?:\.\d+)?)\s*([KMGT]B)"
-    apfs_matches = re.findall(apfs_recovery_pattern, output)
-    if apfs_matches:
-        info["recovery_found"] = True
-        # Get the first (largest) recovery partition size
-        for match in apfs_matches:
-            size_val = float(match[1])
-            unit = match[2].upper()
-            if unit == "KB":
-                size_mb = size_val / 1024
-            elif unit == "MB":
-                size_mb = size_val
-            elif unit == "GB":
-                size_mb = size_val * 1024
-            elif unit == "TB":
-                size_mb = size_val * 1024 * 1024
-            else:
-                continue
-            info["recovery_size_mb"] = int(size_mb)
-            break
-
-    # Look for Apple_Boot Recovery HD entries
-    if not info["recovery_found"]:
-        apple_boot_pattern = r"Apple_Boot.*?Recovery.*?(\d+(?:\.\d+)?)\s*([KMGT]B)"
-        apple_boot_matches = re.findall(apple_boot_pattern, output)
-        if apple_boot_matches:
+    size = r"(\d+(?:\.\d+)?)\s*([KMGT]B)"
+    for pattern in (
+        rf"APFS Volume\s+Recovery\b.*?\s{size}",
+        rf"Apple_Boot\s+Recovery.*?\s{size}",
+        rf"Apple_APFS_Recovery\b.*?\s{size}",
+        rf"APFS\s+Recovery\b.*?\s{size}",
+    ):
+        m = re.search(pattern, output)
+        if m:
             info["recovery_found"] = True
-            match = apple_boot_matches[0]
-            size_val = float(match[0])
-            unit = match[1].upper()
-            if unit == "KB":
-                size_mb = size_val / 1024
-            elif unit == "MB":
-                size_mb = size_val
-            elif unit == "GB":
-                size_mb = size_val * 1024
-            elif unit == "TB":
-                size_mb = size_val * 1024 * 1024
-            else:
-                size_mb = 0
-            info["recovery_size_mb"] = int(size_mb)
-
+            info["recovery_size_mb"] = _size_mb(m.group(1), m.group(2))
+            break
     return info

@@ -27,18 +27,27 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get display info from system_profiler
         system_profiler_output = self._run_system_profiler()
+        if system_profiler_output is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't get the display report from your Mac (it failed or timed out), "
+                    "so displays were not checked."
+                ),
+            )
         displays = _parse_system_profiler(system_profiler_output)
 
-        # Check if any displays are found
+        # The report worked but lists no displays (for example a Mac with no screen attached)
         if not displays:
             findings.append(
                 Finding(
                     title="No display information available",
                     description=(
-                        "Unable to retrieve display configuration information from "
-                        "system_profiler. Display checks cannot be completed."
+                        "Your Mac's display report did not list any screens, "
+                        "so there is nothing to check."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -49,13 +58,12 @@ class Module(ModuleBase):
 
         # List all displays
         display_summary = ", ".join(
-            [f"{d['name']} ({d['resolution']})" for d in displays]
+            [f"{d['name']} ({d.get('resolution', 'resolution not shown')})" for d in displays]
         )
         findings.append(
             Finding(
                 title="Your connected displays",
-                description=f"Connected displays: {display_summary}. Display types: "
-                f"{', '.join([d.get('connection', 'Unknown') for d in displays])}.",
+                description=f"Connected displays: {display_summary}.",
                 severity=Severity.INFO,
                 category=self.category,
                 data={
@@ -66,21 +74,20 @@ class Module(ModuleBase):
             )
         )
 
-        # Check for scaled/non-native resolution
+        # A Retina screen set to a non-default "looks like" size is drawn at a
+        # fractional scale, which can look slightly softer. Not a fault.
         for display in displays:
             if display.get("is_scaled"):
                 findings.append(
                     Finding(
-                        title=f"Display '{display['name']}' is blurry because it is scaled",
+                        title=f"Display '{display['name']}' uses a scaled setting",
                         description=(
-                            f"Your screen '{display['name']}' is set to a resolution of "
-                            f"{display['resolution']}, which is not its natural size. "
-                            "This makes text and images look soft or fuzzy.\n\n"
-                            "What to do: Open System Settings > Displays. Look for a "
-                            "'Resolution' section. Select 'Default for display' or the "
-                            "option marked as 'Sharp' to restore clarity."
+                            f"Your screen '{display['name']}' has {display['resolution']} "
+                            f"and is drawn at a scaled size ({display['ui_looks_like']}). "
+                            "Many Macs do this by default. Scaled sizes can make text look "
+                            "slightly softer on some screens; it is not a fault."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "scaled_resolution",
@@ -89,46 +96,6 @@ class Module(ModuleBase):
                         },
                     )
                 )
-
-        # Check Night Shift and display settings
-        night_shift_info = self._run_defaults_read()
-        if night_shift_info.get("night_shift_enabled"):
-            findings.append(
-                Finding(
-                    title="Night Shift is on",
-                    description=(
-                        f"Night Shift is currently enabled with schedule: "
-                        f"{night_shift_info.get('schedule', 'Unknown')}. "
-                        f"This reduces blue light in the evening. "
-                        f"Brightness level: {night_shift_info.get('brightness', 'Unknown')}."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={
-                        "check": "night_shift",
-                        "enabled": True,
-                        "schedule": night_shift_info.get("schedule"),
-                        "brightness": night_shift_info.get("brightness"),
-                    },
-                )
-            )
-
-        if night_shift_info.get("true_tone_enabled"):
-            findings.append(
-                Finding(
-                    title="True Tone is on",
-                    description=(
-                        "True Tone automatically adjusts display colors based on "
-                        "ambient light. This feature is available on newer Macs."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={
-                        "check": "true_tone",
-                        "enabled": True,
-                    },
-                )
-            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -188,139 +155,73 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif check == "night_shift":
-                actions.append(
-                    Action(
-                        title="Night Shift settings reviewed",
-                        description=(
-                            "Night Shift is enabled and working as expected. "
-                            "To adjust Night Shift settings, go to System Settings > "
-                            "Displays > Night Shift. You can enable/disable it, set a "
-                            "custom schedule, or adjust color temperature."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
-            elif check == "true_tone":
-                actions.append(
-                    Action(
-                        title="True Tone settings reviewed",
-                        description=(
-                            "True Tone is enabled. This feature automatically adjusts "
-                            "display colors based on ambient light conditions. "
-                            "To disable True Tone, go to System Settings > Displays > "
-                            "True Tone and toggle it off."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _run_system_profiler(self) -> str:
-        """Run system_profiler SPDisplaysDataType and return output."""
+    def _run_system_profiler(self) -> str | None:
+        """Run system_profiler SPDisplaysDataType; None if it could not run."""
         try:
             result = subprocess.run(
                 ["system_profiler", "SPDisplaysDataType"],
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
         except (OSError, subprocess.SubprocessError):
-            return ""
-
-    def _run_defaults_read(self) -> dict:
-        """Run defaults read to get Night Shift and True Tone settings."""
-        info = {}
-
-        # Check Night Shift status
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.CoreBrightness"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                output = result.stdout
-                info["night_shift_enabled"] = "1" in output or "true" in output.lower()
-                # Try to extract schedule
-                schedule_match = re.search(r"Schedule\s*=\s*\{[^}]*\}", output)
-                if schedule_match:
-                    info["schedule"] = "Custom schedule detected"
-                else:
-                    info["schedule"] = "Default schedule"
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        # Check brightness level
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.AppleDisplayBrightness"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                brightness_match = re.search(r"brightness\s*=\s*([\d.]+)", result.stdout)
-                if brightness_match:
-                    brightness_val = float(brightness_match.group(1))
-                    info["brightness"] = f"{int(brightness_val * 100)}%"
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        # Check True Tone status
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.CoreBrightness", "CBUser"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and "TrueToneEnabled" in result.stdout:
-                info["true_tone_enabled"] = "1" in result.stdout
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        return info
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return result.stdout
 
 
 def _parse_system_profiler(output: str) -> list[dict]:
-    """Extract display info from system_profiler SPDisplaysDataType output."""
-    displays = []
+    """Extract displays from `system_profiler SPDisplaysDataType`.
 
-    # Split by display sections
-    # Look for lines that start with "Display Name:" or similar
-    current_display = {}
+    Real layout: under each GPU, a "Displays:" line, then one heading per display
+    ("Color LCD:") with its properties indented two more spaces.
+    """
+    displays: list[dict] = []
+    current = None
+    displays_indent = None
+    for raw in output.split("\n"):
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if line == "Displays:":
+            displays_indent = indent
+            current = None
+            continue
+        if displays_indent is None:
+            continue
+        if indent <= displays_indent:
+            displays_indent = None  # left the Displays section
+            current = None
+            continue
+        if indent == displays_indent + 2 and line.endswith(":"):
+            current = {"name": line[:-1]}
+            displays.append(current)
+        elif current is not None and ":" in line:
+            key, value = (x.strip() for x in line.split(":", 1))
+            if key == "Resolution":
+                current["resolution"] = value
+            elif key == "UI Looks like":
+                current["ui_looks_like"] = value
+            elif key == "Connection Type":
+                current["connection"] = value
+            elif key == "Display Type":
+                current["display_type"] = value
 
-    lines = output.split("\n")
-    for line in lines:
-        line = line.strip()
-
-        # Detect display name
-        if line.startswith("Display Name:"):
-            if current_display:
-                displays.append(current_display)
-            current_display = {"name": line.split(":", 1)[1].strip()}
-
-        # Detect resolution
-        elif line.startswith("Resolution:") and current_display:
-            res_part = line.split(":", 1)[1].strip()
-            current_display["resolution"] = res_part
-            # Check if scaled (usually indicates "Scaled" in the resolution info)
-            current_display["is_scaled"] = "scaled" in res_part.lower()
-
-        # Detect connection type
-        elif line.startswith("Connector Type:") and current_display:
-            current_display["connection"] = line.split(":", 1)[1].strip()
-
-        # Detect pixel pitch or other native indicators
-        elif line.startswith("Pixel Pitch:") and current_display:
-            current_display["pixel_pitch"] = line.split(":", 1)[1].strip()
-
-    # Add the last display
-    if current_display:
-        displays.append(current_display)
-
+    for d in displays:
+        d["is_scaled"] = _is_scaled(d)
     return displays
+
+
+def _is_scaled(display: dict) -> bool:
+    res = re.match(r"(\d+) x (\d+)", display.get("resolution", ""))
+    ui = re.match(r"(\d+) x (\d+)", display.get("ui_looks_like", ""))
+    if not res or not ui or "Retina" not in display.get("resolution", ""):
+        return False
+    return int(res.group(1)) != int(ui.group(1)) * 2

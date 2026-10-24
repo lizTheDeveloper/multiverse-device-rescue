@@ -42,6 +42,19 @@ def _create_cache_files(cache_dir: Path, size_bytes: int):
         f.write(b"\x00")
 
 
+import pytest
+from collections import namedtuple
+
+_Usage = namedtuple('_Usage', 'free')
+
+
+@pytest.fixture(autouse=True)
+def _small_disk():
+    # A 20 GB free disk: a 2 GB+ cache is then 10%+ of the free space.
+    with patch("shutil.disk_usage", return_value=_Usage(20 * 1024**3)):
+        yield
+
+
 def test_browser_cache_cleanup_discovered():
     """Test that module is discovered correctly."""
     mod = _get_module()
@@ -258,3 +271,33 @@ def test_browser_cache_cleanup_path_handling(tmp_path):
     assert result.has_issues
     # Should only report Chrome
     assert len([f for f in result.findings if f.data.get("browser") == "Chrome"]) >= 1
+
+
+def test_big_cache_on_a_roomy_disk_is_info_only_and_reported_once(tmp_path):
+    # Seen on a Mac: 5.1 GB of Chrome cache, 700 GB free (0.7%).
+    mod = _get_module()
+    _create_cache_files(tmp_path / "Library/Caches/Google/Chrome", int(5.1 * 1024**3))
+    with patch("shutil.disk_usage", return_value=_Usage(700 * 1024**3)), \
+         patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert len(result.findings) == 1
+    assert result.findings[0].severity == Severity.INFO
+    assert "Chrome" in result.findings[0].title
+
+
+def test_one_browser_does_not_also_trigger_the_all_browsers_total(tmp_path):
+    mod = _get_module()
+    _create_cache_files(tmp_path / "Library/Caches/Google/Chrome", int(6 * 1024**3))
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    types = [f.data.get("type") for f in result.findings]
+    assert "total_browser_cache" not in types and "large_browser_cache" in types
+
+
+def test_unknown_free_space_gives_no_warning(tmp_path):
+    mod = _get_module()
+    _create_cache_files(tmp_path / "Library/Caches/Google/Chrome", int(6 * 1024**3))
+    with patch("shutil.disk_usage", side_effect=OSError("no")), \
+         patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)

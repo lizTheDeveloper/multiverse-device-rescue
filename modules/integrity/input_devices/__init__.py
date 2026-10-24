@@ -166,9 +166,9 @@ class Module(ModuleBase):
         )
 
         # Scroll direction (1 = natural, 0 = traditional)
-        settings["scroll_direction"] = self._get_defaults_bool(
-            "com.apple.swipescrolldirection", "com.apple.swipescrolldirection"
-        )
+        # The key is absent unless someone changed it, and absent means natural scrolling
+        # (the macOS default). Only an explicit 0 means traditional.
+        settings["scroll_direction"] = self._get_scroll_direction()
 
         # Tracking speed
         settings["tracking_speed"] = self._get_defaults_int(
@@ -188,7 +188,7 @@ class Module(ModuleBase):
 
         return settings
 
-    def _get_usb_input_devices(self) -> list[str]:
+    def _get_usb_input_devices(self) -> list[str] | None:
         """Get list of connected USB input devices (keyboards, mice, etc)."""
         devices = []
         try:
@@ -196,9 +196,12 @@ class Module(ModuleBase):
                 ["system_profiler", "SPUSBDataType"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            if result.returncode != 0:
+                return None
+            if True:
                 lines = result.stdout.split("\n")
                 for i, line in enumerate(lines):
                     # Look for HID (Human Interface Device) entries
@@ -210,34 +213,42 @@ class Module(ModuleBase):
                                 devices.append(prev_line)
                         devices.append(line.strip())
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            pass
+            return None
 
         return devices
 
-    def _get_bluetooth_devices(self) -> list[str]:
-        """Get list of connected Bluetooth input devices."""
-        devices = []
+    def _get_bluetooth_devices(self) -> list[dict] | None:
+        """Paired Bluetooth keyboards, mice and trackpads; None if the report failed."""
         try:
             result = subprocess.run(
                 ["system_profiler", "SPBluetoothDataType"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                lines = result.stdout.split("\n")
-                in_devices = False
-                for line in lines:
-                    stripped = line.strip()
-                    # Look for paired devices section
-                    if "Paired" in stripped or "Address" in stripped or "Device" in stripped:
-                        in_devices = True
-                    if in_devices and stripped and not stripped.startswith("_"):
-                        devices.append(stripped)
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            pass
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return _parse_bluetooth_input_devices(result.stdout)
 
-        return devices
+    def _get_scroll_direction(self) -> str | None:
+        """'natural' or 'traditional'; None if the value could not be read."""
+        try:
+            result = subprocess.run(
+                ["defaults", "read", "-g", "com.apple.swipescrolldirection"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            # "does not exist" is the normal state: natural scrolling.
+            return "natural" if "does not exist" in result.stderr else None
+        return "traditional" if result.stdout.strip() == "0" else "natural"
 
     def _get_defaults_bool(self, domain: str, key: str) -> bool:
         """Get a boolean setting from defaults, return False if not set or error."""
@@ -262,7 +273,7 @@ class Module(ModuleBase):
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _get_defaults_int(self, domain: str, key: str) -> int | None:
+    def _get_defaults_int(self, domain: str, key: str) -> int | float | None:
         """Get an integer setting from defaults, return None if not set or error."""
         try:
             if domain == "-g":
@@ -279,7 +290,8 @@ class Module(ModuleBase):
                 )
 
             if result.returncode == 0:
-                return int(result.stdout.strip())
+                value = float(result.stdout.strip())
+                return int(value) if value == int(value) else value
             return None
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
@@ -319,10 +331,12 @@ class Module(ModuleBase):
         else:
             report_lines.append("- Tap to Click: disabled")
 
-        if settings.get("scroll_direction"):
-            report_lines.append("- Scroll Direction: natural (standard)")
-        else:
+        if settings.get("scroll_direction") == "natural":
+            report_lines.append("- Scroll Direction: natural (the macOS default)")
+        elif settings.get("scroll_direction") == "traditional":
             report_lines.append("- Scroll Direction: traditional (reversed)")
+        else:
+            report_lines.append("- Scroll Direction: couldn't be read")
 
         if settings.get("tracking_speed") is not None:
             report_lines.append(f"- Tracking Speed: {settings['tracking_speed']}")
@@ -362,9 +376,12 @@ class Module(ModuleBase):
             )
         )
 
-    def _report_usb_devices(self, devices: list[str], findings: list[Finding]) -> None:
+    def _report_usb_devices(self, devices: list[str] | None, findings: list[Finding]) -> None:
         """Report connected USB input devices."""
-        if devices:
+        if devices is None:
+            devices = []
+            description = "Couldn't read the USB device list, so USB input devices were not checked."
+        elif devices:
             device_list = "\n".join(f"  {d}" for d in devices[:10])  # Limit to first 10
             if len(devices) > 10:
                 device_list += f"\n  ... and {len(devices) - 10} more devices"
@@ -382,15 +399,21 @@ class Module(ModuleBase):
             )
         )
 
-    def _report_bluetooth_devices(self, devices: list[str], findings: list[Finding]) -> None:
-        """Report connected Bluetooth input devices."""
-        if devices:
-            device_list = "\n".join(f"  {d}" for d in devices[:10])  # Limit to first 10
+    def _report_bluetooth_devices(self, devices: list[dict] | None, findings: list[Finding]) -> None:
+        """Report paired Bluetooth keyboards, mice and trackpads (names only)."""
+        if devices is None:
+            description = "Couldn't read the Bluetooth device list, so Bluetooth input devices were not checked."
+            devices = []
+        elif devices:
+            device_list = "\n".join(
+                f"  {d['name']} ({d['type'].lower()}, {'connected' if d['connected'] else 'not connected'})"
+                for d in devices[:10]
+            )
             if len(devices) > 10:
                 device_list += f"\n  ... and {len(devices) - 10} more devices"
-            description = f"Bluetooth input devices ({len(devices)} total):\n{device_list}"
+            description = f"Paired Bluetooth keyboards, mice and trackpads ({len(devices)} total):\n{device_list}"
         else:
-            description = "No Bluetooth input devices detected or no paired devices."
+            description = "No paired Bluetooth keyboards, mice or trackpads found."
 
         findings.append(
             Finding(
@@ -449,7 +472,7 @@ class Module(ModuleBase):
 
         # Check mouse tracking speed - flag if at minimum (very slow)
         mouse_scaling = mouse_settings.get("mouse_scaling")
-        if mouse_scaling is not None and mouse_scaling <= 0:
+        if mouse_scaling is not None and mouse_scaling == 0:
             findings.append(
                 Finding(
                     title="Your mouse moves very slowly",
@@ -468,7 +491,7 @@ class Module(ModuleBase):
 
         # Check trackpad tracking speed - flag if at minimum
         trackpad_speed = trackpad_settings.get("tracking_speed")
-        if trackpad_speed is not None and trackpad_speed <= 0:
+        if trackpad_speed is not None and trackpad_speed == 0:
             findings.append(
                 Finding(
                     title="Your trackpad moves very slowly",
@@ -484,3 +507,39 @@ class Module(ModuleBase):
                     data={"check": "minimum_tracking_speed", "value": trackpad_speed},
                 )
             )
+
+
+def _parse_bluetooth_input_devices(output: str) -> list[dict]:
+    """Parse `system_profiler SPBluetoothDataType` into keyboards/mice/trackpads.
+
+    Real layout: "Connected:" / "Not Connected:" headings, each device a name
+    heading one level in, with "Minor Type: Keyboard" among its properties. Serial
+    numbers and addresses are deliberately not kept.
+    """
+    devices: list[dict] = []
+    connected = False
+    section_indent = None
+    current = None
+    for raw in output.split("\n"):
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if line in ("Connected:", "Not Connected:"):
+            connected = line == "Connected:"
+            section_indent = indent
+            current = None
+            continue
+        if section_indent is None:
+            continue
+        if indent <= section_indent:
+            section_indent = None
+            current = None
+            continue
+        if indent == section_indent + 4 and line.endswith(":"):
+            current = {"name": line[:-1], "connected": connected, "type": ""}
+        elif current is not None and line.startswith("Minor Type:"):
+            current["type"] = line.split(":", 1)[1].strip()
+            if current["type"] in ("Keyboard", "Mouse", "Trackpad"):
+                devices.append(current)
+    return devices

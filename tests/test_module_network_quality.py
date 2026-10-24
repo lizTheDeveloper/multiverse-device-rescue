@@ -34,6 +34,18 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
+import json
+
+
+def _nq(dl, ul, rpm, rtt=20.0):
+    """`networkQuality -c` JSON (keys as printed by macOS 26; throughput in bits/s)."""
+    return json.dumps({
+        "dl_throughput": dl * 1e6, "ul_throughput": ul * 1e6,
+        "dl_responsiveness": rpm, "ul_responsiveness": rpm + 100,
+        "base_rtt": rtt, "interface_name": "en0",
+    })
+
+
 def _fake_run_healthy_network_quality():
     """networkQuality with good speeds and responsiveness"""
     def fake_run(cmd, **kwargs):
@@ -44,14 +56,7 @@ def _fake_run_healthy_network_quality():
 
         if "networkQuality" in cmd_str:
             return _make_subprocess_result(
-                stdout=(
-                    "Measuring download...\n"
-                    "Measuring upload...\n"
-                    "Measuring responsiveness...\n"
-                    "Downlink: 100.5 Mbps\n"
-                    "Uplink: 50.3 Mbps\n"
-                    "Responsiveness: 95 RPM\n"
-                )
+                stdout=_nq(100.5, 50.3, 95)
             )
         return _make_subprocess_result()
 
@@ -68,11 +73,7 @@ def _fake_run_low_download_speed():
 
         if "networkQuality" in cmd_str:
             return _make_subprocess_result(
-                stdout=(
-                    "Downlink: 5.2 Mbps\n"
-                    "Uplink: 2.1 Mbps\n"
-                    "Responsiveness: 75 RPM\n"
-                )
+                stdout=_nq(5.2, 2.1, 75)
             )
         return _make_subprocess_result()
 
@@ -89,11 +90,7 @@ def _fake_run_poor_responsiveness():
 
         if "networkQuality" in cmd_str:
             return _make_subprocess_result(
-                stdout=(
-                    "Downlink: 50.0 Mbps\n"
-                    "Uplink: 25.0 Mbps\n"
-                    "Responsiveness: 35 RPM\n"
-                )
+                stdout=_nq(50.0, 25.0, 35)
             )
         return _make_subprocess_result()
 
@@ -143,14 +140,14 @@ def _fake_run_high_latency():
             return _make_subprocess_result(
                 stdout=(
                     "PING 8.8.8.8 (8.8.8.8): 56 data bytes\n"
-                    "64 bytes from 8.8.8.8: icmp_seq=0 ttl=119 time=150.3 ms\n"
-                    "64 bytes from 8.8.8.8: icmp_seq=1 ttl=119 time=145.8 ms\n"
-                    "64 bytes from 8.8.8.8: icmp_seq=2 ttl=119 time=151.1 ms\n"
-                    "64 bytes from 8.8.8.8: icmp_seq=3 ttl=119 time=148.5 ms\n"
+                    "64 bytes from 8.8.8.8: icmp_seq=0 ttl=119 time=190.3 ms\n"
+                    "64 bytes from 8.8.8.8: icmp_seq=1 ttl=119 time=185.8 ms\n"
+                    "64 bytes from 8.8.8.8: icmp_seq=2 ttl=119 time=191.1 ms\n"
+                    "64 bytes from 8.8.8.8: icmp_seq=3 ttl=119 time=188.5 ms\n"
                     "\n"
                     "--- 8.8.8.8 statistics ---\n"
                     "4 packets transmitted, 4 packets received, 0.0% packet loss\n"
-                    "round-trip min/avg/max/stddev = 145.8/148.9/151.1/2.1 ms\n"
+                    "round-trip min/avg/max/stddev = 185.8/188.9/191.1/2.1 ms\n"
                 )
             )
         return _make_subprocess_result()
@@ -236,8 +233,11 @@ def test_network_quality_fallback_to_ping():
     # Should have findings from ping test (INFO about network speed + potentially warnings)
     # The ping should return good latency (24.8/25.4/26.1 ms average) so no high_latency warning
     assert len(result.findings) > 0
-    # Should have RPM estimated from latency in the info finding
-    assert any("rpm" in f.data for f in result.findings)
+    # Ping measures delay only: no invented speed or responsiveness numbers
+    info = next(f for f in result.findings if f.data.get("check") == "network_speed")
+    assert info.data["rpm"] is None and info.data["download_mbps"] is None
+    assert info.data["latency_ms"] == 25.4
+    assert "did not run" in info.description
 
 
 def test_network_quality_high_latency():
@@ -261,7 +261,8 @@ def test_network_quality_no_connectivity():
     with patch("subprocess.run", side_effect=_fake_run_no_connectivity()):
         result = mod.check(_make_profile())
 
-    # Should have no findings when network test fails
+    # Nothing was measured: unsupported, never an empty "clean"
+    assert result.supported is False
     assert len(result.findings) == 0
 
 
@@ -296,3 +297,36 @@ def test_network_quality_fix_poor_responsiveness():
     )
     assert responsiveness_action is not None
     assert responsiveness_action.success is True
+
+
+def test_failed_network_quality_and_slow_vpn_ping_do_not_invent_rpm():
+    # Seen on a Mac behind a VPN: networkQuality exited 1, ping averaged 87.7 ms.
+    mod = _get_module()
+    ping = (
+        "PING 8.8.8.8 (8.8.8.8): 56 data bytes\n"
+        "--- 8.8.8.8 statistics ---\n"
+        "4 packets transmitted, 4 packets received, 0.0% packet loss\n"
+        "round-trip min/avg/max/stddev = 80.1/87.687/95.0/5.0 ms\n"
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "networkQuality":
+            return _make_subprocess_result(returncode=1)
+        return _make_subprocess_result(stdout=ping)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.data.get("check") == "poor_responsiveness" for f in result.findings)
+    assert "RPM" not in result.findings[0].description
+
+
+def test_real_networkquality_json_is_parsed_in_mbps_and_rpm():
+    mod = _get_module()
+    out = _nq(343.4, 158.2, 442.4, rtt=14.7)
+    with patch("subprocess.run", return_value=_make_subprocess_result(stdout=out)):
+        info = mod._run_network_quality()
+    assert round(info["download_mbps"], 1) == 343.4
+    assert round(info["upload_mbps"], 1) == 158.2
+    assert round(info["rpm"]) == 442
+    assert info["latency_ms"] == 14.7

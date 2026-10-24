@@ -139,6 +139,24 @@ class Module(ModuleBase):
                 )
 
         # If no issues found, add informational finding
+        if proxy_config is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read your Wi-Fi proxy settings",
+                    description=(
+                        "Reclaim City couldn't read the proxy settings for a network "
+                        "service named \"Wi-Fi\" (it may be named something else on this "
+                        "Mac, or the lookup failed), so Wi-Fi proxies were not checked. "
+                        "Only proxy settings in the environment were looked at. The "
+                        "separate network proxy check covers every network service."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.network_proxy_detect.couldnt_check",
+                    data={"check": "couldnt_check_wifi_proxy"},
+                )
+            )
+
         if not findings:
             findings.append(
                 Finding(
@@ -278,8 +296,12 @@ class Module(ModuleBase):
 
             # Check PAC file URL
             pac_output = self._run_networksetup(["networksetup", "-getautoproxyurl", interface])
+            for out in (http_output, https_output, socks_output, pac_output):
+                if "** Error" in out:
+                    return None  # e.g. "Unable to find item in network database"
             pac_url = self._extract_pac_url(pac_output)
-            if pac_url:
+            # "URL: <x>" followed by "Enabled: No" is a leftover, not an active setting.
+            if pac_url and "Enabled: Yes" in pac_output:
                 config["pac_url"] = pac_url
 
             return config
@@ -290,7 +312,9 @@ class Module(ModuleBase):
 
     def _run_networksetup(self, cmd: list) -> str:
         """Run a networksetup command and return output."""
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL
+        )
         return result.stdout
 
     def _extract_server(self, output: str) -> str | None:

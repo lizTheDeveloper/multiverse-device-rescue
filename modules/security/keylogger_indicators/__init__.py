@@ -30,6 +30,8 @@ class Module(ModuleBase):
         "security.keylogger_indicators.known_keyloggers",
         "security.keylogger_indicators.suspicious_input_monitoring",
         "security.keylogger_indicators.cgeventtap_usage",
+        "security.keylogger_indicators.accessibility_access",
+        "security.keylogger_indicators.couldnt_check",
     ]
 
     # Known keylogger process names to flag as CRITICAL
@@ -95,10 +97,22 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check 1: Query TCC database for Input Monitoring permissions
-        input_monitoring_apps = self._get_input_monitoring_apps()
+        # Check 1: Query TCC databases for Input Monitoring and Accessibility grants
+        grants, unreadable_dbs = self._read_tcc_grants()
+        input_monitoring_apps = grants["kTCCServiceListenEvent"]
+        accessibility_apps = grants["kTCCServiceAccessibility"]
+        claimed_known_for_info = [a for a in input_monitoring_apps if self._is_well_known(a)]
 
         if input_monitoring_apps:
+            familiar = ""
+            if claimed_known_for_info:
+                familiar = (
+                    f" Of these, {', '.join(sorted(claimed_known_for_info))} use the name of "
+                    "a familiar company or app; this tool has not verified who actually "
+                    "made them, because an app can pick any name. If you don't remember "
+                    "installing one, turn its access off in System Settings > Privacy & "
+                    "Security > Input Monitoring."
+                )
             findings.append(
                 Finding(
                     title=f"Keyboard access: {len(input_monitoring_apps)} app(s)",
@@ -106,22 +120,48 @@ class Module(ModuleBase):
                         f"{len(input_monitoring_apps)} app(s) have been granted Input Monitoring "
                         f"access: {', '.join(sorted(input_monitoring_apps))}. "
                         "Input Monitoring allows apps to capture keyboard and mouse input. "
-                        "Review to ensure only trusted apps have this access."
+                        "Review to ensure only trusted apps have this access." + familiar
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.keylogger_indicators.input_monitoring_access",
-                    data={"check": "input_monitoring_access", "apps": sorted(input_monitoring_apps)},
+                    data={
+                        "check": "input_monitoring_access",
+                        "apps": sorted(input_monitoring_apps),
+                        "familiar_unverified": sorted(claimed_known_for_info),
+                    },
+                )
+            )
+
+        if accessibility_apps:
+            findings.append(
+                Finding(
+                    title=f"Accessibility access: {len(accessibility_apps)} app(s)",
+                    description=(
+                        f"{len(accessibility_apps)} app(s) have been granted Accessibility "
+                        f"access: {', '.join(sorted(accessibility_apps))}. Accessibility "
+                        "access lets an app see and control other apps, and it can also be "
+                        "used to watch what you type. Many ordinary tools (screen recorders, "
+                        "window managers, dictation and password tools) ask for it. "
+                        "If you don't recognize one, turn it off in System Settings > "
+                        "Privacy & Security > Accessibility."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.keylogger_indicators.accessibility_access",
+                    data={"check": "accessibility_access", "apps": sorted(accessibility_apps)},
                 )
             )
 
         # Check 2: Flag known keyloggers as CRITICAL
         known_keyloggers_found = []
-        for app in input_monitoring_apps:
+        for app in list(input_monitoring_apps) + [a for a in accessibility_apps if a not in input_monitoring_apps]:
             for keylogger in self.KNOWN_KEYLOGGERS:
                 if keylogger.lower() in app.lower():
                     known_keyloggers_found.append(app)
                     break
+        via_accessibility = [a for a in known_keyloggers_found if a in accessibility_apps]
+        via_input = [a for a in known_keyloggers_found if a in input_monitoring_apps]
 
         if known_keyloggers_found:
             findings.append(
@@ -129,7 +169,7 @@ class Module(ModuleBase):
                     title=f"Known keylogger app found: {', '.join(known_keyloggers_found)}",
                     description=(
                         f"We found {len(known_keyloggers_found)} app(s) with keyboard "
-                        f"access that match known spyware: {', '.join(known_keyloggers_found)}. "
+                        f"access (Input Monitoring or Accessibility) that match known spyware: {', '.join(known_keyloggers_found)}. "
                         "These apps can secretly record everything you type, including "
                         "passwords and private messages. This is a serious sign that "
                         "someone may be spying on you.\n\n"
@@ -138,9 +178,12 @@ class Module(ModuleBase):
                         "first (US National Domestic Violence Hotline: 1-800-799-7233, "
                         "or text START to 88788).\n\n"
                         "What to do: If you are safe to proceed, go to System Settings "
-                        "> Privacy & Security > Input Monitoring and turn off access "
-                        "for these apps. Then, move the app folders to a safe location "
-                        "to keep as evidence."
+                        "> Privacy & Security > "
+                        + " and > ".join(
+                            n for n, used in (("Input Monitoring", via_input), ("Accessibility", via_accessibility)) if used
+                        )
+                        + " and turn off access for these apps. Then, move the app folders "
+                        "to a safe location to keep as evidence."
                     ),
                     severity=Severity.CRITICAL,
                     category=self.category,
@@ -157,31 +200,6 @@ class Module(ModuleBase):
                 suspicious_apps.append(app)
             else:
                 claimed_known_apps.append(app)
-
-        # A bundle ID is just a string any app can choose, so a familiar-looking
-        # ID is never proof of who made the app. Keep these visible (info), never drop.
-        if claimed_known_apps:
-            findings.append(
-                Finding(
-                    title=(
-                        f"Keyboard access: {len(claimed_known_apps)} app(s) with familiar names"
-                    ),
-                    description=(
-                        f"These app(s) have Input Monitoring access and use the name of a "
-                        f"familiar company or app: {', '.join(sorted(claimed_known_apps))}. "
-                        "This tool has not verified who actually made them, because an app can "
-                        "pick any name. If you don't remember installing one, turn its access "
-                        "off in System Settings > Privacy & Security > Input Monitoring."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.keylogger_indicators.suspicious_input_monitoring",
-                    data={
-                        "check": "claimed_vendor_input_monitoring",
-                        "apps": sorted(claimed_known_apps),
-                    },
-                )
-            )
 
         if suspicious_apps:
             findings.append(
@@ -212,6 +230,8 @@ class Module(ModuleBase):
 
         # Check 4: Check for CGEventTap usage
         cgeventtap_processes = self._check_cgeventtap_usage()
+        log_failed = cgeventtap_processes is None
+        cgeventtap_processes = cgeventtap_processes or []
         if cgeventtap_processes:
             findings.append(
                 Finding(
@@ -236,6 +256,40 @@ class Module(ModuleBase):
                     category=self.category,
                     code="security.keylogger_indicators.cgeventtap_usage",
                     data={"check": "cgeventtap_usage", "processes": sorted(cgeventtap_processes)},
+                )
+            )
+
+        # Say what could not be checked; never let it read as "nothing found".
+        not_checked = []
+        if unreadable_dbs:
+            not_checked.append(
+                "the list of apps allowed to watch your keyboard ("
+                + " and ".join(unreadable_dbs)
+                + " could not be opened; macOS keeps it private unless Reclaim City "
+                "is given Full Disk Access in System Settings > Privacy & Security)"
+            )
+        if log_failed:
+            not_checked.append("whether any app is capturing keystrokes right now (the system log could not be read)")
+        if not_checked:
+            if len(unreadable_dbs) == 2 and log_failed:
+                return CheckResult(
+                    module_name=self.name,
+                    findings=[],
+                    supported=False,
+                    unsupported_reason="Couldn't check for keyboard capture: " + "; ".join(not_checked) + ".",
+                )
+            findings.append(
+                Finding(
+                    title="Part of the keyboard-access check couldn't run",
+                    description=(
+                        "Not checked: " + "; ".join(not_checked) + ". The results above "
+                        "cover only what could be read, so an empty list here does not "
+                        "mean nothing has keyboard access."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.keylogger_indicators.couldnt_check",
+                    data={"check": "couldnt_check", "unreadable_databases": unreadable_dbs, "log_failed": log_failed},
                 )
             )
 
@@ -327,54 +381,54 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_input_monitoring_apps(self) -> list[str]:
-        """Query TCC database for apps with Input Monitoring access.
+    def _read_tcc_grants(self) -> tuple[dict[str, list[str]], list[str]]:
+        """Apps granted Input Monitoring / Accessibility, from both TCC databases.
 
-        Returns list of app bundle identifiers with Input Monitoring access.
-        Returns [] on any failure (permission denied, file not found, etc).
+        Returns (grants by service, names of databases that could not be read).
+        sqlite3 exits non-zero ("unable to open database file") when macOS blocks the
+        read (no Full Disk Access), which must not look like "no apps".
         """
-        try:
-            system_db = "/Library/Application Support/com.apple.TCC/TCC.db"
-            user_db = str(Path.home() / "Library/Application Support/com.apple.TCC/TCC.db")
+        services = ("kTCCServiceListenEvent", "kTCCServiceAccessibility")
+        dbs = [
+            ("the system list", "/Library/Application Support/com.apple.TCC/TCC.db"),
+            ("your own list", str(Path.home() / "Library/Application Support/com.apple.TCC/TCC.db")),
+        ]
+        grants: dict[str, list[str]] = {svc: [] for svc in services}
+        unreadable: list[str] = []
+        query = (
+            "SELECT service, client FROM access WHERE service IN "
+            "('kTCCServiceListenEvent','kTCCServiceAccessibility') AND auth_value=2"
+        )
+        for label, db_path in dbs:
+            try:
+                result = subprocess.run(
+                    ["sqlite3", "-readonly", "-separator", "|", db_path, query],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                unreadable.append(label)
+                continue
+            if result.returncode != 0:
+                unreadable.append(label)
+                continue
+            for line in result.stdout.strip().split("\n"):
+                svc, _, client = line.partition("|")
+                if svc in grants and client and client not in grants[svc]:
+                    grants[svc].append(client)
+        return grants, unreadable
 
-            apps = []
-            seen = set()
-
-            # Query system database
-            for db_path in [system_db, user_db]:
-                try:
-                    result = subprocess.run(
-                        [
-                            "sqlite3",
-                            db_path,
-                            "SELECT client FROM access WHERE service='kTCCServiceListenEvent' AND auth_value=2",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                    )
-                    if result.returncode == 0:
-                        for line in result.stdout.strip().split("\n"):
-                            if line and line not in seen:
-                                apps.append(line)
-                                seen.add(line)
-                except Exception:
-                    pass
-
-            return apps
-        except Exception:
-            return []
-
-    def _check_cgeventtap_usage(self) -> list[str]:
+    def _check_cgeventtap_usage(self) -> list[str] | None:
         """Check for CGEventTap usage in system logs.
 
-        Returns list of processes using CGEventTap.
-        Returns [] on any failure.
+        Returns list of processes using CGEventTap, or None if the log couldn't be read.
         """
         try:
             result = subprocess.run(
                 [
-                    "log",
+                    "/usr/bin/log",
                     "show",
                     "--last",
                     "1h",
@@ -388,14 +442,15 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
-                return []
+                return None
 
             return _cgeventtap_processes(result.stdout)
         except Exception:
-            return []
+            return None
 
 
 # `log show --style compact` lines look like

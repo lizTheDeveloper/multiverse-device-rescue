@@ -195,3 +195,43 @@ def test_per_instance_findings_name_their_target():
     assert spoof.findings[0].data["target"] == "de:ad:be:ef:00:01"
     _, local = _check(LOCAL_MAC_ARP)
     assert local.findings[0].data["target"] == "192.168.1.1"
+
+
+# Real macOS output with a VPN as the default route: an interface but no "gateway:" line.
+DARWIN_VPN_ROUTE = """   route to: default
+destination: default
+       mask: default
+  interface: utun8
+      flags: <UP,DONE,CLONING,STATIC,GLOBAL>
+ recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
+       0         0         0         0         0         0      4064         0
+"""
+DARWIN_ARP = """? (192.168.0.1) at dc:b4:d9:3a:e:18 on en0 ifscope [ethernet]
+? (192.168.0.104) at a4:83:e7:1b:2c:3d on en0 ifscope [ethernet]
+"""
+
+
+def test_unknown_router_is_said_not_silently_skipped():
+    mod = _get_module()
+
+    def run(command, *args, **kwargs):
+        if command[:2] == ["arp", "-a"]:
+            return MagicMock(stdout=DARWIN_ARP, returncode=0)
+        if command[:2] == ["route", "-n"]:
+            return MagicMock(stdout=DARWIN_VPN_ROUTE, returncode=0)
+        return MagicMock(stdout="", returncode=0)
+
+    profile = _make_profile()
+    profile.platform = Platform.DARWIN
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(profile)
+    note = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
+    assert len(note) == 1
+    assert note[0].severity == Severity.INFO
+    assert "router checks were skipped" in note[0].title
+    assert note[0].code in mod.emits_codes
+
+
+def test_known_router_has_no_skipped_note():
+    _, result = _check(HEALTHY_ARP)
+    assert not any(f.data.get("check") == "couldnt_check" for f in result.findings)

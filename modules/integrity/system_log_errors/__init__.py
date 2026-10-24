@@ -1,5 +1,5 @@
 import subprocess
-from collections import defaultdict, Counter
+from collections import Counter
 import re
 
 from rescue.models import (
@@ -15,13 +15,11 @@ from rescue.models import (
 )
 from rescue.module_base import ModuleBase
 
-# Thresholds
-ERROR_COUNT_THRESHOLD = 50  # Flag if >50 errors in 1 hour
-KNOWN_BAD_PATTERNS = [
-    r"kernel",
-    r"com\.apple\.xpc.*connection",
-    r"crashd",
-]
+# A Mac logs thousands of routine error-level messages an hour (retries, missing
+# optional files, sandbox denials), so a count is reported but never alarming.
+RECORD = re.compile(
+    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+\s+E\s+(?P<process>.+?)\[\d+:[0-9a-f]+\]\s"
+)
 
 
 class Module(ModuleBase):
@@ -31,202 +29,108 @@ class Module(ModuleBase):
     risk_level = RiskLevel.SAFE
     priority = 45
     depends_on = []
-    estimated_duration = "5s"
+    estimated_duration = "30s"
 
     def check(self, profile: SystemProfile) -> CheckResult:
-        findings = []
-
-        try:
-            # Get recent errors from system log
-            log_output = self._get_recent_errors()
-        except Exception as e:
-            # If we can't get logs, just return no findings
-            return CheckResult(module_name=self.name, findings=findings)
-
-        if not log_output.strip():
-            # No errors found - healthy system
-            findings.append(
-                Finding(
-                    title="No recent errors in system log",
-                    description=(
-                        "The system log shows no errors in the last hour. "
-                        "The system appears to be healthy."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={"error_count": 0},
-                )
-            )
-            return CheckResult(module_name=self.name, findings=findings)
-
-        # Parse error lines
-        error_lines = [line.strip() for line in log_output.strip().split("\n") if line.strip()]
-        error_count = len(error_lines)
-
-        # Extract error sources/subsystems
-        error_sources = defaultdict(int)
-        known_bad_errors = []
-
-        for line in error_lines:
-            # Extract the process/subsystem name (first token typically)
-            # Format is typically: ProcessName[PID]: ERROR: message
-            # Extract just the process name part
-            parts = line.split()
-            if parts:
-                source_raw = parts[0]
-                # Remove the PID and colon if present: "Chrome[100]:" -> "Chrome"
-                source = re.sub(r'\[\d+\]:?', '', source_raw)
-                if source:
-                    error_sources[source] += 1
-
-            # Check for known-bad patterns
-            for pattern in KNOWN_BAD_PATTERNS:
-                if re.search(pattern, line, re.IGNORECASE):
-                    known_bad_errors.append(line[:100])  # Truncate long lines
-
-        # Count unique error sources
-        unique_sources = len(error_sources)
-        top_sources = dict(
-            sorted(error_sources.items(), key=lambda x: x[1], reverse=True)[:5]
-        )
-
-        # Flag WARNING if >50 errors
-        if error_count > ERROR_COUNT_THRESHOLD:
-            findings.append(
-                Finding(
-                    title=f"Your Mac logged {error_count} errors in the last hour",
-                    description=(
-                        f"Your Mac's system log recorded {error_count} errors in the past "
-                        "hour. This usually means a specific app or service is struggling. "
-                        "The main sources "
-                        f"of these errors are: {', '.join(top_sources.keys())}.\n\n"
-                        "What to do: Restart your Mac to clear temporary glitches. If "
-                        "the errors return, check if any of the listed apps are misbehaving."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "error_count": error_count,
-                        "unique_sources": unique_sources,
-                        "top_sources": top_sources,
-                    },
-                )
+        log_output = self._get_recent_errors()
+        if log_output is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read your Mac's system log (the log command failed or "
+                    "took too long), so it was not checked."
+                ),
             )
 
-        # Flag WARNING for known-bad errors
-        if known_bad_errors:
-            findings.append(
-                Finding(
-                    title=f"Found {len(known_bad_errors)} errors from known Mac issues",
-                    description=(
-                        f"We found {len(known_bad_errors)} errors that match known problems "
-                        "with macOS system components. These are often minor communication "
-                        "hiccups between system parts. "
-                        f"Example: {known_bad_errors[0] if known_bad_errors else 'None'}\n\n"
-                        "What to do: Nothing specific is needed right now. These errors "
-                        "often resolve themselves after a restart or a system update."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "known_bad_count": len(known_bad_errors),
-                        "sample_errors": known_bad_errors[:3],
-                    },
-                )
+        # Count only record lines; continuation lines of multi-line messages and the
+        # header row are not separate errors.
+        sources: Counter = Counter()
+        other_lines = 0
+        for line in log_output.split("\n"):
+            if not line.strip() or line.startswith("Timestamp"):
+                continue
+            m = RECORD.match(line)
+            if m:
+                sources[m.group("process")] += 1
+            else:
+                other_lines += 1
+        error_count = sum(sources.values())
+
+        if error_count == 0 and other_lines:
+            # Output we can't read must not read as "no errors".
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Your Mac's system log came back in a format Reclaim City couldn't "
+                    "read, so it was not checked."
+                ),
             )
 
-        # Flag INFO with summary
-        if not findings:  # Only add summary if no warnings yet
-            findings.append(
-                Finding(
-                    title=f"System log: {error_count} errors in the last hour",
-                    description=(
-                        f"The system log contains {error_count} error(s) across "
-                        f"{unique_sources} different source(s) in the last hour. "
-                        f"Top sources: {', '.join(top_sources.keys()) if top_sources else 'None'}. "
-                        f"Error frequency appears normal."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={
-                        "error_count": error_count,
-                        "unique_sources": unique_sources,
-                        "top_sources": top_sources,
-                    },
-                )
+        if error_count == 0:
+            return CheckResult(
+                module_name=self.name,
+                findings=[
+                    Finding(
+                        title="No recent errors in system log",
+                        description="The system log has no error-level messages in the last hour.",
+                        severity=Severity.INFO,
+                        category=self.category,
+                        data={"error_count": 0, "unique_sources": 0, "top_sources": {}},
+                    )
+                ],
             )
 
+        top_sources = dict(sources.most_common(5))
+        findings = [
+            Finding(
+                title=f"System log: {error_count} error messages in the last hour",
+                description=(
+                    f"The system log has {error_count} error-level messages from "
+                    f"{len(sources)} different programs in the last hour. The busiest "
+                    f"were: {', '.join(top_sources)}.\n\n"
+                    "This is typical: macOS and apps log thousands of routine error "
+                    "messages that people never notice, so this number alone does not "
+                    "mean anything is wrong. It is only worth a look if something is "
+                    "also misbehaving, such as an app crashing or the Mac running hot."
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                data={
+                    "error_count": error_count,
+                    "unique_sources": len(sources),
+                    "top_sources": top_sources,
+                },
+            )
+        ]
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         actions = []
-
         for finding in findings.findings:
-            if finding.data.get("error_count", 0) > ERROR_COUNT_THRESHOLD:
-                # High error volume action
-                actions.append(
-                    Action(
-                        title="Investigate high error volume in system log",
-                        description=(
-                            f"The system log shows {finding.data['error_count']} errors "
-                            f"from {finding.data['unique_sources']} unique sources. "
-                            f"Review the error sources and consider: "
-                            f"(1) identifying which service/process is generating errors, "
-                            f"(2) checking if recently installed software is causing issues, "
-                            f"(3) verifying macOS and application updates are current, "
-                            f"(4) running Disk Utility First Aid, or "
-                            f"(5) reviewing the full log with: log show --last 1h"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
+            count = finding.data.get("error_count", 0)
+            actions.append(
+                Action(
+                    title="Monitor system logs",
+                    description=(
+                        f"The system log shows {count} error-level message(s) in the last "
+                        "hour, which is typical. If something specific is wrong (freezes, "
+                        "crashes, slowness), open the Console app and search for the "
+                        "name of the app involved."
+                    ),
+                    risk_level=RiskLevel.SAFE,
+                    success=True,
                 )
-            elif finding.data.get("known_bad_count", 0) > 0:
-                # Known-bad error action
-                actions.append(
-                    Action(
-                        title="Address known-issue errors",
-                        description=(
-                            f"Detected {finding.data['known_bad_count']} error(s) "
-                            f"from known-problematic systems (kernel, XPC, crashes). "
-                            f"Consider: (1) checking Apple Support for system issues, "
-                            f"(2) reviewing syslog for context, "
-                            f"(3) restarting the system, "
-                            f"(4) checking for kernel extensions issues, or "
-                            f"(5) verifying hardware with Apple Diagnostics."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-            else:
-                # Healthy system or normal errors
-                error_count = finding.data.get("error_count", 0)
-                actions.append(
-                    Action(
-                        title="Monitor system logs",
-                        description=(
-                            f"The system log shows {error_count} error(s) in the last hour. "
-                            f"This is within normal range. Continue monitoring system performance "
-                            f"and note any recurring issues. If you observe specific problems "
-                            f"(freezes, crashes, slow performance), check the logs again "
-                            f"with: log show --last 1h --predicate 'messageType == error'"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
+            )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_recent_errors(self) -> str:
-        """Fetch recent error messages from system log.
-
-        Uses 'log show' command to get errors from the last hour.
-        Can be mocked in tests.
-        """
+    def _get_recent_errors(self) -> str | None:
+        """Error-level log lines from the last hour; None if the log couldn't be read."""
         cmd = [
-            "log",
+            "/usr/bin/log",
             "show",
             "--last",
             "1h",
@@ -235,10 +139,17 @@ class Module(ModuleBase):
             "--style",
             "compact",
         ]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=10
-        )
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
         if result.returncode != 0:
-            # If command fails, return empty string
-            return ""
+            return None
         return result.stdout

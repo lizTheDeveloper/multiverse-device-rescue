@@ -29,24 +29,30 @@ class Module(ModuleBase):
 
         # Get system extensions list
         output = self._run_systemextensionsctl()
-        if not output:
-            findings.append(
-                Finding(
-                    title="We couldn't list your system extensions",
-                    description=(
-                        "The check that lists system extensions (add-ons such as security "
-                        "and networking tools) didn't run, so they weren't checked. That "
-                        "isn't the same as everything being fine."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={"check": "unable_to_list"},
-                )
+        if not output.strip():
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't list your system extensions (the command failed or "
+                    "printed nothing), so they were not checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Parse extensions
         extensions = _parse_systemextensionsctl(output)
+
+        if not extensions and not re.search(r"^\s*0 extension", output, re.M):
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Your Mac's system extensions list came back in a form Reclaim City "
+                    "couldn't read, so it was not checked."
+                ),
+            )
 
         if not extensions:
             findings.append(
@@ -87,7 +93,7 @@ class Module(ModuleBase):
         driver_exts = [
             e
             for e in extensions
-            if e.get("category") == "com.apple.system-extension.driver"
+            if e.get("category") == "com.apple.system-extension.driver-extension"
         ]
 
         # Identify known security products
@@ -96,7 +102,7 @@ class Module(ModuleBase):
         # List all extensions as INFO
         all_extensions_text = "\n".join(
             [
-                f"  - {e['name']} ({e['state']}, {e.get('category', 'unknown')})"
+                f"  - {e['name']} ({e['state']})"
                 for e in extensions
             ]
         )
@@ -159,25 +165,21 @@ class Module(ModuleBase):
                 )
             )
 
-        # Warning: terminated extensions
+        # Terminated extensions: usually one that was removed and is waiting for a restart.
         if terminated_count > 0:
             terminated_exts = [e for e in extensions if e["state"] == "terminated"]
             ext_names = ", ".join([e["name"] for e in terminated_exts])
             findings.append(
                 Finding(
-                    title=f"Security software stopped working ({terminated_count})",
+                    title=f"{terminated_count} system add-on(s) are not running",
                     description=(
-                        f"Your Mac has {terminated_count} security tool(s) that have stopped "
-                        f"running: {ext_names}.\n\n"
-                        "This usually happens if an update failed or the software crashed.\n\n"
-                        "What to do: Open System Settings > General > Login Items & "
-                        "Extensions and look in the Extensions section, or check for a "
-                        "message near the bottom of Privacy & Security. If you see "
-                        "the name above, try turning it on again. If that "
-                        "doesn't work, reinstall the security software from its official "
-                        "website."
+                        f"These add-ons are marked as stopped: {ext_names}.\n\n"
+                        "This is normal for an add-on that was removed and is waiting for "
+                        "a restart to finish. If you still use one of them and it stopped "
+                        "working, restarting your Mac or reinstalling it from its official "
+                        "website usually fixes it."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "terminated_extensions",
@@ -190,17 +192,17 @@ class Module(ModuleBase):
         if not endpoint_security_exts:
             findings.append(
                 Finding(
-                    title="No extra security software is installed",
+                    title="No security-tool add-ons found",
                     description=(
-                        "Your Mac does not have any third-party security tools installed. "
+                        "This check found no third-party security-tool add-ons on your Mac. "
                         "This is not a problem. macOS has built-in protection that works "
                         "well for most people.\n\n"
                         "If you work for a company or school that requires specific security "
                         "software, check with your IT team to make sure it is installed. "
-                        "Otherwise, you are likely fine.\n\n"
+                        "Otherwise, this is normal.\n\n"
                         "What to do: Nothing right now. Just keep your Mac updated."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "no_endpoint_security"},
                 )
@@ -360,58 +362,57 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
 
 
-def _parse_systemextensionsctl(output: str) -> list[dict]:
-    """Parse systemextensionsctl list output into extension dictionaries.
+def _normalise_state(raw: str) -> str:
+    text = raw.strip().strip("[]").strip().lower()
+    if text == "activated enabled":
+        return "activated_enabled"
+    if text == "activated waiting for user":
+        return "activated_waiting_for_user"
+    if text.startswith("terminated"):
+        return "terminated"
+    return text.replace(" ", "_") or "unknown"
 
-    Expected format:
-    UUID  BUNDLE_ID  STATE  CATEGORY
-    e.g.:
-    5A3F1C2D-4E8B-4F2C-A1B3-C4D5E6F7A8B9  com.crowdstrike.falconxf            enabled              com.apple.system-extension.endpoint-security
+
+def _parse_systemextensionsctl(output: str) -> list[dict]:
+    """Parse `systemextensionsctl list`.
+
+    Real output (macOS 26): a count line, then per category a header
+        --- com.apple.system_extension.cmio (Go to 'System Settings > ...')
+        enabled<TAB>active<TAB>teamID<TAB>bundleID (version)<TAB>name<TAB>[state]
+    and rows such as
+        *<TAB>*<TAB>2MMRE5MTB8<TAB>com.obsproject.obs-studio.mac-camera-extension (32.2.2/31845296735)<TAB>OBS Virtual Camera<TAB>[activated enabled]
+    Category names use underscores (endpoint_security, network_extension); they are
+    normalised to hyphens here.
     """
     extensions = []
-
-    for line in output.strip().split("\n"):
-        line = line.strip()
-        if not line or line.startswith("UUID"):
+    category = ""
+    for raw in output.split("\n"):
+        line = raw.rstrip()
+        if line.startswith("---"):
+            head = line[3:].strip().split(" ")[0]
+            category = head.replace("_", "-")
             continue
-
-        # Parse the line: UUID, bundle_id, state, category
-        # Format has multiple spaces between columns
-        parts = line.split()
-        if len(parts) < 4:
+        fields = line.split("\t")
+        if len(fields) < 6 or fields[0] == "enabled":
             continue
-
-        uuid = parts[0]
-        bundle_id = parts[1]
-        state = parts[2]
-        category = parts[3]
-
-        # Extract extension name from bundle_id (last component)
-        name = bundle_id.split(".")[-1]
-
-        # Normalize state names
-        if state == "enabled" or state == "activated_enabled":
-            state = "activated_enabled"
-        elif state == "waiting" or state == "user" or state == "activated_waiting_for_user":
-            state = "activated_waiting_for_user"
-        elif state == "terminated":
-            state = "terminated"
-
+        bundle = fields[3].split(" ")[0]
         extensions.append(
             {
-                "name": name,
-                "state": state,
+                "name": "\t".join(fields[4:-1]).strip() or bundle,
+                "state": _normalise_state(fields[-1]),
                 "category": category,
-                "bundle_id": bundle_id,
+                "bundle_id": bundle,
+                "team_id": fields[2].strip(),
             }
         )
-
     return extensions
 
 

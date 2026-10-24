@@ -44,8 +44,7 @@ def test_font_cache_repair_healthy_system():
         with patch.object(mod, "_get_system_cache_size", return_value=sys_cache_size):
             with patch.object(mod, "_count_installed_fonts", return_value=200):
                 with patch.object(mod, "_is_font_server_responsive", return_value=True):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     # Should have no warnings, only INFO findings
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
@@ -64,8 +63,7 @@ def test_font_cache_repair_bloated_cache():
         with patch.object(mod, "_get_system_cache_size", return_value=bloated_size // 2):
             with patch.object(mod, "_count_installed_fonts", return_value=200):
                 with patch.object(mod, "_is_font_server_responsive", return_value=True):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
     assert any(f.data.get("type") == "bloated_cache" for f in warnings)
@@ -79,8 +77,7 @@ def test_font_cache_repair_excessive_fonts():
         with patch.object(mod, "_get_system_cache_size", return_value=50 * 1024 * 1024):
             with patch.object(mod, "_count_installed_fonts", return_value=1500):
                 with patch.object(mod, "_is_font_server_responsive", return_value=True):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
     assert any(f.data.get("type") == "excessive_fonts" for f in warnings)
@@ -94,26 +91,10 @@ def test_font_cache_repair_unresponsive_font_server():
         with patch.object(mod, "_get_system_cache_size", return_value=50 * 1024 * 1024):
             with patch.object(mod, "_count_installed_fonts", return_value=200):
                 with patch.object(mod, "_is_font_server_responsive", return_value=False):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
     assert any(f.data.get("type") == "font_server_unresponsive" for f in warnings)
-
-
-def test_font_cache_repair_database_issues():
-    """Test when font database has integrity issues."""
-    mod = _get_module()
-
-    with patch.object(mod, "_get_var_folders_cache_size", return_value=100 * 1024 * 1024):
-        with patch.object(mod, "_get_system_cache_size", return_value=50 * 1024 * 1024):
-            with patch.object(mod, "_count_installed_fonts", return_value=200):
-                with patch.object(mod, "_is_font_server_responsive", return_value=True):
-                    with patch.object(mod, "_has_database_issues", return_value=True):
-                        result = mod.check(_make_profile())
-
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert any("database" in f.title.lower() for f in warnings)
 
 
 def test_font_cache_repair_multiple_warnings():
@@ -125,12 +106,10 @@ def test_font_cache_repair_multiple_warnings():
         with patch.object(mod, "_get_system_cache_size", return_value=bloated_size // 2):
             with patch.object(mod, "_count_installed_fonts", return_value=1500):
                 with patch.object(mod, "_is_font_server_responsive", return_value=False):
-                    with patch.object(mod, "_has_database_issues", return_value=True):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should have at least 4 warnings: bloated cache, excessive fonts, unresponsive server, database issues
-    assert len(warnings) >= 4
+    assert len(warnings) >= 3
 
 
 def test_font_cache_repair_fix_is_informational():
@@ -142,9 +121,8 @@ def test_font_cache_repair_fix_is_informational():
         with patch.object(mod, "_get_system_cache_size", return_value=bloated_size // 2):
             with patch.object(mod, "_count_installed_fonts", return_value=1500):
                 with patch.object(mod, "_is_font_server_responsive", return_value=False):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        check = mod.check(_make_profile())
-                        fix = mod.fix(check, Mode.AUTO)
+                    check = mod.check(_make_profile())
+                    fix = mod.fix(check, Mode.AUTO)
 
     # fix() should succeed
     assert fix.all_succeeded
@@ -155,6 +133,7 @@ def test_font_cache_repair_fix_is_informational():
         assert (
             "atsutil" in action.description.lower()
             or "font book" in action.description.lower()
+            or "safe mode" in action.description.lower()
         )
 
 
@@ -167,8 +146,7 @@ def test_font_cache_repair_all_methods_return_data():
         with patch.object(mod, "_get_system_cache_size", return_value=0):
             with patch.object(mod, "_count_installed_fonts", return_value=0):
                 with patch.object(mod, "_is_font_server_responsive", return_value=False):
-                    with patch.object(mod, "_has_database_issues", return_value=False):
-                        result = mod.check(_make_profile())
+                    result = mod.check(_make_profile())
 
     # Should have findings even with all zero values
     assert result.has_issues
@@ -178,3 +156,48 @@ def test_font_cache_repair_all_methods_return_data():
     # Should have INFO findings
     info_findings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(info_findings) >= 3
+
+
+def _run(stdout="", rc=0):
+    return MagicMock(stdout=stdout, stderr="", returncode=rc)
+
+
+def test_atsutil_ping_on_macos_14_plus_is_not_a_responsive_server():
+    # Real output on macOS 26: this message with exit code 0.
+    mod = _get_module()
+    with patch("subprocess.run", return_value=_run("ATS is not supported starting macOS 14.\n")):
+        assert mod._is_font_server_responsive() is None
+
+
+def test_unsupported_font_server_gives_no_status_or_warning():
+    mod = _get_module()
+    with patch.object(mod, "_get_var_folders_cache_size", return_value=1024), \
+         patch.object(mod, "_get_system_cache_size", return_value=0), \
+         patch.object(mod, "_count_installed_fonts", return_value=400), \
+         patch.object(mod, "_is_font_server_responsive", return_value=None):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity == Severity.WARNING]
+    assert not any(f.data.get("type") == "font_server_status" for f in result.findings)
+
+
+def test_unmeasurable_values_are_not_reported_as_zero():
+    mod = _get_module()
+    with patch.object(mod, "_get_var_folders_cache_size", return_value=None), \
+         patch.object(mod, "_get_system_cache_size", return_value=0), \
+         patch.object(mod, "_count_installed_fonts", return_value=None), \
+         patch.object(mod, "_is_font_server_responsive", return_value=None):
+        result = mod.check(_make_profile())
+    types = [f.data.get("type") for f in result.findings]
+    assert "couldnt_check" in types
+    assert "font_count" not in types and "cache_info" not in types
+
+
+def test_font_files_are_counted_from_font_folders(tmp_path):
+    mod = _get_module()
+    (tmp_path / "sub").mkdir()
+    for n in ("a.ttf", "b.OTF", "sub/c.ttc", "readme.txt"):
+        (tmp_path / n).write_bytes(b"x")
+    with patch.object(mod, "_font_folders", return_value=[tmp_path, tmp_path / "missing"]):
+        assert mod._count_installed_fonts() == 3
+    with patch.object(mod, "_font_folders", return_value=[tmp_path / "missing"]):
+        assert mod._count_installed_fonts() is None

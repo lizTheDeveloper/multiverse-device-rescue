@@ -49,11 +49,28 @@ class Module(ModuleBase):
 
         # Get audio devices from system_profiler
         profiler_output = self._run_system_profiler()
-        devices = _parse_audio_devices(profiler_output)
+        devices = _parse_audio_devices(profiler_output) if profiler_output else []
 
-        # Check if any audio output devices are detected
-        output_devices = [d for d in devices if d.get("type") == "output"]
-        if not output_devices:
+        if not devices:
+            # Empty output means system_profiler failed or timed out, or printed
+            # a format we can't read. That is "couldn't check", never "no speakers".
+            findings.append(
+                Finding(
+                    title="Couldn't check your sound devices",
+                    description=(
+                        "Reclaim City couldn't get the list of sound devices from your Mac "
+                        "(the system report timed out or came back empty), so it did not "
+                        "check whether speakers or headphones are detected."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "couldnt_check_devices"},
+                    code="integrity.coreaudio_reset.couldnt_check",
+                )
+            )
+
+        output_devices = [d for d in devices if d.get("has_output")]
+        if devices and not output_devices:
             findings.append(
                 Finding(
                     title="Your Mac does not see any speakers or headphones",
@@ -68,32 +85,6 @@ class Module(ModuleBase):
                     data={"check": "no_output_devices"},
                 )
             )
-
-        # Check current output device
-        current_output = self._get_current_output_device()
-        if current_output and devices:
-            if _is_likely_disconnected_device(current_output, devices):
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Your Mac is sending sound to a disconnected device: {current_output}"
-                        ),
-                        description=(
-                            f"Your Mac is trying to play sound through '{current_output}', "
-                            "but that device is not currently connected. This happens "
-                            "when you unplug headphones or speakers, and the Mac forgets "
-                            "to switch back to the built-in speakers.\n\n"
-                            "What to do: Click the volume icon in the menu bar (top right) "
-                            "and select a connected device, like 'MacBook Pro Speakers'."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={
-                            "check": "unexpected_output_device",
-                            "current_device": current_output,
-                        },
-                    )
-                )
 
         # Check CoreAudio preferences file
         coreaudio_plist = self._check_coreaudio_plist()
@@ -188,23 +179,6 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif check == "unexpected_output_device":
-                device = finding.data.get("current_device", "unknown")
-                actions.append(
-                    Action(
-                        title=f"Reset audio output device from '{device}'",
-                        description=(
-                            f"Audio is routed to '{device}', which is not connected. To fix: (1) Click "
-                            "the volume icon in the menu bar; (2) Select a different device from 'Output Device'; "
-                            "(3) Or open System Settings > Sound > Output and choose a connected device; "
-                            "(4) If the issue persists, the CoreAudio preferences file may be corrupted — "
-                            "back up and remove ~/Library/Preferences/com.apple.coreaudio.plist, then restart."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
             elif check == "coreaudio_plist_exists":
                 plist_path = finding.data.get("plist_path")
                 actions.append(
@@ -275,26 +249,14 @@ class Module(ModuleBase):
                 ["system_profiler", "SPAudioDataType"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
+            if result.returncode != 0:
+                return ""
             return result.stdout
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             return ""
-
-    def _get_current_output_device(self) -> str | None:
-        """Try to get current output device name."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.default.output"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
 
     def _check_coreaudio_plist(self) -> str | None:
         """Check if CoreAudio preferences plist exists."""
@@ -305,70 +267,38 @@ class Module(ModuleBase):
 
 
 def _parse_audio_devices(output: str) -> list[dict]:
-    """Parse system_profiler SPAudioDataType output to extract audio devices."""
-    devices = []
+    """Parse `system_profiler SPAudioDataType`.
 
-    lines = output.split("\n")
-    current_device = None
-
-    for line in lines:
-        line_rstrip = line.rstrip()
-
-        # Look for device lines: indented once (4 spaces) with device name and colon
-        if line.startswith("    ") and not line.startswith("        ") and ":" in line:
-            device_name = line_rstrip.split(":")[0].strip()
-            current_device = {
-                "name": device_name,
+    Real format: "Audio:" / "    Devices:" / then each device is a heading with
+    8 spaces of indent ending in ":", with its properties at 10 spaces.
+    """
+    devices: list[dict] = []
+    current = None
+    for line in output.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 8 and stripped.endswith(":"):
+            current = {
+                "name": stripped[:-1],
                 "type": "unknown",
+                "has_input": False,
+                "has_output": False,
+                "default_output": False,
                 "connected": True,
             }
-            devices.append(current_device)
-
-        # Parse device details (double-indented)
-        elif current_device and line.startswith("        "):
-            if "Input Channels:" in line:
-                current_device["type"] = "input"
-            elif "Output Channels:" in line:
-                current_device["type"] = "output"
-
-    # If no devices found, try alternative parsing
-    if not devices:
-        devices = _fallback_parse_audio_devices(output)
-
-    return devices
-
-
-def _fallback_parse_audio_devices(output: str) -> list[dict]:
-    """Fallback parser for audio devices using simpler patterns."""
-    devices = []
-    lines = output.split("\n")
-
-    for line in lines:
-        # Look for lines with device type indicators
-        if any(
-            marker in line
-            for marker in [
-                "Internal Microphone",
-                "Internal Speakers",
-                "HDMI",
-                "USB",
-                "Headphones",
-                "Line In",
-                "Optical",
-                "AirPods",
-            ]
-        ):
-            device_name = line.strip().split(":")[0].strip()
-            if device_name:
-                device_type = "input" if "Mic" in device_name else "output"
-                devices.append(
-                    {
-                        "name": device_name,
-                        "type": device_type,
-                        "connected": True,
-                    }
-                )
-
+            devices.append(current)
+        elif current is not None and indent >= 10:
+            if stripped.startswith("Input Channels:"):
+                current["has_input"] = True
+            elif stripped.startswith("Output Channels:"):
+                current["has_output"] = True
+            elif stripped == "Default Output Device: Yes":
+                current["default_output"] = True
+            current["type"] = (
+                "output" if current["has_output"] else "input" if current["has_input"] else "unknown"
+            )
     return devices
 
 
@@ -378,29 +308,13 @@ def _format_device_list(devices: list[dict]) -> str:
         return "  (no devices detected)"
 
     lines = []
-    inputs = [d for d in devices if d.get("type") == "input"]
-    outputs = [d for d in devices if d.get("type") == "output"]
-    other = [d for d in devices if d.get("type") not in ("input", "output")]
+    inputs = [d for d in devices if d.get("has_input")]
+    outputs = [d for d in devices if d.get("has_output")]
+    other = [d for d in devices if not d.get("has_input") and not d.get("has_output")]
 
-    if inputs:
-        lines.append("  Input devices:")
-        for dev in inputs:
-            lines.append(f"    - {dev.get('name', 'Unknown')}")
-
-    if outputs:
-        lines.append("  Output devices:")
-        for dev in outputs:
-            lines.append(f"    - {dev.get('name', 'Unknown')}")
-
-    if other:
-        lines.append("  Other devices:")
-        for dev in other:
-            lines.append(f"    - {dev.get('name', 'Unknown')}")
-
+    for label, group in (("Input devices", inputs), ("Output devices", outputs), ("Other devices", other)):
+        if group:
+            lines.append(f"  {label}:")
+            for dev in group:
+                lines.append(f"    - {dev.get('name', 'Unknown')}")
     return "\n".join(lines)
-
-
-def _is_likely_disconnected_device(current_device: str, available_devices: list[dict]) -> bool:
-    """Check if current output device is not in the list of available devices."""
-    device_names = [d.get("name", "").lower() for d in available_devices]
-    return current_device.lower() not in device_names

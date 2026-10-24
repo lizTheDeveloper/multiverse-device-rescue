@@ -45,6 +45,7 @@ def _fake_subprocess_run(
 
         result = MagicMock()
         result.returncode = 0
+        result.stderr = ""
 
         # Handle defaults read commands
         if len(cmd) >= 3 and cmd[0] == "defaults" and cmd[1] == "read":
@@ -63,6 +64,17 @@ def _fake_subprocess_run(
                         result.stdout = str(trackpad_scaling) if trackpad_scaling is not None else ""
                         if trackpad_scaling is None:
                             result.returncode = 1
+                    elif key == "com.apple.swipescrolldirection":
+                        if scroll_direction is None:
+                            # Real `defaults` output when the key was never changed.
+                            result.returncode = 1
+                            result.stdout = ""
+                            result.stderr = (
+                                "The domain/default pair of (kCFPreferencesAnyApplication, "
+                                "com.apple.swipescrolldirection) does not exist"
+                            )
+                        else:
+                            result.stdout = "1" if scroll_direction else "0"
                     elif key == "com.apple.mouse.scaling":
                         result.stdout = str(mouse_scaling) if mouse_scaling is not None else ""
                         if mouse_scaling is None:
@@ -193,7 +205,7 @@ def test_input_devices_minimum_mouse_tracking_speed_warning():
 def test_input_devices_minimum_trackpad_tracking_speed_warning():
     """Test warning for minimum trackpad tracking speed."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_subprocess_run(trackpad_scaling=-1)):
+    with patch("subprocess.run", side_effect=_fake_subprocess_run(trackpad_scaling=0)):
         result = mod.check(_make_profile())
 
     assert result.has_issues
@@ -222,26 +234,63 @@ USB:
     assert "Keyboard" in findings[0].description or "Mouse" in findings[0].description
 
 
+# Trimmed from real `system_profiler SPBluetoothDataType` (macOS 26); addresses and
+# serial numbers redacted.
+REAL_BT = """Bluetooth:
+
+      Bluetooth Controller:
+          Address: AA:BB:CC:DD:EE:FF
+          State: On
+          Chipset: BCM_4388
+          Firmware Version: 23.3.567.4018
+          Transport: PCIe
+      Connected:
+          Magic Keyboard:
+              Address: AA:BB:CC:DD:EE:01
+              Minor Type: Keyboard
+      Not Connected:
+          Backup Pods:
+              Address: AA:BB:CC:DD:EE:02
+              Vendor ID: 0x004C
+              Minor Type: Headphones
+              Serial Number: XXXXXXXXXXXX
+              Serial Number (Left): XXXXXXXXXXXX
+          LIFT:
+              Address: AA:BB:CC:DD:EE:03
+              Minor Type: Mouse
+          Meshtastic_9fa4:
+              Address: AA:BB:CC:DD:EE:04
+"""
+
+
 def test_input_devices_bluetooth_devices():
-    """Test Bluetooth device detection."""
-    bt_output = """
-Bluetooth:
-
-  Apple Wireless Keyboard:
-    Address: AA:BB:CC:DD:EE:FF
-    Connected: Yes
-
-  Apple Magic Trackpad:
-    Address: 11:22:33:44:55:66
-    Connected: Yes
-    """
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_subprocess_run(bluetooth_devices=bt_output)):
+    with patch("subprocess.run", side_effect=_fake_subprocess_run(bluetooth_devices=REAL_BT)):
         result = mod.check(_make_profile())
+    bt = next(f for f in result.findings if f.data.get("check") == "bluetooth_devices_info")
+    assert [(d["name"], d["connected"]) for d in bt.data["devices"]] == [
+        ("Magic Keyboard", True),
+        ("LIFT", False),
+    ]
+    assert "(2 total)" in bt.description
+    assert "XXXXXXXXXXXX" not in bt.description and "AA:BB" not in bt.description
+    assert "Chipset" not in bt.description
 
-    assert result.has_issues
-    findings = [f for f in result.findings if "Bluetooth" in f.title]
-    assert len(findings) > 0
+
+def test_bluetooth_report_failure_is_not_none_found():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_subprocess_run(bluetooth_devices="")):
+        result = mod.check(_make_profile())
+    bt = next(f for f in result.findings if f.data.get("check") == "bluetooth_devices_info")
+    assert "Couldn't read" in bt.description
+
+
+def test_missing_scroll_key_means_natural_scrolling():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_subprocess_run(scroll_direction=None)):
+        result = mod.check(_make_profile())
+    text = " ".join(f.description for f in result.findings)
+    assert "natural" in text and "traditional" not in text
 
 
 def test_input_devices_tap_to_click_enabled():

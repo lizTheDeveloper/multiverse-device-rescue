@@ -336,6 +336,89 @@ def _safe_name(token: Any) -> str | None:
     return token
 
 
+# --- second pass over the AI config files (names only, never values) ------------
+# HackMyAgent reports one secret per file. These files often hold several, so the
+# files it already named are read again here, and every secret-named setting is
+# listed by NAME. A value is never stored, printed, or put in an error message.
+_SECRET_WORDS = {"key", "token", "secret", "password", "passwd", "credential", "credentials", "bearer"}
+# A name ending in one of these words holds how to get a key, a limit or a date, not a key.
+_NOT_A_KEY_LAST_WORDS = {
+    "path", "file", "url", "endpoint", "helper", "command", "cmd", "max", "limit", "count",
+    "enabled", "type", "mode", "expires", "expiry", "date", "time", "at", "id", "name", "uri",
+}
+_HEADER_NAMES = {"authorization", "proxyauthorization", "xapikey", "xauthtoken"}
+
+
+def _name_words(name: str) -> list[str]:
+    """'CF_ACCOUNT_API_TOKEN' -> cf account api token; 'lastTokenRefreshDate' -> last token refresh date."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+|\s+", spaced) if w]
+
+
+def _is_secret_name(name: str) -> bool:
+    words = _name_words(name)
+    if not words:
+        return False
+    if "".join(words) in _HEADER_NAMES:
+        return True
+    if words[-1] in _NOT_A_KEY_LAST_WORDS:
+        return False
+    return any(w in _SECRET_WORDS for w in words)
+
+
+_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
+_MAX_CONFIG_BYTES = 2_000_000
+
+
+def _looks_like_a_set_value(value: Any) -> bool:
+    """A real, filled-in value (not empty, not a reference to an environment variable)."""
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    if len(v) < 8:
+        return False
+    if v.startswith(("${", "$", "<", "{{", "env:", "%")) or v.upper().startswith(("YOUR_", "REPLACE")):
+        return False
+    return True
+
+
+def secret_names_in_json(text: str) -> tuple[list[str], int]:
+    """Names of secret-looking settings with a filled-in value, and how many had unsafe names.
+
+    Walks the parsed JSON; only key names leave this function.
+    """
+    try:
+        root = json.loads(text)
+    except ValueError:
+        return [], 0
+    names: list[str] = []
+    unnamed = 0
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    seen = 0
+    while stack and seen < 50_000:
+        node, depth = stack.pop()
+        seen += 1
+        if depth > 12:
+            continue
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+                    continue
+                if isinstance(key, str) and _is_secret_name(key) and _looks_like_a_set_value(value):
+                    if _KEY_NAME_RE.match(key) and not key.startswith(_SECRET_PREFIXES):
+                        if key not in names:
+                            names.append(key)
+                    else:
+                        unnamed += 1
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return sorted(names), unnamed
+
+
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
@@ -1216,7 +1299,7 @@ class Module(ModuleBase):
         configs = [c for c in doc.get("aiConfigs") or [] if isinstance(c, dict)]
         reported = [f for f in doc.get("findings") or [] if isinstance(f, dict)]
 
-        findings = self._credential_findings(configs, reported)
+        findings = self._credential_findings(configs, reported, agents)
         config_files = {a.get("name"): a.get("source") for a in agents
                         if str(a.get("source", "")).startswith("~")}
         for server in servers:
@@ -1226,7 +1309,33 @@ class Module(ModuleBase):
             findings.append(self._inventory(agents, servers, install, platform))
         return findings
 
-    def _credential_findings(self, configs: list[dict], reported: list[dict]) -> list[Finding]:
+    def _config_file_candidates(self, configs: list[dict], agents: list[dict]) -> dict[str, str | None]:
+        """JSON config files HackMyAgent named, as {path shown to the person: tool}."""
+        out: dict[str, str | None] = {}
+        for c in configs:
+            f = str(c.get("file", ""))
+            if f.lower().endswith(".json"):
+                out.setdefault(self._home_path(f), c.get("tool"))
+        for a in agents:
+            src = str(a.get("source", ""))
+            if src.lower().endswith(".json") and (src.startswith("~") or not os.path.isabs(src)):
+                out.setdefault(self._home_path(src), a.get("name"))
+        return out
+
+    def _read_secret_names(self, shown_path: str) -> tuple[list[str], int] | None:
+        """Secret-looking setting NAMES in one config file; None if it couldn't be read."""
+        home = self._home()
+        rel = shown_path[2:] if shown_path.startswith("~/") else shown_path
+        path = home / rel
+        try:
+            if _is_link(path) or not path.is_file() or path.stat().st_size > _MAX_CONFIG_BYTES:
+                return None
+            return secret_names_in_json(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return None
+
+    def _credential_findings(self, configs: list[dict], reported: list[dict],
+                             agents: list[dict] | None = None) -> list[Finding]:
         hits = []
         for c in configs:
             if str(c.get("risk", "")).lower() != "critical":
@@ -1244,14 +1353,30 @@ class Module(ModuleBase):
                     m = _DETAIL_RE.match(line.strip())
                     hits.append({"file": m["file"] if m else "", "line": m["line"] if m else None,
                                  "token": m["token"] if m else None, "tool": None})
-        out = []
-        seen = set()
+        # One entry per file; HackMyAgent's single hit is kept as the starting point.
+        by_file: dict[str, dict] = {}
         for hit in hits:
-            key = (hit["file"], hit["line"], hit["token"])
-            if key in seen:
+            shown = self._home_path(hit["file"])
+            entry = by_file.setdefault(shown, {**hit, "names": [], "unnamed": 0, "extra": False})
+            if _safe_name(hit["token"]) and _safe_name(hit["token"]) not in entry["names"]:
+                entry["names"].append(_safe_name(hit["token"]))
+        # Second pass: every secret-named setting in the files HackMyAgent looked at.
+        for shown, tool in self._config_file_candidates(configs, agents or []).items():
+            found = self._read_secret_names(shown)
+            if found is None:
                 continue
-            seen.add(key)
-            out.append(self._credential_finding(hit))
+            names, unnamed = found
+            if not names and not unnamed:
+                continue
+            entry = by_file.setdefault(
+                shown, {"file": shown, "line": None, "token": None, "tool": tool,
+                        "names": [], "unnamed": 0, "extra": True})
+            entry["tool"] = entry.get("tool") or tool
+            entry["names"] = sorted(set(entry["names"]) | set(names))
+            entry["unnamed"] = unnamed
+        out = []
+        for entry in by_file.values():
+            out.append(self._credential_finding(entry))
         return out
 
     def _credential_finding(self, hit: dict) -> Finding:
@@ -1260,26 +1385,42 @@ class Module(ModuleBase):
             line = int(hit["line"]) if hit["line"] is not None else None
         except (TypeError, ValueError):
             line = None
-        variable = _safe_name(hit["token"])
+        names = sorted(hit.get("names") or [])
+        unnamed = int(hit.get("unnamed") or 0)
+        count = len(names) + unnamed
+        if count > 1 and len(names) > 1:
+            line = None  # one line number can't point at several keys
         tool = hit["tool"] or "An AI tool"
         owner = f"{tool}'s" if hit["tool"] else "An AI tool's"
         where = f"{file}, line {line}" if file and line else (file or "a settings file")
-        named = f", saved under the name {variable}" if variable else ""
+        if names:
+            listed = ", ".join(names)
+            if unnamed:
+                listed += f" and {unnamed} more"
+            named = f", saved under the name{'s' if count > 1 else ''} {listed}"
+        else:
+            named = ""
+        what = f"{count} secret keys" if count > 1 else "what looks like a secret key"
         data: dict[str, Any] = {"file": file, "tool": hit["tool"]}
         if line is not None:
             data["line"] = line
-        if variable:
-            data["variable"] = variable
+        if names:
+            data["variable"] = names[0]
+            data["variables"] = names
+        if count > 1:
+            data["count"] = count
         return Finding(
-            title=f"A secret key is saved in {owner} settings file",
+            title=(f"{count} secret keys are saved in {owner} settings file" if count > 1
+                   else f"A secret key is saved in {owner} settings file"),
             description=(
-                f"{owner} settings file ({where}) holds what looks like a secret key"
-                f"{named}. We didn't read the key itself. A key saved in a plain "
+                f"{owner} settings file ({where}) holds {what}"
+                f"{named}. We didn't copy or show the key values. A key saved in a plain "
                 "settings file can be read by any program running as you, and it "
                 "travels with the file when that folder is backed up, synced or "
                 "shared. This is common and isn't a sign that anyone has used it.\n\n"
-                "What to do: If you know what this key is for, sign in to the "
-                "service that issued it, make a new key, delete the old one there, "
+                "What to do: If you know what " + ("these keys are" if count > 1 else "this key is")
+                + " for, sign in to the service that issued "
+                + ("each one" if count > 1 else "it") + ", make a new key, delete the old one there, "
                 f"and put the new one where {tool if hit['tool'] else 'the tool'}'s "
                 "own instructions suggest instead of in this file. If you don't "
                 "recognise it, ask whoever set the tool up before changing anything."

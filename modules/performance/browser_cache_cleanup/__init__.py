@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 from rescue.models import (
@@ -17,6 +18,8 @@ from rescue.fsbounds import is_file_nofollow
 # Thresholds
 SINGLE_BROWSER_WARNING = 2 * 1024 * 1024 * 1024  # 2 GB
 TOTAL_CACHE_WARNING = 5 * 1024 * 1024 * 1024  # 5 GB
+# A cache is only worth a warning when it is also a real share of the free space.
+FREE_SPACE_SHARE = 0.10
 
 
 class Module(ModuleBase):
@@ -39,7 +42,17 @@ class Module(ModuleBase):
             "Chrome": caches_dir / "Google/Chrome",
             "Firefox": caches_dir / "Firefox/Profiles",
             "Edge": caches_dir / "Microsoft Edge",
+            "Brave": caches_dir / "BraveSoftware/Brave-Browser",
+            "Arc": caches_dir / "company.thebrowser.Browser",
         }
+        free_bytes = self._free_disk_bytes(home)
+
+        def worth_warning(size: int, threshold: int) -> bool:
+            return (
+                free_bytes is not None
+                and size > threshold
+                and size > FREE_SPACE_SHARE * free_bytes
+            )
 
         cache_sizes = {}
         total_cache_size = 0
@@ -71,7 +84,7 @@ class Module(ModuleBase):
                 )
 
                 # Flag WARNING if individual browser cache exceeds 2GB
-                if size > SINGLE_BROWSER_WARNING:
+                if worth_warning(size, SINGLE_BROWSER_WARNING):
                     findings.insert(
                         0,
                         Finding(
@@ -101,7 +114,9 @@ class Module(ModuleBase):
                     )
 
         # Flag WARNING if total cache exceeds 5GB
-        if total_cache_size > TOTAL_CACHE_WARNING:
+        # With one browser the total is the same number again: skip the repeat.
+        browsers_with_cache = [name for name, size in cache_sizes.items() if size > 0]
+        if len(browsers_with_cache) > 1 and worth_warning(total_cache_size, TOTAL_CACHE_WARNING):
             findings.insert(
                 0,
                 Finding(
@@ -109,7 +124,7 @@ class Module(ModuleBase):
                         f"Your browser caches are taking up a lot of space ({_fmt_bytes(total_cache_size)})"
                     ),
                     description=(
-                        f"All your web browsers are currently storing {_fmt_bytes(total_cache_size)} "
+                        f"Your web browsers ({', '.join(browsers_with_cache)}) are currently storing {_fmt_bytes(total_cache_size)} "
                         "of temporary files. This is a normal part of how browsers work "
                         "to make pages load faster, but it can fill up your hard drive "
                         "over time.\n\n"
@@ -190,6 +205,12 @@ class Module(ModuleBase):
                 )
 
         return FixResult(module_name=self.name, actions=actions)
+
+    def _free_disk_bytes(self, path: Path) -> int | None:
+        try:
+            return shutil.disk_usage(path).free
+        except OSError:
+            return None
 
     def _get_directory_size(self, path: Path) -> int:
         """Calculate total size of all files in directory, with error handling."""

@@ -70,3 +70,21 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.encryption_check.") for c in declared)
+
+
+def test_failed_fdesetup_is_not_clean():
+    mod = _get_module()
+    for stdout, rc in (("", 0), ("Error: something went wrong\n", 0), ("FileVault is Off.\n", 1)):
+        result = MagicMock()
+        result.stdout, result.returncode = stdout, rc
+        with patch("subprocess.run", return_value=result):
+            check = mod.check(_make_profile())
+        assert check.supported is False and not check.findings
+
+
+def test_on_with_progress_is_not_flagged():
+    mod = _get_module()
+    result = MagicMock()
+    result.stdout, result.returncode = "FileVault is On.\nDecryption in progress: 12%\n", 0
+    with patch("subprocess.run", return_value=result):
+        assert not mod.check(_make_profile()).findings

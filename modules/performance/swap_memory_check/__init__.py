@@ -29,8 +29,40 @@ class Module(ModuleBase):
 
         try:
             memory_info = self._get_memory_info(profile)
-        except Exception as e:
-            return CheckResult(module_name=self.name, findings=findings)
+        except Exception:
+            memory_info = {}
+
+        have_swap = "swap_total_bytes" in memory_info and "swap_used_bytes" in memory_info
+        have_vm = "free_pages" in memory_info and "page_size" in memory_info
+        have_pressure = "memory_pressure" in memory_info
+        if not (have_swap or have_vm or have_pressure):
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read swap or memory figures from your Mac "
+                    "(sysctl and vm_stat gave no usable answer), so memory was not checked."
+                ),
+            )
+        not_read = []
+        if not have_swap:
+            not_read.append("swap use")
+        if not have_vm:
+            not_read.append("how memory is used")
+        if not have_pressure:
+            not_read.append("the memory pressure level")
+        if not_read:
+            findings.append(
+                Finding(
+                    title="Part of the memory check couldn't run",
+                    description="Couldn't read: " + ", ".join(not_read) + ". Nothing is reported for those.",
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.swap_memory_check.couldnt_check",
+                    data={"check": "couldnt_check", "items": not_read},
+                )
+            )
 
         total_ram_bytes = profile.ram_bytes
         swap_used_bytes = memory_info.get("swap_used_bytes", 0)
@@ -47,7 +79,7 @@ class Module(ModuleBase):
 
         # Check CRITICAL conditions first
         # CRITICAL: swap used > physical RAM (severe memory pressure)
-        if swap_used_bytes > total_ram_bytes:
+        if have_swap and swap_used_bytes > total_ram_bytes:
             findings.append(
                 Finding(
                     title=(
@@ -55,15 +87,15 @@ class Module(ModuleBase):
                     ),
                     description=(
                         "Your computer has run out of physical memory and is using your "
-                        f"hard drive as temporary storage. It is currently using {_fmt_bytes(swap_used_bytes)} "
+                        f"storage drive as temporary storage. It is currently using {_fmt_bytes(swap_used_bytes)} "
                         "of this temporary storage, which is more than your total physical "
                         f"memory ({_fmt_bytes(total_ram_bytes)}). This makes your computer "
-                        "feel very slow because the hard drive is much slower than memory.\n\n"
+                        "feel very slow because the storage drive is much slower than memory.\n\n"
                         "What to do: Close large applications you are not using right "
                         "now. If this happens often, your computer may need more physical "
                         "memory."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "critical_swap_exceeds_ram",
@@ -73,33 +105,24 @@ class Module(ModuleBase):
                 )
             )
 
-        # WARNING: Page-outs are very high (>1M pages — system is thrashing)
-        if page_outs > 1_000_000:
+        # kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
+        if have_pressure and memory_pressure == 2:
             findings.append(
                 Finding(
-                    title=(
-                        f"Your computer is constantly moving data to the hard drive ({page_outs:,} "
-                        "times)"
-                    ),
+                    title="Your computer's memory is under some pressure",
                     description=(
-                        "Your computer has moved data from fast memory to your hard drive "
-                        f"{page_outs:,} times. This usually happens when you have too "
-                        "many heavy programs open at once. It makes the computer feel "
-                        "sluggish because it is working hard to swap data back and forth.\n\n"
-                        "What to do: Close applications you are not using. If your computer "
-                        "feels slow often, consider adding more physical memory."
+                        "macOS reports that memory is getting tight (the yellow level in "
+                        "Activity Monitor's memory graph). That is common when many apps "
+                        "are open and is not a fault.\n\n"
+                        "What to do (optional): Close apps you are not using."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
-                    data={
-                        "check": "high_page_outs",
-                        "page_outs": page_outs,
-                    },
+                    data={"check": "elevated_memory_pressure", "memory_pressure": memory_pressure},
                 )
             )
 
-        # WARNING: Memory pressure is "critical"
-        if memory_pressure == 2:  # Critical level is 2
+        if have_pressure and memory_pressure == 4:
             findings.append(
                 Finding(
                     title="Your computer is running out of memory",
@@ -121,7 +144,7 @@ class Module(ModuleBase):
             )
 
         # INFO: Report swap usage
-        if swap_total_bytes > 0:
+        if have_swap and swap_total_bytes > 0:
             swap_usage_pct = (swap_used_bytes / swap_total_bytes) * 100
             findings.append(
                 Finding(
@@ -141,53 +164,54 @@ class Module(ModuleBase):
                 )
             )
 
-        # INFO: Report memory stats
-        active_bytes = active_pages * page_size
-        inactive_bytes = inactive_pages * page_size
-        wired_bytes = wired_pages * page_size
-        compressed_bytes = compressed_pages * page_size
-        free_bytes = free_pages * page_size
+        if have_vm:
+            # INFO: Report memory stats
+            active_bytes = active_pages * page_size
+            inactive_bytes = inactive_pages * page_size
+            wired_bytes = wired_pages * page_size
+            compressed_bytes = compressed_pages * page_size
+            free_bytes = free_pages * page_size
 
-        findings.append(
-            Finding(
-                title="How your memory is being used",
-                description=(
-                    f"Active: {_fmt_bytes(active_bytes)}, "
-                    f"Inactive: {_fmt_bytes(inactive_bytes)}, "
-                    f"Wired: {_fmt_bytes(wired_bytes)}, "
-                    f"Compressed: {_fmt_bytes(compressed_bytes)}, "
-                    f"Free: {_fmt_bytes(free_bytes)}."
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={
-                    "check": "memory_stats",
-                    "active_bytes": active_bytes,
-                    "inactive_bytes": inactive_bytes,
-                    "wired_bytes": wired_bytes,
-                    "compressed_bytes": compressed_bytes,
-                    "free_bytes": free_bytes,
-                },
+            findings.append(
+                Finding(
+                    title="How your memory is being used",
+                    description=(
+                        f"Active: {_fmt_bytes(active_bytes)}, "
+                        f"Inactive: {_fmt_bytes(inactive_bytes)}, "
+                        f"Wired: {_fmt_bytes(wired_bytes)}, "
+                        f"Compressed: {_fmt_bytes(compressed_bytes)}, "
+                        f"Free: {_fmt_bytes(free_bytes)}."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "check": "memory_stats",
+                        "active_bytes": active_bytes,
+                        "inactive_bytes": inactive_bytes,
+                        "wired_bytes": wired_bytes,
+                        "compressed_bytes": compressed_bytes,
+                        "free_bytes": free_bytes,
+                    },
+                )
             )
-        )
 
-        # INFO: Report page activity
-        findings.append(
-            Finding(
-                title="Memory movement activity",
-                description=(
-                    f"Page-ins: {page_ins:,}, Page-outs: {page_outs:,}. "
-                    f"High page-out activity indicates memory pressure."
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={
-                    "check": "page_activity",
-                    "page_ins": page_ins,
-                    "page_outs": page_outs,
-                },
+            # INFO: Report page activity
+            findings.append(
+                Finding(
+                    title="Memory movement activity",
+                    description=(
+                        f"Since your Mac started: page-ins: {page_ins:,}, page-outs: {page_outs:,}. "
+                        "These totals only grow, so on their own they don't show a problem."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "check": "page_activity",
+                        "page_ins": page_ins,
+                        "page_outs": page_outs,
+                    },
+                )
             )
-        )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -209,24 +233,6 @@ class Module(ModuleBase):
                             "4. Restart high-memory applications if needed\n"
                             "5. Consider upgrading RAM or reducing concurrent applications.\n"
                             "6. Check for memory leaks by restarting applications."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-            elif check == "high_page_outs":
-                actions.append(
-                    Action(
-                        title="Reduce page-out activity (system thrashing)",
-                        description=(
-                            "High page-out activity indicates severe memory pressure. "
-                            "The system is writing memory to disk excessively. Actions:\n"
-                            "1. Open Activity Monitor (Cmd+Space, type 'Activity Monitor')\n"
-                            "2. Click the Memory tab and sort by memory usage\n"
-                            "3. Close large applications (browsers, IDEs, VMs, etc.)\n"
-                            "4. Close browser tabs to reduce memory footprint\n"
-                            "5. Restart the system if issues persist\n"
-                            "6. Consider adding more RAM if this is a recurring issue."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -336,27 +342,31 @@ class Module(ModuleBase):
             line = line.strip()
             if not line:
                 continue
-            # Format: "Pages free:                        262144."
-            # Also handle multi-word keys like "Pages wired down:"
-            match = re.match(r"Pages\s+([\w\s]+):\s+(\d+)\.", line)
-            if match:
-                key = match.group(1).strip()
-                value = int(match.group(2))
-
-                if key == "free":
-                    info["free_pages"] = value
-                elif key == "active":
-                    info["active_pages"] = value
-                elif key == "inactive":
-                    info["inactive_pages"] = value
-                elif key == "wired down":
-                    info["wired_pages"] = value
-                elif key == "compressed":
-                    info["compressed_pages"] = value
-                elif key == "pageins":
-                    info["page_ins"] = value
-                elif key == "pageouts":
-                    info["page_outs"] = value
+            # Real lines (macOS 26):
+            #   Pages free:                             1255652.
+            #   Pages wired down:                        365946.
+            #   Pages occupied by compressor:           1177505.
+            #   Pageins:                             6903788025.
+            #   Pageouts:                               1041317.
+            match = re.match(r"([^:]+):\s+(\d+)\.", line)
+            if not match:
+                continue
+            key = match.group(1).strip().strip('"').lower()
+            value = int(match.group(2))
+            if key == "pages free":
+                info["free_pages"] = value
+            elif key == "pages active":
+                info["active_pages"] = value
+            elif key == "pages inactive":
+                info["inactive_pages"] = value
+            elif key == "pages wired down":
+                info["wired_pages"] = value
+            elif key == "pages occupied by compressor":
+                info["compressed_pages"] = value
+            elif key == "pageins":
+                info["page_ins"] = value
+            elif key == "pageouts":
+                info["page_outs"] = value
 
     def _convert_to_bytes(self, value: float, unit: str) -> int:
         """Convert value with unit (M, G, etc.) to bytes."""

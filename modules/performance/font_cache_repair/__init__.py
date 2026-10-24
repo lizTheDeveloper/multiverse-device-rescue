@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -32,26 +33,43 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Check font cache size in /private/var/folders
+        # Per-user font caches (com.apple.ATS before macOS 14, com.apple.FontRegistry now)
         var_folders_cache_size = self._get_var_folders_cache_size()
 
         # Check system font cache
         system_cache_size = self._get_system_cache_size()
 
-        # Count installed fonts
+        # Count installed font files
         font_count = self._count_installed_fonts()
 
-        # Check font server status
+        # Check font server status (None: not applicable here, or couldn't be checked)
         font_server_responsive = self._is_font_server_responsive()
 
-        # Check for font database issues
-        has_database_issues = self._has_database_issues()
+        couldnt = []
+        if var_folders_cache_size is None:
+            couldnt.append("the size of your font cache folder")
+        if font_count is None:
+            couldnt.append("how many font files are installed")
+        if couldnt:
+            findings.append(
+                Finding(
+                    title="Part of the font check couldn't run",
+                    description=(
+                        "Not checked: " + " and ".join(couldnt) + ". macOS didn't let "
+                        "Reclaim City read it, so nothing is reported for it."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.font_cache_repair.couldnt_check",
+                    data={"type": "couldnt_check", "items": couldnt},
+                )
+            )
 
-        # Calculate total font cache size
-        total_cache_size = var_folders_cache_size + system_cache_size
+        # Calculate total font cache size (only from what could be measured)
+        total_cache_size = (var_folders_cache_size or 0) + system_cache_size
 
         # Add findings
-        if total_cache_size > FONT_CACHE_SIZE_WARNING:
+        if var_folders_cache_size is not None and total_cache_size > FONT_CACHE_SIZE_WARNING:
             findings.append(
                 Finding(
                     title=f"Your font cache is very large ({_fmt_bytes(total_cache_size)})",
@@ -72,7 +90,7 @@ class Module(ModuleBase):
                 )
             )
 
-        if not font_server_responsive:
+        if font_server_responsive is False:
             findings.append(
                 Finding(
                     title="The font service isn't responding",
@@ -90,7 +108,7 @@ class Module(ModuleBase):
                 )
             )
 
-        if font_count > FONT_COUNT_WARNING:
+        if font_count is not None and font_count > FONT_COUNT_WARNING:
             findings.append(
                 Finding(
                     title=f"You have a lot of fonts installed ({font_count})",
@@ -109,82 +127,62 @@ class Module(ModuleBase):
                 )
             )
 
-        if has_database_issues:
+        # Add informational findings
+        if var_folders_cache_size is not None:
             findings.append(
                 Finding(
-                    title="Your font database may need a refresh",
+                    title=f"Font cache size: {_fmt_bytes(total_cache_size)}",
                     description=(
-                        "We found some inconsistencies in the list of fonts your Mac is "
-                        "tracking. This can cause text to look glitchy or fail to load "
-                        "in some apps.\n\n"
-                        "It usually happens when fonts are added or removed and the system "
-                        "doesn't update its records properly.\n\n"
-                        "What to do: Restart your Mac. If text still looks wrong, start "
-                        "it once in Safe Mode (that clears the font caches), then restart "
-                        "normally."
+                        f"Font cache status:\n"
+                        f"  User font cache folder: {_fmt_bytes(var_folders_cache_size)}\n"
+                        f"  System cache: {_fmt_bytes(system_cache_size)}\n"
+                        f"  Total: {_fmt_bytes(total_cache_size)}"
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
-                        "type": "database_issues",
+                        "type": "cache_info",
+                        "var_folders_size": var_folders_cache_size,
+                        "system_cache_size": system_cache_size,
+                        "total_size": total_cache_size,
                     },
                 )
             )
 
-        # Add informational findings
-        findings.append(
-            Finding(
-                title=f"Font cache size: {_fmt_bytes(total_cache_size)}",
-                description=(
-                    f"Font cache status:\n"
-                    f"  /var/folders cache: {_fmt_bytes(var_folders_cache_size)}\n"
-                    f"  System cache: {_fmt_bytes(system_cache_size)}\n"
-                    f"  Total: {_fmt_bytes(total_cache_size)}"
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={
-                    "type": "cache_info",
-                    "var_folders_size": var_folders_cache_size,
-                    "system_cache_size": system_cache_size,
-                    "total_size": total_cache_size,
-                },
+        if font_count is not None:
+            findings.append(
+                Finding(
+                    title=f"Installed font files: {font_count}",
+                    description=(
+                        f"Found {font_count} font files in the system, shared and personal "
+                        f"font folders. (Warning threshold: {FONT_COUNT_WARNING}+)"
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "type": "font_count",
+                        "font_count": font_count,
+                    },
+                )
             )
-        )
 
-        findings.append(
-            Finding(
-                title=f"Installed fonts: {font_count}",
-                description=(
-                    f"System has {font_count} installed fonts across system and user directories. "
-                    f"(Warning threshold: {FONT_COUNT_WARNING}+)"
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={
-                    "type": "font_count",
-                    "font_count": font_count,
-                },
+        if font_server_responsive is not None:
+            findings.append(
+                Finding(
+                    title=(
+                        f"Font server status: {'responsive' if font_server_responsive else 'unresponsive'}"
+                    ),
+                    description=(
+                        f"The atsutil font server is {'responding normally' if font_server_responsive else 'not responding'}."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "type": "font_server_status",
+                        "responsive": font_server_responsive,
+                    },
+                )
             )
-        )
-
-        findings.append(
-            Finding(
-                title=(
-                    f"Font server status: {'responsive' if font_server_responsive else 'unresponsive'}"
-                ),
-                description=(
-                    f"The atsutil font server is {'responding normally' if font_server_responsive else 'not responding'}. "
-                    f"A responsive font server is needed for proper font management and rendering."
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={
-                    "type": "font_server_status",
-                    "responsive": font_server_responsive,
-                },
-            )
-        )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -200,15 +198,14 @@ class Module(ModuleBase):
                     Action(
                         title=f"Font cache is bloated: {size_str}",
                         description=(
-                            f"Font cache exceeds 500 MB and should be rebuilt. "
-                            f"To clear the font cache and reset the font server:\n"
-                            f"  1. Quit all applications\n"
-                            f"  2. Run: sudo atsutil databases -removeUser\n"
-                            f"  3. Run: sudo atsutil server -shutdown\n"
-                            f"  4. Run: sudo atsutil server -ping\n"
-                            f"  5. Restart your Mac\n"
-                            f"\n"
-                            f"This removes corrupted cache and forces macOS to rebuild it cleanly."
+                            "Font cache exceeds 500 MB and should be rebuilt. Quit all "
+                            "applications and restart your Mac. If text still looks wrong, "
+                            "start once in Safe Mode, which clears the font caches, then "
+                            "restart normally. On a Mac with Apple silicon: shut down, "
+                            "press and hold the power button until startup options appear, "
+                            "choose your startup disk, hold Shift and click Continue in "
+                            "Safe Mode. On an Intel Mac: restart and hold Shift until the "
+                            "login window appears."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -253,53 +250,33 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif finding_type == "database_issues":
-                actions.append(
-                    Action(
-                        title="Font database has integrity issues",
-                        description=(
-                            f"Font database validation detected issues. Rebuild the database:\n"
-                            f"  1. Quit all applications\n"
-                            f"  2. Run: sudo atsutil databases -remove\n"
-                            f"  3. Run: sudo atsutil server -shutdown\n"
-                            f"  4. Run: sudo atsutil server -ping\n"
-                            f"  5. Restart your Mac\n"
-                            f"\n"
-                            f"This rebuilds the entire font database from scratch."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_var_folders_cache_size(self) -> int:
-        """Get font cache size in /private/var/folders for com.apple.ATS directories."""
-        total_size = 0
+    def _get_var_folders_cache_size(self) -> int | None:
+        """Size of the per-user font cache folders; None if the folder can't be located."""
         try:
             result = subprocess.run(
-                ["find", "/private/var/folders", "-name", "com.apple.ATS", "-type", "d"],
+                ["getconf", "DARWIN_USER_CACHE_DIR"],
                 capture_output=True,
                 text=True,
                 timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                for line in result.stdout.strip().split("\n"):
-                    if line.strip():
-                        try:
-                            path = Path(line.strip())
-                            if path.exists():
-                                total_size += self._get_directory_size(path)
-                        except (OSError, PermissionError):
-                            continue
-        except (subprocess.TimeoutExpired, Exception):
-            pass
-
-        return total_size
+        except (OSError, subprocess.SubprocessError):
+            return None
+        cache_dir = result.stdout.strip()
+        if result.returncode != 0 or not cache_dir:
+            return None
+        total = 0
+        for name in ("com.apple.ATS", "com.apple.FontRegistry"):
+            path = Path(cache_dir) / name
+            if path.exists():
+                total += self._get_directory_size(path)
+        return total
 
     def _get_system_cache_size(self) -> int:
-        """Get system font cache size at /System/Library/Caches/com.apple.ATS/."""
+        """Size of /System/Library/Caches/com.apple.ATS (0 if absent, as on macOS 14+)."""
         try:
             system_cache = Path("/System/Library/Caches/com.apple.ATS")
             if system_cache.exists():
@@ -309,55 +286,45 @@ class Module(ModuleBase):
 
         return 0
 
-    def _count_installed_fonts(self) -> int:
-        """Count installed fonts using system_profiler SPFontsDataType."""
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPFontsDataType"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0:
-                # Count lines with "Full Name:" which indicates a font entry
-                font_count = result.stdout.count("Full Name:")
-                return font_count
-        except (subprocess.TimeoutExpired, Exception):
-            pass
+    def _font_folders(self) -> list[Path]:
+        return [Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path.home() / "Library" / "Fonts"]
 
-        return 0
+    def _count_installed_fonts(self) -> int | None:
+        """Count font files in the system, shared and personal font folders.
 
-    def _is_font_server_responsive(self) -> bool:
-        """Check if font server (atsutil) is responsive via atsutil server -ping."""
+        (system_profiler SPFontsDataType takes over 10 s on a normal Mac, so it is not used.)
+        """
+        folders = self._font_folders()
+        extensions = (".ttf", ".otf", ".ttc", ".otc", ".dfont", ".pfb")
+        count = 0
+        readable = 0
+        for folder in folders:
+            if not folder.is_dir():
+                continue
+            readable += 1
+            for _root, _dirs, files in os.walk(folder):
+                count += sum(1 for f in files if f.lower().endswith(extensions))
+        return count if readable else None
+
+    def _is_font_server_responsive(self) -> bool | None:
+        """atsutil server -ping: True/False, or None if it doesn't apply or couldn't run.
+
+        macOS 14 and later print "ATS is not supported starting macOS 14." and exit 0,
+        which is not an answer from a running font server.
+        """
         try:
             result = subprocess.run(
                 ["atsutil", "server", "-ping"],
                 capture_output=True,
                 text=True,
-                timeout=5,
-            )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, Exception):
-            return False
-
-    def _has_database_issues(self) -> bool:
-        """Check for font database issues via atsutil databases -list."""
-        try:
-            result = subprocess.run(
-                ["atsutil", "databases", "-list"],
-                capture_output=True,
-                text=True,
                 timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                # Check for error or issue indicators in output
-                issue_indicators = ["error", "invalid", "corrupt", "failed"]
-                return any(indicator in output for indicator in issue_indicators)
-        except (subprocess.TimeoutExpired, Exception):
-            pass
-
-        return False
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if "not supported" in (result.stdout + result.stderr).lower():
+            return None
+        return result.returncode == 0
 
     def _get_directory_size(self, path: Path) -> int:
         """Calculate total size of all files in directory."""

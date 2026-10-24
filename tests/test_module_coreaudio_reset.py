@@ -34,123 +34,63 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_healthy():
-    """Normal case: coreaudiod running, devices found, correct output"""
+# Captured from `system_profiler SPAudioDataType` on macOS 26 (names trimmed):
+# devices are 8-space headings under "    Devices:", details at 10 spaces.
+REAL_PROFILER = (
+    "Audio:\n\n"
+    "    Devices:\n\n"
+    "        LG ULTRAGEAR:\n\n"
+    "          Manufacturer: GSM\n"
+    "          Output Channels: 2\n"
+    "          Current SampleRate: 48000\n"
+    "          Transport: HDMI\n"
+    "          Output Source: Default\n\n"
+    "        MacBook Pro Microphone:\n\n"
+    "          Default Input Device: Yes\n"
+    "          Input Channels: 1\n"
+    "          Manufacturer: Apple Inc.\n"
+    "          Transport: Built-in\n\n"
+    "        MacBook Pro Speakers:\n\n"
+    "          Default Output Device: Yes\n"
+    "          Default System Output Device: Yes\n"
+    "          Manufacturer: Apple Inc.\n"
+    "          Output Channels: 2\n"
+    "          Transport: Built-in\n\n"
+    "        ZoomAudioDevice:\n\n"
+    "          Input Channels: 2\n"
+    "          Output Channels: 2\n"
+    "          Transport: Virtual\n"
+)
+MIC_ONLY = REAL_PROFILER.split("        LG ULTRAGEAR")[0] + (
+    "        MacBook Pro Microphone:\n\n          Default Input Device: Yes\n          Input Channels: 1\n"
+)
+
+
+def _fake(profiler=REAL_PROFILER, coreaudiod=True, profiler_rc=0):
     def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
         if "pgrep" in cmd_str and "coreaudiod" in cmd_str:
-            return _make_subprocess_result(stdout="12345\n", returncode=0)
-        elif "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Microphone:\n"
-                "        Input Channels: 2\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.default.output" in cmd_str:
-            return _make_subprocess_result(stdout="Internal Speakers\n")
+            return _make_subprocess_result(stdout="12345\n" if coreaudiod else "", returncode=0 if coreaudiod else 1)
+        if "system_profiler" in cmd_str:
+            return _make_subprocess_result(profiler, returncode=profiler_rc)
         return _make_subprocess_result()
-
     return fake_run
+
+
+def _fake_run_healthy():
+    return _fake()
 
 
 def _fake_run_coreaudiod_not_running():
-    """CoreAudio daemon has crashed"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pgrep" in cmd_str and "coreaudiod" in cmd_str:
-            return _make_subprocess_result(returncode=1)
-        elif "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        return _make_subprocess_result()
-
-    return fake_run
+    return _fake(coreaudiod=False)
 
 
 def _fake_run_no_output_devices():
-    """No output devices detected"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pgrep" in cmd_str and "coreaudiod" in cmd_str:
-            return _make_subprocess_result(stdout="12345\n", returncode=0)
-        elif "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Microphone:\n"
-                "        Input Channels: 2\n"
-            )
-        return _make_subprocess_result()
-
-    return fake_run
-
-
-def _fake_run_unexpected_device():
-    """Output routed to unexpected device"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pgrep" in cmd_str and "coreaudiod" in cmd_str:
-            return _make_subprocess_result(stdout="12345\n", returncode=0)
-        elif "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.default.output" in cmd_str:
-            return _make_subprocess_result(stdout="HDMI Output\n")
-        return _make_subprocess_result()
-
-    return fake_run
+    return _fake(MIC_ONLY)
 
 
 def _fake_run_multiple_devices():
-    """Multiple output devices connected"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "pgrep" in cmd_str and "coreaudiod" in cmd_str:
-            return _make_subprocess_result(stdout="12345\n", returncode=0)
-        elif "system_profiler" in cmd_str and "SPAudioDataType" in cmd_str:
-            return _make_subprocess_result(
-                "Audio (Built-in):\n"
-                "    Internal Speakers:\n"
-                "        Output Channels: 2\n"
-                "    USB Audio Device:\n"
-                "        Output Channels: 2\n"
-                "    HDMI Output:\n"
-                "        Output Channels: 2\n"
-                "    External Headphones:\n"
-                "        Output Channels: 2\n"
-            )
-        elif "com.apple.sound.default.output" in cmd_str:
-            return _make_subprocess_result(stdout="Internal Speakers\n")
-        return _make_subprocess_result()
-
-    return fake_run
+    return _fake()
 
 
 def test_coreaudio_reset_discovered():
@@ -192,14 +132,24 @@ def test_coreaudio_reset_no_output_devices():
     assert any(f.severity == Severity.WARNING for f in result.findings)
 
 
-def test_coreaudio_reset_unexpected_device():
-    """Output routed to unexpected device"""
+def test_real_profiler_output_lists_every_device():
+    from importlib import import_module
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_unexpected_device()):
+    with patch("subprocess.run", side_effect=_fake()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "unexpected_output_device" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    info = next(f for f in result.findings if f.data.get("check") == "devices_info")
+    names = [d["name"] for d in info.data["devices"]]
+    assert names == ["LG ULTRAGEAR", "MacBook Pro Microphone", "MacBook Pro Speakers", "ZoomAudioDevice"]
+    assert "Devices" not in names
+    assert info.data["device_count"] == 4
+
+
+def test_profiler_failure_is_not_no_speakers():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake("", profiler_rc=1)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "no_output_devices" for f in result.findings)
+    assert any(f.data.get("check") == "couldnt_check_devices" for f in result.findings)
 
 
 def test_coreaudio_reset_multiple_devices():

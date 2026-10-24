@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 from typing import Optional
@@ -30,53 +31,68 @@ class Module(ModuleBase):
 
         # Try networkQuality first (macOS 12+)
         speed_info = self._run_network_quality()
+        full_test = bool(speed_info)
 
         # Fall back to ping if networkQuality failed
         if not speed_info:
             speed_info = self._run_ping_test()
 
         if not speed_info:
-            # No way to test network quality
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't measure your internet connection: Apple's speed test "
+                    "didn't run and a short ping test failed. This usually means you are "
+                    "offline or the network blocks the test. Nothing was measured."
+                ),
+            )
 
-        # Extract metrics
-        download_mbps = speed_info.get("download_mbps", 0)
-        upload_mbps = speed_info.get("upload_mbps", 0)
-        rpm = speed_info.get("rpm", 0)
-        latency_ms = speed_info.get("latency_ms", 0)
+        download_mbps = speed_info.get("download_mbps")
+        upload_mbps = speed_info.get("upload_mbps")
+        rpm = speed_info.get("rpm")
+        latency_ms = speed_info.get("latency_ms")
 
-        # INFO: Report network speeds and latency
-        if download_mbps > 0 or upload_mbps > 0 or latency_ms > 0 or rpm > 0:
-            speed_desc = ""
-            if download_mbps > 0:
-                speed_desc += f"Download: {download_mbps:.1f} Mbps, "
-            if upload_mbps > 0:
-                speed_desc += f"Upload: {upload_mbps:.1f} Mbps, "
-            if rpm > 0:
-                speed_desc += f"Responsiveness (RPM): {rpm:.0f}"
-            if latency_ms > 0 and rpm == 0:
-                # Only add latency if we didn't already get RPM
-                speed_desc += f"Latency: {latency_ms:.1f} ms"
-
-            if speed_desc:
-                findings.append(
-                    Finding(
-                        title="Network quality measured",
-                        description=speed_desc.rstrip(", "),
-                        severity=Severity.INFO,
-                        category=self.category,
-                        data={
-                            "check": "network_speed",
-                            "download_mbps": download_mbps,
-                            "upload_mbps": upload_mbps,
-                            "rpm": rpm,
-                            "latency_ms": latency_ms,
-                        },
-                    )
-                )
+        parts = []
+        if download_mbps is not None:
+            parts.append(f"Download: {download_mbps:.1f} Mbps")
+        if upload_mbps is not None:
+            parts.append(f"Upload: {upload_mbps:.1f} Mbps")
+        if rpm is not None:
+            parts.append(f"Responsiveness (RPM): {rpm:.0f}")
+        if latency_ms is not None:
+            parts.append(f"Latency: {latency_ms:.1f} ms")
+        speed_desc = ", ".join(parts)
+        if full_test:
+            speed_desc += (
+                ". Measured with Apple's networkQuality test, which talks to an Apple server."
+            )
+        else:
+            speed_desc += (
+                ". Apple's full speed test did not run, so only the delay was measured, by "
+                "pinging Google's public DNS server (8.8.8.8). Speed and responsiveness "
+                "were not measured."
+            )
+        findings.append(
+            Finding(
+                title="Network quality measured" if full_test else "Network delay measured",
+                description=speed_desc,
+                severity=Severity.INFO,
+                category=self.category,
+                data={
+                    "check": "network_speed",
+                    "download_mbps": download_mbps,
+                    "upload_mbps": upload_mbps,
+                    "rpm": rpm,
+                    "latency_ms": latency_ms,
+                    "full_test": full_test,
+                },
+            )
+        )
 
         # WARNING: Download speed below 10 Mbps
-        if download_mbps > 0 and download_mbps < 10:
+        if download_mbps is not None and download_mbps < 10:
             findings.append(
                 Finding(
                     title="Your internet download speed is slow",
@@ -100,14 +116,14 @@ class Module(ModuleBase):
             )
 
         # WARNING: Poor responsiveness (RPM below 50)
-        if rpm > 0 and rpm < 50:
+        if rpm is not None and rpm < 50:
             findings.append(
                 Finding(
                     title="Your internet connection feels laggy",
                     description=(
                         f"Your network responsiveness score is {rpm:.0f} (higher is "
-                        "better; a few hundred or less feels laggy). It measures how quickly "
-                        "your connection answers while it's busy.\n\n"
+                        "better; Apple rates under 200 as low, and this is well below that). "
+                        "It measures how quickly your connection answers while it's busy.\n\n"
                         "It usually means your connection is busy or unstable. You might "
                         "notice delays in video calls or online games.\n\n"
                         "What to do: Restart your router. If the lag continues, try connecting "
@@ -124,14 +140,15 @@ class Module(ModuleBase):
             )
 
         # WARNING: High latency (if we got it from ping test)
-        if latency_ms > 0 and latency_ms > 100:
+        if latency_ms is not None and latency_ms > 150:
             findings.append(
                 Finding(
                     title="Your internet connection has high delay",
                     description=(
                         f"Your network latency is {latency_ms:.0f} milliseconds. Latency "
                         "is the time it takes for data to travel between your device "
-                        "and the internet. Under 50ms is ideal.\n\n"
+                        "and the internet. Under 50ms is ideal. If you use a VPN, this "
+                        "includes the VPN's detour, which is often the cause.\n\n"
                         "It just means your connection is slow to react. You might notice "
                         "delays when typing in chat apps, playing online games, or using "
                         "video calls.\n\n"
@@ -225,77 +242,52 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _run_network_quality(self) -> Optional[dict]:
-        """Run macOS networkQuality command (macOS 12+)."""
+        """Run macOS networkQuality (macOS 12+) and read its JSON (-c) output."""
         try:
             result = subprocess.run(
-                ["networkQuality", "-s", "-v"],
+                ["networkQuality", "-c", "-s", "-M", "20"],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
-
-            # Parse output to extract speeds and responsiveness
-            # Example output includes lines like:
-            # Downlink: 100.0 Mbps
-            # Uplink: 50.0 Mbps
-            # Responsiveness: 100 RPM
+            data = json.loads(result.stdout)
             info = {}
-
-            # Look for download speed
-            match = re.search(r"Downlink:\s+([\d.]+)\s*Mbps", result.stdout)
-            if match:
-                info["download_mbps"] = float(match.group(1))
-
-            # Look for upload speed
-            match = re.search(r"Uplink:\s+([\d.]+)\s*Mbps", result.stdout)
-            if match:
-                info["upload_mbps"] = float(match.group(1))
-
-            # Look for responsiveness (RPM)
-            match = re.search(r"Responsiveness:\s+([\d.]+)\s*(?:RPM)?", result.stdout)
-            if match:
-                info["rpm"] = float(match.group(1))
-
+            # Throughputs are in bits per second; responsiveness is in RPM.
+            if data.get("dl_throughput"):
+                info["download_mbps"] = float(data["dl_throughput"]) / 1e6
+            if data.get("ul_throughput"):
+                info["upload_mbps"] = float(data["ul_throughput"]) / 1e6
+            rpms = [float(data[k]) for k in ("dl_responsiveness", "ul_responsiveness") if data.get(k)]
+            if rpms:
+                info["rpm"] = min(rpms)
+            if data.get("base_rtt"):
+                info["latency_ms"] = float(data["base_rtt"])
             return info if info else None
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        except (subprocess.SubprocessError, OSError, ValueError, TypeError, AttributeError):
             return None
 
     def _run_ping_test(self) -> Optional[dict]:
-        """Fall back to ping test to 8.8.8.8 if networkQuality is not available."""
+        """Fall back to a ping of 8.8.8.8; measures delay only."""
         try:
-            # Ping Google DNS (8.8.8.8) 4 times with 2 second timeout
             result = subprocess.run(
                 ["ping", "-c", "4", "-W", "2000", "8.8.8.8"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-
             if result.returncode != 0:
                 return None
-
-            # Parse ping output to get average latency
-            # Example: "round-trip min/avg/max/stddev = 10.234/15.432/20.123/3.456 ms"
+            # "round-trip min/avg/max/stddev = 10.234/15.432/20.123/3.456 ms"
             match = re.search(
-                r"min/avg/max/(?:stddev|std)\s*=\s*([\d.]+)/([\d.]+)/([\d.]+)/?([\d.]+)?",
+                r"min/avg/max/(?:stddev|std)\s*=\s*([\d.]+)/([\d.]+)/([\d.]+)",
                 result.stdout,
             )
             if match:
-                latency_ms = float(match.group(2))  # Average latency
-                # Convert ping latency to a rough RPM estimate
-                # Assuming < 30ms is excellent (RPM ~100), > 100ms is poor (RPM ~50)
-                rpm = max(0, 100 - (latency_ms - 10) / 0.9)
-                rpm = min(100, rpm)
-
-                return {
-                    "latency_ms": latency_ms,
-                    "rpm": rpm,
-                    "download_mbps": 0,  # Not available from ping
-                    "upload_mbps": 0,  # Not available from ping
-                }
-
+                return {"latency_ms": float(match.group(2))}
             return None
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.SubprocessError, OSError):
             return None
