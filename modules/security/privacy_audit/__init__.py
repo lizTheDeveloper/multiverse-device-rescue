@@ -24,10 +24,8 @@ class Module(ModuleBase):
     estimated_duration = "5s"
 
     emits_codes = [
-        "security.privacy_audit.location_services",
         "security.privacy_audit.personalized_ads",
         "security.privacy_audit.analytics",
-        "security.privacy_audit.significant_locations",
         "security.privacy_audit.siri_suggestions",
         "security.privacy_audit.couldnt_check",
     ]
