@@ -1,3 +1,4 @@
+import re
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from rescue.models import (
     SystemProfile,
 )
 from rescue.module_base import ModuleBase
+
+
+_ATTRIBUTE_LINE = re.compile(r"^(\S+)\[(\d+)\]\s+attribute:\s*([A-Za-z]+):\s*(.*)$")
 
 
 class Module(ModuleBase):
@@ -46,6 +50,12 @@ class Module(ModuleBase):
             )
         if not profiles_info["read"]:
             not_checked.append("The list of configuration profiles couldn't be read.")
+        elif profiles_info.get("unparsed"):
+            not_checked.append(
+                f"macOS reports {profiles_info['stated_count']} configuration profile(s) "
+                "but this check couldn't read their names. Open System Settings > General > "
+                "Device Management to see them."
+            )
         elif not profiles_info["computer_wide_checked"]:
             not_checked.append(
                 "Computer-wide configuration profiles can only be listed by an administrator, "
@@ -345,36 +355,33 @@ class Module(ModuleBase):
             if result.returncode != 0:
                 return empty
 
-        all_profiles = []
-        restrictions_profiles = []
+        # Real `profiles list -verbose` output is one prefixed line per attribute
+        # (man profiles: the scope is the user name, or _computerLevel for the device):
+        #   _computerLevel[1] attribute: profileIdentifier: com.example.mdm
+        #   _computerLevel[1] attribute: name: Example MDM
+        # Group by (scope, index) so two profiles with the same name stay two.
+        names: dict[tuple[str, str], str] = {}
+        for line in result.stdout.split("\n"):
+            m = _ATTRIBUTE_LINE.match(line.strip())
+            if m and m.group(3).lower() == "name":
+                names.setdefault((m.group(1).lower(), m.group(2)), m.group(4).strip())
 
-        # Parse profile list output
-        # Format: attribute: name / value: <name>
-        lines = result.stdout.split("\n")
-        prev_is_name_attr = False
-        for line in lines:
-            line = line.strip()
-            if not line:
-                prev_is_name_attr = False
-                continue
+        all_profiles = [n for n in names.values() if n]
+        restrictions_profiles = [
+            n for n in all_profiles
+            if any(
+                term in n.lower()
+                for term in ["restrict", "parental", "managed", "content filter"]
+            )
+        ]
 
-            if line.lower().startswith("attribute: name"):
-                prev_is_name_attr = True
-                continue
-
-            if prev_is_name_attr and line.lower().startswith("value:"):
-                parts = line.split(":", 1)
-                if len(parts) > 1:
-                    profile_name = parts[1].strip()
-                    if profile_name and profile_name not in all_profiles:
-                        all_profiles.append(profile_name)
-                        if any(
-                            term in profile_name.lower()
-                            for term in ["restrict", "parental", "managed", "content filter"]
-                        ):
-                            restrictions_profiles.append(profile_name)
-
-            prev_is_name_attr = False
+        # Cross-check against the count macOS itself prints, so an unfamiliar layout
+        # is reported rather than read as "none".
+        stated = re.search(
+            r"There are (\d+) configuration profiles? installed", result.stdout
+        )
+        stated_count = int(stated.group(1)) if stated else None
+        unparsed = bool(stated_count and stated_count > len(all_profiles))
 
         return {
             "read": True,
@@ -382,6 +389,8 @@ class Module(ModuleBase):
             "profile_count": len(all_profiles),
             "all_profiles": all_profiles,
             "restrictions_profiles": restrictions_profiles,
+            "unparsed": unparsed,
+            "stated_count": stated_count,
         }
 
     def _couldnt_check_finding(self, missing: list[str]) -> Finding:
