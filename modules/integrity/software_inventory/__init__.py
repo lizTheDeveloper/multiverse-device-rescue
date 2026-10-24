@@ -226,11 +226,12 @@ class Module(ModuleBase):
                 except Exception:  # unreadable or malformed plist (expat errors aren't ValueError)
                     # Not a normal Mac app bundle (or unreadable): still counted by name.
                     info = info or {}
+                newest = _newest_bundle_date(entry.path, info, mtime)
                 apps.append({
                     "_name": info.get("CFBundleDisplayName") or info.get("CFBundleName") or entry.name[:-4],
                     "version": info.get("CFBundleShortVersionString") or "",
                     "lastModified": (
-                        datetime.fromtimestamp(mtime, timezone.utc).isoformat() if mtime else None
+                        datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None
                     ),
                     "path": entry.path,
                 })
@@ -256,3 +257,22 @@ def _parse_date(date_str) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.astimezone()
+
+
+_EARLIEST_PLAUSIBLE = 978307200  # 2001-01-01; reproducible builds stamp files 1980/1970
+
+
+def _newest_bundle_date(app_path: str, info: dict, plist_mtime):
+    """Newest believable date among Info.plist, the bundle folder and its program."""
+    candidates = [plist_mtime]
+    exe = info.get("CFBundleExecutable")
+    paths = [app_path]
+    if exe:
+        paths.append(os.path.join(app_path, "Contents", "MacOS", str(exe)))
+    for path in paths:
+        try:
+            candidates.append(os.stat(path).st_mtime)
+        except OSError:
+            pass
+    good = [c for c in candidates if c and c >= _EARLIEST_PLAUSIBLE]
+    return max(good) if good else None  # None = unknown: no "not updated" claim

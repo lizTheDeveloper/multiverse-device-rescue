@@ -316,3 +316,34 @@ def test_malformed_info_plist_does_not_break_the_check(tmp_path):
     assert result.supported
     summary = next(f for f in result.findings if f.data.get("check") == "software_summary")
     assert summary.data["total_apps"] == 1
+
+
+def test_self_updating_app_with_1980_plist_date_is_not_called_old(tmp_path):
+    """Real Dropbox: Info.plist dated 1980, bundle and program updated days ago."""
+    import os, plistlib
+    app = tmp_path / "Dropbox.app" / "Contents"
+    (app / "MacOS").mkdir(parents=True)
+    plist = app / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleName": "Dropbox", "CFBundleExecutable": "Dropbox"}))
+    os.utime(plist, (315619200, 315619200))  # 1980-01-01
+    (app / "MacOS" / "Dropbox").write_bytes(b"")  # now
+    mod = _get_module()
+    mod.application_dirs = [str(tmp_path)]
+    with patch("subprocess.run", side_effect=_profiler_run([])):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") in ("old_1year_apps", "old_2year_apps") for f in result.findings)
+
+
+def test_only_1980_dates_means_unknown_not_old(tmp_path):
+    import os, plistlib
+    app = tmp_path / "Old.app" / "Contents"
+    app.mkdir(parents=True)
+    plist = app / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleName": "Old"}))
+    for path in (plist, tmp_path / "Old.app"):
+        os.utime(path, (315619200, 315619200))
+    mod = _get_module()
+    mod.application_dirs = [str(tmp_path)]
+    with patch("subprocess.run", side_effect=_profiler_run([])):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") in ("old_1year_apps", "old_2year_apps") for f in result.findings)

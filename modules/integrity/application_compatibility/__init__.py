@@ -344,12 +344,13 @@ class Module(ModuleBase):
                     kind = self._kind_of_program(
                         os.path.join(entry.path, "Contents", "MacOS", str(executable))
                     )
+                newest = _newest_bundle_date(entry.path, info, mtime)
                 apps.append({
                     "name": info.get("CFBundleDisplayName") or info.get("CFBundleName") or entry.name[:-4],
                     "kind": kind,
                     "version": info.get("CFBundleShortVersionString") or "",
                     "last_modified": (
-                        datetime.fromtimestamp(mtime, timezone.utc).isoformat() if mtime else None
+                        datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None
                     ),
                     "path": entry.path,
                 })
@@ -414,3 +415,22 @@ def _parse_date(value) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.astimezone()
+
+
+_EARLIEST_PLAUSIBLE = 978307200  # 2001-01-01; reproducible builds stamp files 1980/1970
+
+
+def _newest_bundle_date(app_path: str, info: dict, plist_mtime):
+    """Newest believable date among Info.plist, the bundle folder and its program."""
+    candidates = [plist_mtime]
+    exe = info.get("CFBundleExecutable")
+    paths = [app_path]
+    if exe:
+        paths.append(os.path.join(app_path, "Contents", "MacOS", str(exe)))
+    for path in paths:
+        try:
+            candidates.append(os.stat(path).st_mtime)
+        except OSError:
+            pass
+    good = [c for c in candidates if c and c >= _EARLIEST_PLAUSIBLE]
+    return max(good) if good else None  # None = unknown: no "not updated" claim
