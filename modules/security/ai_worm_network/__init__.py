@@ -151,6 +151,8 @@ class Module(ModuleBase):
                             "This usually happens when an app updates itself while it is "
                             "open; restarting it clears this. If you don't recognise "
                             f"{name}, treat it as suspicious.\n\n"
+                            "What to do: Quit and reopen the app. If you don't recognise "
+                            f"{name}, follow the steps below before removing anything.\n\n"
                             "If you think someone close to you may have put monitoring "
                             "software on this computer, removing it can alert them. Talk to "
                             "an advocate first (US National Domestic Violence Hotline: "

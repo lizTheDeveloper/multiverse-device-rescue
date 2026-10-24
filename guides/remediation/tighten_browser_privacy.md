@@ -8,7 +8,6 @@ remediates:
   - security.browser_privacy_check.cookies_always_allow
   - security.browser_privacy_check.autofilll_passwords_enabled
   - security.browser_privacy_check.installed_browsers
-  - security.browser_privacy_check.saved_passwords
   - security.browser_privacy_check.privacy_summary
 steps_for:
   security.browser_privacy_check.do_not_track_disabled: [2]
@@ -16,7 +15,6 @@ steps_for:
   security.browser_privacy_check.cookies_always_allow: [3]
   security.browser_privacy_check.autofilll_passwords_enabled: [4]
   security.browser_privacy_check.installed_browsers: [5]
-  security.browser_privacy_check.saved_passwords: [5]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4]
 ---
@@ -24,7 +22,7 @@ human_only_steps: [1, 2, 3, 4]
 This walkthrough covers everything the `browser_privacy_check` module
 can flag: Safari's Do Not Track, fraud-warning, and cookie-blocking
 settings, whether password autofill is enabled, and inventory findings
-about installed browsers and saved passwords. All changes are made
+about other browsers on this Mac. All changes are made
 through Safari's own Settings UI — nothing here is auto-applied, since
 some of these (like cookie policy) can affect site functionality you
 rely on.
@@ -75,9 +73,9 @@ your login password is itself weak.
 2. If you still want to disable it: Safari > Settings > Passwords and
    toggle off "AutoFill passwords and passkeys."
 
-## Step 5: Review installed browsers and saved passwords
+## Step 5: Review other browsers
 
-`installed_browsers` and `saved_passwords` are informational.
+`installed_browsers` is informational.
 
 1. Confirm every listed browser is one you actually use. An unfamiliar
    browser you don't remember installing is worth investigating — check
