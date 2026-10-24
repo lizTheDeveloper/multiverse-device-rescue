@@ -355,3 +355,24 @@ def test_vendor_prefixed_app_is_listed_as_unverified_info_not_dropped():
     }
     assert "not verified" in im[0].description.lower()
     assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+
+
+def test_known_keylogger_holding_only_accessibility_is_critical():
+    mod = _get_module()
+    fake_run = _make_run_result(input_monitoring_apps=["com.apple.Terminal"],
+                                accessibility_apps=["com.spyrix.agent", "us.zoom.xos"])
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    crit = [f for f in result.findings if f.data.get("check") == "known_keyloggers"]
+    assert len(crit) == 1 and crit[0].severity == Severity.CRITICAL
+    assert crit[0].data["apps"] == ["com.spyrix.agent"]
+    assert "Accessibility" in crit[0].description
+
+
+def test_merged_familiar_names_note_keeps_its_advice():
+    mod = _get_module()
+    fake_run = _make_run_result(input_monitoring_apps=["com.logitech.evil"])
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    im = next(f for f in result.findings if f.data.get("check") == "input_monitoring_access")
+    assert "turn its access off" in im.description

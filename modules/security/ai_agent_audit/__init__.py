@@ -340,15 +340,33 @@ def _safe_name(token: Any) -> str | None:
 # HackMyAgent reports one secret per file. These files often hold several, so the
 # files it already named are read again here, and every secret-named setting is
 # listed by NAME. A value is never stored, printed, or put in an error message.
-_SECRET_KEY_RE = re.compile(
-    r"(api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key|access[_-]?key|bearer|auth)",
-    re.IGNORECASE,
-)
-# Names that hold how to get a key, a limit, or a switch, not a key itself.
-_NOT_A_KEY_RE = re.compile(
-    r"(helper|path|file|command|cmd|url|endpoint|max|limit|count|enabled|type|mode|expires)",
-    re.IGNORECASE,
-)
+_SECRET_WORDS = {"key", "token", "secret", "password", "passwd", "credential", "credentials", "bearer"}
+# A name ending in one of these words holds how to get a key, a limit or a date, not a key.
+_NOT_A_KEY_LAST_WORDS = {
+    "path", "file", "url", "endpoint", "helper", "command", "cmd", "max", "limit", "count",
+    "enabled", "type", "mode", "expires", "expiry", "date", "time", "at", "id", "name", "uri",
+}
+_HEADER_NAMES = {"authorization", "proxyauthorization", "xapikey", "xauthtoken"}
+
+
+def _name_words(name: str) -> list[str]:
+    """'CF_ACCOUNT_API_TOKEN' -> cf account api token; 'lastTokenRefreshDate' -> last token refresh date."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+|\s+", spaced) if w]
+
+
+def _is_secret_name(name: str) -> bool:
+    words = _name_words(name)
+    if not words:
+        return False
+    if "".join(words) in _HEADER_NAMES:
+        return True
+    if words[-1] in _NOT_A_KEY_LAST_WORDS:
+        return False
+    return any(w in _SECRET_WORDS for w in words)
+
+
 _KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
 _MAX_CONFIG_BYTES = 2_000_000
 
@@ -388,8 +406,7 @@ def secret_names_in_json(text: str) -> tuple[list[str], int]:
                 if isinstance(value, (dict, list)):
                     stack.append((value, depth + 1))
                     continue
-                if (isinstance(key, str) and _SECRET_KEY_RE.search(key)
-                        and not _NOT_A_KEY_RE.search(key) and _looks_like_a_set_value(value)):
+                if isinstance(key, str) and _is_secret_name(key) and _looks_like_a_set_value(value):
                     if _KEY_NAME_RE.match(key) and not key.startswith(_SECRET_PREFIXES):
                         if key not in names:
                             names.append(key)
@@ -1397,7 +1414,7 @@ class Module(ModuleBase):
                    else f"A secret key is saved in {owner} settings file"),
             description=(
                 f"{owner} settings file ({where}) holds {what}"
-                f"{named}. We didn't read the key values. A key saved in a plain "
+                f"{named}. We didn't copy or show the key values. A key saved in a plain "
                 "settings file can be read by any program running as you, and it "
                 "travels with the file when that folder is backed up, synced or "
                 "shared. This is common and isn't a sign that anyone has used it.\n\n"

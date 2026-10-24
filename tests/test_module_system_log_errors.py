@@ -110,3 +110,11 @@ def test_fix_is_informational():
         check = mod.check(_make_profile())
     fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded and fix.actions
+
+
+def test_unrecognised_log_format_is_not_no_errors():
+    mod = _get_module()
+    out = "Timestamp               Ty Process[PID:TID]\n2026-10-23T16:39:02Z ERR something new here\nanother line\n"
+    with patch.object(mod, "_get_recent_errors", return_value=out):
+        result = mod.check(_make_profile())
+    assert result.supported is False and not result.findings

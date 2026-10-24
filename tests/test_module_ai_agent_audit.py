@@ -1499,3 +1499,21 @@ def test_secret_names_function_never_returns_values():
         {"a": {"MY_TOKEN": FAKE_VALUE, "ghp_abcdefghijklmnop_TOKEN": FAKE_VALUE}}))
     assert names == ["MY_TOKEN"] and unnamed == 1
     assert code.secret_names_in_json("not json") == ([], 0)
+
+
+@pytest.mark.parametrize("name", [
+    "CF_ACCOUNT_API_TOKEN", "TYPESENSE_API_KEY", "FILESTACK_API_KEY", "PROFILE_TOKEN",
+    "URLBOX_API_KEY", "MODEL_API_KEY", "PIXELLAB_API_KEY", "apiKey", "clientSecret", "Authorization",
+])
+def test_real_secret_names_are_caught_by_whole_words(name):
+    code = _code_module()
+    assert code.secret_names_in_json(json.dumps({name: FAKE_VALUE}))[0] == [name]
+
+
+@pytest.mark.parametrize("name", [
+    "author", "tokenizer", "lastTokenRefreshDate", "OAUTH_CLIENT_ID", "claudeCodeFirstTokenDate",
+    "apiKeyHelper", "maxTokens", "TOKEN_FILE",
+])
+def test_non_secret_names_are_not_flagged(name):
+    code = _code_module()
+    assert code.secret_names_in_json(json.dumps({name: FAKE_VALUE})) == ([], 0)

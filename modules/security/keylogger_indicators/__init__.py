@@ -109,7 +109,9 @@ class Module(ModuleBase):
                 familiar = (
                     f" Of these, {', '.join(sorted(claimed_known_for_info))} use the name of "
                     "a familiar company or app; this tool has not verified who actually "
-                    "made them, because an app can pick any name."
+                    "made them, because an app can pick any name. If you don't remember "
+                    "installing one, turn its access off in System Settings > Privacy & "
+                    "Security > Input Monitoring."
                 )
             findings.append(
                 Finding(
@@ -153,11 +155,13 @@ class Module(ModuleBase):
 
         # Check 2: Flag known keyloggers as CRITICAL
         known_keyloggers_found = []
-        for app in input_monitoring_apps:
+        for app in list(input_monitoring_apps) + [a for a in accessibility_apps if a not in input_monitoring_apps]:
             for keylogger in self.KNOWN_KEYLOGGERS:
                 if keylogger.lower() in app.lower():
                     known_keyloggers_found.append(app)
                     break
+        via_accessibility = [a for a in known_keyloggers_found if a in accessibility_apps]
+        via_input = [a for a in known_keyloggers_found if a in input_monitoring_apps]
 
         if known_keyloggers_found:
             findings.append(
@@ -165,7 +169,7 @@ class Module(ModuleBase):
                     title=f"Known keylogger app found: {', '.join(known_keyloggers_found)}",
                     description=(
                         f"We found {len(known_keyloggers_found)} app(s) with keyboard "
-                        f"access that match known spyware: {', '.join(known_keyloggers_found)}. "
+                        f"access (Input Monitoring or Accessibility) that match known spyware: {', '.join(known_keyloggers_found)}. "
                         "These apps can secretly record everything you type, including "
                         "passwords and private messages. This is a serious sign that "
                         "someone may be spying on you.\n\n"
@@ -174,9 +178,12 @@ class Module(ModuleBase):
                         "first (US National Domestic Violence Hotline: 1-800-799-7233, "
                         "or text START to 88788).\n\n"
                         "What to do: If you are safe to proceed, go to System Settings "
-                        "> Privacy & Security > Input Monitoring and turn off access "
-                        "for these apps. Then, move the app folders to a safe location "
-                        "to keep as evidence."
+                        "> Privacy & Security > "
+                        + " and > ".join(
+                            n for n, used in (("Input Monitoring", via_input), ("Accessibility", via_accessibility)) if used
+                        )
+                        + " and turn off access for these apps. Then, move the app folders "
+                        "to a safe location to keep as evidence."
                     ),
                     severity=Severity.CRITICAL,
                     category=self.category,

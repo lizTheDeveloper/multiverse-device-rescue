@@ -47,11 +47,28 @@ class Module(ModuleBase):
         # Count only record lines; continuation lines of multi-line messages and the
         # header row are not separate errors.
         sources: Counter = Counter()
+        other_lines = 0
         for line in log_output.split("\n"):
+            if not line.strip() or line.startswith("Timestamp"):
+                continue
             m = RECORD.match(line)
             if m:
                 sources[m.group("process")] += 1
+            else:
+                other_lines += 1
         error_count = sum(sources.values())
+
+        if error_count == 0 and other_lines:
+            # Output we can't read must not read as "no errors".
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Your Mac's system log came back in a format Reclaim City couldn't "
+                    "read, so it was not checked."
+                ),
+            )
 
         if error_count == 0:
             return CheckResult(
