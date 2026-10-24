@@ -370,6 +370,7 @@ class Module(ModuleBase):
                 + "After that date it keeps working but no longer gets security fixes, "
                 "so it will show zero pending updates while quietly accumulating "
                 "unpatched holes.\n\n"
+                "What to do: Plan an upgrade to a supported release (back up first). "
                 f"Support dates: {support_url}"
             ),
             severity=Severity.WARNING if ended else Severity.INFO,
