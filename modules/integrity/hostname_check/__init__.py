@@ -33,8 +33,12 @@ class Module(ModuleBase):
             local_hostname = self._get_scutil_value("LocalHostName")
             hostname = self._get_scutil_value("HostName")
         except (OSError, subprocess.SubprocessError):
-            # scutil not available or other error
-            return CheckResult(module_name=self.name, findings=findings)
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason="Couldn't read this Mac's names (scutil failed or timed out).",
+            )
 
         if not computer_name and not local_hostname and not hostname:
             return CheckResult(
@@ -141,7 +145,12 @@ class Module(ModuleBase):
             # Spaces are reported by the check above (and are normal in the
             # ComputerName, e.g. Apple's default "MacBook Pro"); counting them
             # again here said "unusual symbols" about a plain space.
-            if name and not re.match(r"^[a-zA-Z0-9\-]*$", name):
+            # A HostName is normally a DNS name (mac.example.com, set by IT or by hand),
+            # so dots between plain labels are fine there; LocalHostName allows none.
+            pattern = (
+                r"^[a-zA-Z0-9\-]+(\.[a-zA-Z0-9\-]+)*$" if label == "HostName" else r"^[a-zA-Z0-9\-]*$"
+            )
+            if name and not re.match(pattern, name):
                 findings.append(
                     Finding(
                         title="Your computer's name has unusual symbols",
@@ -149,9 +158,16 @@ class Module(ModuleBase):
                             f"The {label} '{name}' uses symbols that can cause connection "
                             "problems. Computer names should only use letters, numbers, "
                             "and hyphens.\n\n"
-                            "What to do: Open System Settings > General "
-                            "> About > Computer Name and change the name to use only "
-                            "standard characters."
+                            + (
+                                "What to do: This is the name your network sees, often set "
+                                "by an IT department; ask them before changing it, or on "
+                                "your own Mac use System Settings > General > Sharing > "
+                                "Local hostname."
+                                if label == "HostName"
+                                else "What to do: Open System Settings > General > Sharing "
+                                "and change the Local hostname to use only letters, "
+                                "numbers and hyphens."
+                            )
                         ),
                         severity=Severity.WARNING,
                         category=self.category,
@@ -254,6 +270,8 @@ class Module(ModuleBase):
                 ["scutil", "--get", key],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return result.stdout.strip()

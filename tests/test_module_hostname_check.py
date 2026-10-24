@@ -186,3 +186,33 @@ def test_real_symbol_still_reported():
     with patch("subprocess.run", side_effect=_fake_run("Liz's MacBook", "Lizs-MacBook", "liz@host")):
         result = mod.check(_make_profile())
     assert any(f.data.get("check") == "special_characters" for f in result.findings)
+
+
+def test_dotted_hostname_is_not_unusual_symbols():
+    # A DNS-style HostName (set by IT/MDM) is normal.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("MacBook Pro", "MacBook-Pro", "mac.example.com")):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "special_characters" for f in result.findings)
+
+
+def test_bad_label_in_dotted_hostname_still_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("MyMac", "mymac", "my_mac.example.com")):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "special_characters" for f in result.findings)
+
+
+def test_scutil_is_bounded_and_failure_is_not_clean():
+    import subprocess
+    mod = _get_module()
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw)
+        raise subprocess.TimeoutExpired(cmd, 10)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert seen.get("timeout") and seen.get("stdin") == subprocess.DEVNULL
+    assert result.supported is False
