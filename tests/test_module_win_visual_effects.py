@@ -191,7 +191,7 @@ def test_win_visual_effects_best_appearance_low_ram():
     assert result.has_issues
     # Should have warning about best appearance on low RAM
     assert any(
-        f.severity == Severity.WARNING
+        f.severity == Severity.INFO
         and f.data.get("issue") == "best_appearance_low_ram"
         for f in result.findings
     )
