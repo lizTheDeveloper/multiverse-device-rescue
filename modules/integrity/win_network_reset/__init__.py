@@ -1,3 +1,4 @@
+import re
 import subprocess
 from typing import Optional
 
@@ -149,23 +150,25 @@ class Module(ModuleBase):
                 return None
 
             output = result.stdout
-            # Count provider entries in the output
-            provider_count = output.count("Item : ")
+            # Each entry is a block that starts with "Winsock Catalog Provider Entry"
+            provider_count = output.count("Winsock Catalog Provider Entry")
+            if provider_count == 0:
+                return None  # not in a format we understand: nothing to report
 
-            # More than 30 providers suggests LSP contamination
-            if provider_count > 30:
+            # A very long catalog can mean software left parts behind
+            if provider_count > 50:
                 return Finding(
-                    title=f"Your network settings have {provider_count} extra components",
+                    title=f"Your network settings list is long ({provider_count} components)",
                     description=(
-                        "Your computer's network system usually has about 30 components. "
-                        f"Yours has {provider_count}. This often happens when old software "
+                        "Most computers have fewer than 50 components in their network "
+                        f"settings list. Yours has {provider_count}. This can happen when old software "
                         "(old VPNs, antivirus or other networking tools) leaves behind extra parts that slow down your "
                         "internet.\n\n"
                         "What to do: This usually fixes itself with a system reset. If "
                         "your internet is acting up, use Settings > Network & internet > "
                         "Advanced network settings > Network reset."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check_type": "winsock_catalog",
@@ -174,10 +177,10 @@ class Module(ModuleBase):
                 )
 
             return Finding(
-                title=f"Network components: {provider_count} found (normal)",
+                title=f"Network components: {provider_count} found",
                 description=(
-                    f"The Winsock catalog contains {provider_count} providers. "
-                    "This is a normal count for a healthy network stack."
+                    f"The Winsock catalog contains {provider_count} providers, which is "
+                    "within the usual range."
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -264,11 +267,11 @@ class Module(ModuleBase):
                 return None
 
             output = result.stdout
-            # Count protocol entries (each entry is typically named Entry_NNN)
-            entry_count = output.count("Entry_")
+            # `reg query` lists each entry as a subkey: ...\Catalog_Entries\000000000012
+            entry_count = len(re.findall(r"\\0{4,}\d+\s*$", output, flags=re.MULTILINE))
 
-            # Large number of entries may indicate LSP remnants
-            if entry_count > 20:
+            # A very large number of entries may indicate LSP remnants
+            if entry_count > 50:
                 return Finding(
                     title=f"Found {entry_count} leftover network rules",
                     description=(
@@ -280,7 +283,7 @@ class Module(ModuleBase):
                         "this. If you have connection issues, use Settings > Network & "
                         "internet > Advanced network settings > Network reset."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check_type": "lsp_entries",
