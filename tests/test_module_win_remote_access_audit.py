@@ -326,3 +326,25 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_remote_access_audit.") for c in declared)
+
+
+def test_chrome_remote_desktop_real_process_names_are_matched():
+    """Regression: the old names (remoting_locating_chromoting...) are not real processes."""
+    mod = _get_module()
+    for proc in ("remoting_host.exe", "remote_assistance_host.exe"):
+        def run(cmd, **kw):
+            from unittest.mock import MagicMock
+            r = MagicMock(); r.returncode = 1; r.stderr = ""
+            r.stdout = f"Image Name  PID\n{proc}   1234 Services\n" if cmd[0] == "tasklist" else ""
+            return r
+        with patch("subprocess.run", side_effect=run):
+            result = mod.check(_make_profile())
+        assert any(f.data.get("check") == "chrome_remote_desktop" for f in result.findings), proc
+
+
+def test_clean_message_says_which_tools_are_not_covered():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result()):
+        result = mod.check(_make_profile())
+    clean = [f for f in result.findings if f.data.get("check") == "no_tools_found"][0]
+    assert "ScreenConnect" in clean.description and "not looked for" in clean.description

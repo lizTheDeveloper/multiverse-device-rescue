@@ -240,7 +240,8 @@ class Module(ModuleBase):
                     title="No remote access tools found",
                     description=(
                         "No common remote access tools (TeamViewer, AnyDesk, VNC, LogMeIn, "
-                        "Chrome Remote Desktop) were found on this system."
+                        "Chrome Remote Desktop) were found on this system. Other tools, such as "
+                        "ScreenConnect, RustDesk or Quick Assist, are not looked for."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -488,8 +489,13 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
             )
-            if "remoting_locating_chromoting" in result.stdout.lower() or \
-               "chrome_remote_desktop" in result.stdout.lower():
+            # Real Chrome Remote Desktop host processes: remoting_host.exe,
+            # remote_assistance_host.exe, remoting_desktop.exe
+            out = result.stdout.lower()
+            if any(name in out for name in (
+                "remoting_host", "remote_assistance_host", "remoting_desktop",
+                "chrome_remote_desktop",
+            )):
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
