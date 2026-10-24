@@ -149,7 +149,8 @@ def test_accessibility_permissions_few_known_apps():
 
 def test_accessibility_permissions_with_suspicious_apps():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_with_suspicious_apps()):
+    with patch("subprocess.run", side_effect=_fake_run_with_suspicious_apps()), \
+         patch.object(type(mod), "_exists_anywhere", lambda self, b: True):
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have WARNING about suspicious apps
@@ -228,6 +229,7 @@ def test_installed_signed_mainstream_apps_are_not_flagged_as_unrecognised():
     }
     with patch("subprocess.run", side_effect=_fake_two_dbs(user)), \
          patch.object(type(mod), "_installed_apps", lambda self: installed), \
+         patch.object(type(mod), "_exists_anywhere", lambda self, b: True), \
          patch.object(type(mod), "_is_developer_signed", lambda self, p: True):
         result = mod.check(_make_profile())
     sus = [f for f in result.findings if f.data.get("check") == "suspicious_accessibility"]
@@ -253,3 +255,17 @@ def test_one_unreadable_database_is_said_not_ignored():
         result = mod.check(_make_profile())
     cc = [f for f in result.findings if f.data.get("check") == "couldnt_check"]
     assert len(cc) == 1 and cc[0].severity == Severity.INFO
+
+
+def test_leftover_permission_for_uninstalled_app_is_info_without_hotline():
+    # Real: com.parallels.desktop.console has a TCC row but no bundle anywhere
+    # (mdfind finds nothing).
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_two_dbs("com.parallels.desktop.console\n")), \
+         patch.object(type(mod), "_installed_apps", lambda self: {}), \
+         patch.object(type(mod), "_exists_anywhere", lambda self, b: False):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.data.get("check") == "suspicious_accessibility"]
+    lo = [f for f in result.findings if f.data.get("check") == "leftover_accessibility"]
+    assert len(lo) == 1 and lo[0].severity == Severity.INFO
+    assert "800-799-7233" not in lo[0].description

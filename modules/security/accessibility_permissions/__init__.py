@@ -111,11 +111,14 @@ class Module(ModuleBase):
         well_known = []
         suspicious = []
         installed_signed = []
+        leftover = []
         for app in sorted(all_apps):
             if app in self.WELL_KNOWN_APPS or app.startswith("com.apple."):
                 well_known.append(app)
             elif app in installed and self._is_developer_signed(installed[app]):
                 installed_signed.append(app)
+            elif app not in installed and not self._exists_anywhere(app):
+                leftover.append(app)
             else:
                 suspicious.append(app)
 
@@ -167,6 +170,26 @@ class Module(ModuleBase):
                     category=self.category,
                     code="security.accessibility_permissions.suspicious_accessibility",
                     data={"check": "suspicious_accessibility", "apps": suspicious},
+                )
+            )
+
+        if leftover:
+            findings.append(
+                Finding(
+                    title=f"Leftover Accessibility permissions for apps no longer installed ({len(leftover)})",
+                    description=(
+                        "These entries have Accessibility permission but no app with "
+                        "that ID was found anywhere on this Mac: "
+                        + ", ".join(leftover)
+                        + ". They are usually left behind by apps that were removed or "
+                        "renamed, and can't do anything without a program. You can "
+                        "remove them in System Settings > Privacy & Security > "
+                        "Accessibility."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.accessibility_permissions.accessibility_access",
+                    data={"check": "leftover_accessibility", "apps": leftover},
                 )
             )
 
@@ -319,6 +342,22 @@ class Module(ModuleBase):
                 if bid and bid not in found:
                     found[bid] = str(app)
         return found
+
+    def _exists_anywhere(self, bundle_id: str) -> bool:
+        """Does Spotlight know of any app bundle with this ID? Unknown -> True
+        (keep the cautious answer if we can't tell)."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", bundle_id):
+            return True
+        try:
+            r = subprocess.run(
+                ["mdfind", f"kMDItemCFBundleIdentifier == '{bundle_id}'"],
+                capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if r.returncode != 0:
+            return True
+        return bool(r.stdout.strip())
 
     def _is_developer_signed(self, app_path: str) -> bool:
         """True if the app's signature verifies and names a developer team."""
