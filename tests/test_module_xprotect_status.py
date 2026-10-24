@@ -41,6 +41,24 @@ def _format_date(days_ago=0):
     return date.strftime("%Y-%m-%d")
 
 
+def _history(xprotect_days_ago=None, mrt_days_ago=None):
+    """Real `system_profiler SPInstallHistoryDataType` block format (dates are MM/DD/YY, H:MM AM)."""
+    def block(name, version, days):
+        d = datetime.now() - timedelta(days=days)
+        return (
+            f"    {name}:\n\n      Version: {version}\n      Source: Apple\n"
+            f"      Install Date: {d.month}/{d.day}/{d.strftime('%y')}, 7:28 PM\n\n"
+        )
+    out = "Installations:\n\n    macOS 14.1:\n\n      Version: 14.1\n      Source: Apple\n      Install Date: 11/19/23, 5:53 AM\n\n"
+    if xprotect_days_ago is not None:
+        out += block("XProtectPlistConfigData", 5300, xprotect_days_ago + 30)  # an older one first
+        out += block("XProtectPlistConfigData", 5368, xprotect_days_ago)
+        out += block("XProtectPayloads", 170, xprotect_days_ago)
+    if mrt_days_ago is not None:
+        out += block("MRTConfigData", "1.93", mrt_days_ago)
+    return out
+
+
 def _fake_run_gatekeeper_enabled_healthy_xp():
     """Gatekeeper enabled, XProtect healthy, MRT present"""
     def fake_run(cmd, **kwargs):
@@ -55,7 +73,7 @@ def _fake_run_gatekeeper_enabled_healthy_xp():
             return _make_subprocess_result(stdout="4001\n")
         elif "system_profiler" in cmd_str:
             return _make_subprocess_result(
-                stdout=f"XProtect: 4001 {_format_date(5)}\nMRT: 1.2 {_format_date(3)}\n"
+                stdout=_history(5, 3)
             )
         return _make_subprocess_result()
     return fake_run
@@ -107,7 +125,7 @@ def _fake_run_xprotect_old():
             return _make_subprocess_result(stdout="4001\n")
         elif "system_profiler" in cmd_str:
             return _make_subprocess_result(
-                stdout=f"XProtect: 4001 {_format_date(35)}\n"
+                stdout=_history(35)
             )
         return _make_subprocess_result()
     return fake_run
@@ -127,7 +145,7 @@ def _fake_run_mrt_outdated():
             return _make_subprocess_result(stdout="4001\n")
         elif "system_profiler" in cmd_str:
             return _make_subprocess_result(
-                stdout=f"XProtect: 4001 {_format_date(5)}\nMRT: 1.2 {_format_date(40)}\n"
+                stdout=_history(5, 400)
             )
         return _make_subprocess_result()
     return fake_run
@@ -209,16 +227,15 @@ def test_xprotect_definitions_old():
     assert any(f.data.get("check") == "xprotect_old" for f in warning_findings)
 
 
-def test_mrt_outdated():
-    """Warning case: MRT is outdated (>30 days)"""
+def test_mrt_old_is_not_a_warning():
+    """Real Mac: MRTConfigData was last installed months ago because Apple stopped updating MRT."""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_mrt_outdated()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for outdated MRT
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) >= 1
-    assert any(f.data.get("check") == "mrt_outdated" for f in warning_findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.data.get("check") == "mrt_outdated" for f in result.findings)
+    mrt = next(f for f in result.findings if f.data.get("check") == "mrt_version")
+    assert mrt.data["version"] == "1.93"
 
 
 def test_xprotect_missing_bundle():
@@ -255,15 +272,14 @@ def test_fix_xprotect_outdated():
     assert fix.all_succeeded
 
 
-def test_fix_mrt_outdated():
-    """Fix for outdated MRT"""
+def test_fix_mrt_old_needs_no_action():
+    """An old MRT date needs no action"""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_mrt_outdated()):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
-    # Should suggest updating
     assert fix.all_succeeded
-    assert len(fix.actions) >= 1
+    assert len(fix.actions) == 0
 
 
 def test_fix_healthy():
@@ -282,3 +298,47 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.xprotect_status.") for c in declared)
+
+
+def test_real_block_format_is_parsed():
+    """Regression: the old parser wanted 'XProtect ... YYYY-MM-DD' on one line, so the
+    stale-definitions check never ran on real output."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_xprotect_old()):
+        result = mod.check(_make_profile())
+    old = next(f for f in result.findings if f.data.get("check") == "xprotect_old")
+    assert old.data["last_update"] == (datetime.now().date() - timedelta(days=35)).strftime("%Y-%m-%d")
+
+
+def test_unreadable_history_is_couldnt_check_not_fresh():
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        c = " ".join(cmd)
+        if "spctl" in c:
+            return _make_subprocess_result("assessments enabled\n")
+        if "defaults" in c:
+            return _make_subprocess_result("5368\n")
+        return _make_subprocess_result("", "boom", 1)  # system_profiler fails
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "last updated" in cc.description
+
+
+def test_unreadable_xprotect_plist_is_not_called_missing():
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        c = " ".join(cmd)
+        if "spctl" in c:
+            return _make_subprocess_result("assessments enabled\n")
+        if "defaults" in c:
+            return _make_subprocess_result("", "Operation not permitted", 1)
+        return _make_subprocess_result()
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "xprotect_missing" for f in result.findings)
+    assert any(f.data.get("check") == "couldnt_check" for f in result.findings)

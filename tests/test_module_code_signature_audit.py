@@ -301,3 +301,56 @@ def test_capped_scan_warns_against_reading_it_as_all_clear(mod):
 
     action = next(a for a in fix.actions if a.data.get("check") == "coverage_limit")
     assert "everything is signed" in action.description
+
+
+def test_out_of_time_stops_cleanly_and_says_what_was_not_checked(mod):
+    """Regression: 60 apps x up to 15 s per command could never finish inside the module's
+    limit, so the run errored instead of reporting what it had checked."""
+    for i in range(10):
+        _install(mod, f"App{i}")
+    mod.time_budget = 10.0
+    clock = {"t": 0.0}
+    calls = []
+
+    def handler(args, **kw):
+        calls.append(args[0])
+        clock["t"] += 4.0  # each command takes 4 simulated seconds
+        return _Result(ok=True)
+
+    mod_obj = _module_object(mod)
+    with patch.object(mod_obj.time, "monotonic", side_effect=lambda: clock["t"]):
+        result = _run_with(mod, handler)
+
+    inv = _finding(result, "inventory")
+    assert inv.data["out_of_time"] is True
+    assert inv.data["examined"] < 10
+    assert inv.data["coverage_capped"] is True
+    assert "ran out of its time allowance" in inv.description
+    assert result.error is None
+
+
+def test_timed_out_apps_are_not_counted_as_valid(mod):
+    _install(mod, "Slow")
+    _install(mod, "Fine")
+
+    def handler(args, **kw):
+        if args[0] == "codesign" and "Slow" in args[-1]:
+            return _Result(ok=False, timed_out=True)
+        return _Result(ok=True)
+
+    inv = _finding(_run_with(mod, handler), "inventory")
+    assert inv.data["incomplete"] == 1
+    assert "Valid signatures: 1" in inv.description
+
+
+def test_gatekeeper_timeout_is_not_counted_as_passed(mod):
+    _install(mod, "GK")
+
+    def handler(args, **kw):
+        if args[0] == "spctl":
+            return _Result(ok=False, timed_out=True)
+        return _Result(ok=True)
+
+    inv = _finding(_run_with(mod, handler), "inventory")
+    assert inv.data["incomplete"] == 1
+    assert "Valid signatures: 0" in inv.description

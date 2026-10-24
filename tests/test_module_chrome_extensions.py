@@ -27,7 +27,16 @@ def _get_module():
     return next(m for m in modules if m.name == "chrome_extensions")
 
 
-def _create_extension(tmp_path, ext_id, name, permissions=None):
+def _store_record(tmp_path, ext_id, profile="Default", **rec):
+    d = tmp_path / "Library/Application Support/Google/Chrome" / profile
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "Secure Preferences"
+    cur = json.loads(f.read_text()) if f.exists() else {"extensions": {"settings": {}}}
+    cur["extensions"]["settings"][ext_id] = rec or {"location": 1, "from_webstore": True}
+    f.write_text(json.dumps(cur))
+
+
+def _create_extension(tmp_path, ext_id, name, permissions=None, host_permissions=None, profile="Default", extra=None):
     """Helper to create a fake Chrome extension with manifest.json"""
     if permissions is None:
         permissions = []
@@ -38,7 +47,7 @@ def _create_extension(tmp_path, ext_id, name, permissions=None):
         / "Application Support"
         / "Google"
         / "Chrome"
-        / "Default"
+        / profile
         / "Extensions"
     )
     extensions_dir.mkdir(parents=True, exist_ok=True)
@@ -52,6 +61,9 @@ def _create_extension(tmp_path, ext_id, name, permissions=None):
         "version": "1.0",
         "permissions": permissions,
     }
+    if host_permissions is not None:
+        manifest["host_permissions"] = host_permissions
+    manifest.update(extra or {})
 
     manifest_path = version_dir / "manifest.json"
     with open(manifest_path, "w") as f:
@@ -108,7 +120,8 @@ def test_chrome_extensions_broad_permissions(tmp_path):
         tmp_path,
         "extension1",
         "Tracking Extension",
-        permissions=["all_urls", "tabs"],
+        permissions=["webRequestBlocking", "tabs"],
+        host_permissions=["<all_urls>"],
     )
 
     with patch("pathlib.Path.home", return_value=tmp_path):
@@ -154,7 +167,8 @@ def test_chrome_extensions_mixed(tmp_path):
         tmp_path,
         "danger1",
         "Dangerous Ext",
-        permissions=["all_urls", "webRequest"],
+        permissions=["webRequest", "webRequestBlocking"],
+        host_permissions=["<all_urls>"],
     )
 
     with patch("pathlib.Path.home", return_value=tmp_path):
@@ -211,7 +225,8 @@ def test_chrome_extensions_fix_is_informational(tmp_path):
         tmp_path,
         "extension1",
         "Extension with Perms",
-        permissions=["all_urls"],
+        permissions=["debugger"],
+        host_permissions=["<all_urls>"],
     )
 
     with patch("pathlib.Path.home", return_value=tmp_path):
@@ -234,7 +249,8 @@ def test_chrome_extensions_multiple_broad_perms(tmp_path):
         tmp_path,
         "extension1",
         "Super Invasive Ext",
-        permissions=["all_urls", "<all_urls>", "tabs", "webRequest", "activeTab"],
+        permissions=["tabs", "webRequest", "webRequestBlocking", "activeTab"],
+        host_permissions=["<all_urls>"],
     )
 
     with patch("pathlib.Path.home", return_value=tmp_path):
@@ -248,8 +264,8 @@ def test_chrome_extensions_multiple_broad_perms(tmp_path):
     assert len(broad_perm_findings) > 0
     # Verify the broad permissions are listed
     found_perms = broad_perm_findings[0].data.get("permissions", [])
-    assert "all_urls" in found_perms
-    assert "tabs" in found_perms
+    assert "webRequestBlocking" in found_perms
+    assert "activeTab" not in found_perms  # activeTab is narrow, not broad
 
 
 def test_chrome_extensions_info_severity_for_count(tmp_path):
@@ -275,3 +291,141 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.chrome_extensions.") for c in declared)
+
+
+# --- Regressions from a real Mac: 9 Chrome profiles, 43 extensions (manifest v3 shapes) ---
+
+def test_other_profiles_are_read(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "a" * 32, "In Default", permissions=["storage"])
+    _create_extension(tmp_path, "b" * 32, "In Profile 6", permissions=["cookies"],
+                      host_permissions=["<all_urls>"], profile="Profile 6")
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
+    assert inst.data["count"] == 2
+    assert inst.data["all_sites"] == ["In Profile 6"]
+
+
+def test_host_permissions_and_content_scripts_count_as_all_sites(tmp_path):
+    mod = _get_module()
+    # Coinbase Wallet / Grammarly style: v3 host_permissions
+    _create_extension(tmp_path, "c" * 32, "Wallet", permissions=["storage"], host_permissions=["https://*/*"]); _store_record(tmp_path, "c" * 32)
+    # Content-script-only reach
+    _create_extension(tmp_path, "d" * 32, "Scripty", permissions=[],
+                      extra={"content_scripts": [{"matches": ["*://*/*"], "js": ["a.js"]}]}); _store_record(tmp_path, "d" * 32)
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
+    assert set(inst.data["all_sites"]) == {"Wallet", "Scripty"}
+    # all-sites alone is information, not a warning (Grammarly, Honey, password managers)
+    assert not any(f.data["check"] == "broad_permissions" for f in result.findings)
+
+
+def test_active_tab_alone_is_not_broad(tmp_path):
+    """Regression: activeTab was listed as 'broad'."""
+    mod = _get_module()
+    _create_extension(tmp_path, "e" * 32, "Narrow", permissions=["activeTab", "scripting"])
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert not any(f.data["check"] == "broad_permissions" for f in result.findings)
+
+
+def test_ie_tab_style_combo_is_warned(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "f" * 32, "IE Tab", permissions=["webRequestBlocking", "nativeMessaging", "cookies"],
+                      host_permissions=["<all_urls>"], profile="Profile 6")
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    w = [f for f in result.findings if f.data["check"] == "broad_permissions"]
+    assert w and w[0].data["extension"] == "IE Tab"
+
+
+def test_localized_names_are_resolved(tmp_path):
+    mod = _get_module()
+    p = _create_extension(tmp_path, "g" * 32, "__MSG_extName__", permissions=[],
+                          extra={"default_locale": "en"})
+    loc = p.parent / "_locales" / "en"
+    loc.mkdir(parents=True)
+    (loc / "messages.json").write_text(json.dumps({"extName": {"message": "Real Name"}}))
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
+    assert "Real Name" in inst.data["extensions"]
+    assert "__MSG_" not in inst.description
+
+
+def test_unreadable_manifest_is_couldnt_check(tmp_path):
+    mod = _get_module()
+    p = _create_extension(tmp_path, "h" * 32, "Broken", permissions=[])
+    p.write_text("{nope")
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.data["check"] == "couldnt_check"]
+    assert cc
+
+
+def test_bloat_counts_one_profile_not_the_sum(tmp_path):
+    mod = _get_module()
+    for prof in ("Default", "Profile 1", "Profile 2"):
+        for i in range(6):
+            _create_extension(tmp_path, f"{prof[-1]}{i}".ljust(32, "x"), f"E {prof} {i}", permissions=[], profile=prof)
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert not any(f.data["check"] == "extension_bloat" for f in result.findings)
+
+
+def test_switched_off_extension_is_listed_but_not_warned(tmp_path):
+    """Real Chrome records disable_reasons in Secure Preferences (IE Tab: [1, 2])."""
+    mod = _get_module()
+    _create_extension(tmp_path, "i" * 32, "IE Tab", permissions=["webRequestBlocking"],
+                      host_permissions=["<all_urls>"])
+    prefs = tmp_path / "Library/Application Support/Google/Chrome/Default/Secure Preferences"
+    prefs.write_text(json.dumps({"extensions": {"settings": {"i" * 32: {"disable_reasons": [1, 2]}}}}))
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    assert not any(f.data["check"] == "broad_permissions" for f in result.findings)
+    inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
+    assert inst.data["switched_off"] == ["IE Tab"]
+    assert inst.data["count"] == 0
+
+
+def test_store_extension_with_cookies_is_info_and_plain(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "j" * 32, "Honey", permissions=["cookies"],
+                      host_permissions=["<all_urls>"]); _store_record(tmp_path, "j" * 32)
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.INFO
+    assert "read your sign-in cookies" in f.description
+
+
+def test_sideloaded_all_sites_extension_with_cookies_is_warning(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "k" * 32, "Shady", permissions=["cookies"], host_permissions=["<all_urls>"])
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING and f.data["from_web_store"] is False
+
+
+def test_manifest_update_url_is_not_trusted(tmp_path):
+    """The author controls update_url: a store URL there with no Chrome record is not the store."""
+    mod = _get_module()
+    _create_extension(tmp_path, "l" * 32, "Faker", permissions=["cookies"], host_permissions=["<all_urls>"],
+                      extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING
+
+
+def test_other_location_is_not_store(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "m" * 32, "Dev", permissions=["cookies"], host_permissions=["<all_urls>"])
+    _store_record(tmp_path, "m" * 32, location=4, from_webstore=True)
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING

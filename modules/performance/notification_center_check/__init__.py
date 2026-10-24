@@ -1,4 +1,5 @@
 import os
+import plistlib
 import subprocess
 from pathlib import Path
 
@@ -41,6 +42,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "3s"
 
+    emits_codes = ["performance.notification_center_check.couldnt_check"]
+
     # Filesystem locations this module reads, as attributes so a test can point
     # them at a fixture instead of the running user's real home directory.
     # None means "derive from Path.home() at call time".
@@ -67,58 +70,46 @@ class Module(ModuleBase):
 
         # Count apps with notification permissions and check styles
         apps_info = self._get_notification_apps()
+        if apps_info is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read your notification settings",
+                    description=(
+                        "The list of apps in your notification settings could not be "
+                        "read, so it was not checked. That is not the same as having "
+                        "no apps listed."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.notification_center_check.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
         if apps_info:
             apps_count = apps_info.get("app_count", 0)
-            alert_count = apps_info.get("alert_count", 0)
-            has_dnd = apps_info.get("dnd_active", False)
 
             # Check if too many apps have permissions
             if apps_count > APPS_WARNING_THRESHOLD:
                 findings.append(
                     Finding(
                         title=(
-                            f"Many apps are allowed to send you notifications ({apps_count})"
+                            f"Many apps are listed in your notification settings ({apps_count})"
                         ),
                         description=(
-                            f"Your Mac allows {apps_count} different apps to send you "
-                            "pop-up messages. Having this many active notifications can "
-                            "slow down your computer and drain your battery.\n\n"
-                            "What to do: Open System Settings > Notifications. Scroll "
-                            "through the list and turn off notifications for apps you "
-                            "rarely use or don't need to see immediately. You can leave "
+                            f"System Settings > Notifications lists {apps_count} apps. "
+                            "Not all of them are allowed to notify you; the list also "
+                            "includes apps that have never asked. A long list is normal "
+                            "and not a fault, but it is easier to stay focused if you "
+                            "turn off apps you don't need to hear from.\n\n"
+                            "What to do: Open System Settings > Notifications and turn "
+                            "off notifications for apps you rarely use. You can leave "
                             "them on for important ones like Messages or Mail."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "app_count": apps_count,
                             "check": "app_permission_count",
-                        },
-                    )
-                )
-
-            # Check if too many apps use Alerts style
-            if alert_count > ALERT_APPS_WARNING_THRESHOLD:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Many apps use the 'Alerts' style that stays on screen ({alert_count})"
-                        ),
-                        description=(
-                            f"{alert_count} apps are set to show notifications as 'Alerts'. "
-                            "Unlike 'Banners' which disappear after a few seconds, Alerts "
-                            "stay on your screen until you close them. This can be distracting "
-                            "and clutter your view.\n\n"
-                            "What to do: Open System Settings > Notifications. For apps "
-                            "that aren't urgent (like social media or games), change "
-                            "the style from 'Alerts' to 'Banners' so they fade away on "
-                            "their own."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={
-                            "alert_count": alert_count,
-                            "check": "alert_style_count",
                         },
                     )
                 )
@@ -128,16 +119,14 @@ class Module(ModuleBase):
                 Finding(
                     title="Your notification settings",
                     description=(
-                        f"Apps with permissions: {apps_count}\n"
-                        f"Apps using Alerts style: {alert_count}\n"
-                        f"Do Not Disturb active: {'Yes' if has_dnd else 'No'}"
+                        f"Apps listed in Notifications settings: {apps_count}\n"
+                        "Alert style and Do Not Disturb were not checked (this Mac "
+                        "stores them in a form this checkup does not read)."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={
                         "app_count": apps_count,
-                        "alert_count": alert_count,
-                        "dnd_active": has_dnd,
                         "check": "configuration_summary",
                     },
                 )
@@ -178,13 +167,13 @@ class Module(ModuleBase):
                 app_count = finding.data.get("app_count", 0)
                 actions.append(
                     Action(
-                        title="Too many apps have notification permissions",
+                        title="Review the apps in your notification settings",
                         description=(
-                            f"{app_count} apps have notification permissions. This causes constant interruptions.\n"
+                            f"{app_count} apps are listed in your notification settings.\n"
                             f"To resolve:\n"
                             f"  1. Open System Settings > Notifications\n"
-                            f"  2. Sort apps by notification settings\n"
-                            f"  3. Disable 'Allow Notifications' for apps you don't actively monitor\n"
+                            f"  2. Open an app you don't need to hear from\n"
+                            f"  3. Turn off 'Allow Notifications'\n"
                             f"  4. Focus on keeping only essential apps (mail, messages, calendar)"
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -192,23 +181,6 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif check_type == "alert_style_count":
-                alert_count = finding.data.get("alert_count", 0)
-                actions.append(
-                    Action(
-                        title="Too many apps using Alerts notification style",
-                        description=(
-                            f"{alert_count} apps are set to 'Alerts' style, causing constant interruptions.\n"
-                            f"To resolve:\n"
-                            f"  1. Open System Settings > Notifications\n"
-                            f"  2. For each app using 'Alerts', change to 'Banners' for less disruptive notifications\n"
-                            f"  3. Keep 'Alerts' only for time-critical apps (messages, calendar reminders)\n"
-                            f"  4. Disable 'Sound' and 'Badge' for non-essential notifications"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
 
         return FixResult(module_name=self.name, actions=actions)
 
@@ -255,55 +227,35 @@ class Module(ModuleBase):
         return None
 
     def _get_notification_apps(self) -> dict | None:
-        """Get notification app settings from defaults."""
+        """Count the apps in the Notifications list. None if it could not be read.
+
+        Real layout of com.apple.ncprefs: a top-level dict whose "apps" key is a
+        list of dicts, each with "bundle-id", "path", "flags", and sometimes "auth".
+        (`defaults read` prints it as nested text, so parse the plist itself.)
+        """
         try:
-            # Read the notification preferences plist
             prefs_path = self._ncprefs_path()
             if not prefs_path.exists():
                 return None
-
-            # Use defaults to read the plist
             result = subprocess.run(
-                ["defaults", "read", str(prefs_path)],
+                ["defaults", "export", str(prefs_path), "-"],
                 capture_output=True,
-                text=True,
-                timeout=5,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-
-            if result.returncode != 0:
+            if result.returncode != 0 or not isinstance(result.stdout, (bytes, bytearray)):
                 return None
-
-            # Parse the output to count apps and styles
-            output = result.stdout
-            app_count = 0
-            alert_count = 0
-            has_dnd = False
-
-            # Count app entries (rough heuristic: look for app bundle IDs)
-            # Each app typically has an entry like "com.apple.mail = {"
-            lines = output.split("\n")
-            for line in lines:
-                line = line.strip()
-                # Look for bundle ID patterns: lines starting with "com." and containing " = {"
-                if line.startswith("com.") and " = {" in line:
-                    app_count += 1
-                # Check for "alertStyle = 1" which indicates Alerts
-                if "alertStyle = 1" in line:
-                    alert_count += 1
-                # Check for Do Not Disturb
-                if "doNotDisturb" in line and "1" in line.split("=")[-1]:
-                    has_dnd = True
-
-            return {
-                "app_count": max(0, app_count),
-                "alert_count": alert_count,
-                "dnd_active": has_dnd,
+            data = plistlib.loads(bytes(result.stdout))
+            apps = data.get("apps")
+            if not isinstance(apps, list):
+                return None
+            bundle_ids = {
+                a.get("bundle-id") for a in apps if isinstance(a, dict) and a.get("bundle-id")
             }
-
-        except subprocess.TimeoutExpired:
-            return None
+            if not bundle_ids:
+                return None  # a Mac always has some; an empty list means we misread it
+            return {"app_count": len(bundle_ids)}
         except Exception:
-            # Silently ignore errors reading preferences
             return None
 
 

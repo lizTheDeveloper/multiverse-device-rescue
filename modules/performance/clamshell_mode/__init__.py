@@ -31,28 +31,38 @@ class Module(ModuleBase):
         # Check for external display
         external_display_connected = self._has_external_display()
 
+        if not power_settings:
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason="macOS did not return its power settings (pmset), so nothing was checked.",
+            )
+
         if power_settings:
-            powernap = power_settings.get("powernap", 0)
-            proximitywake = power_settings.get("proximitywake", 0)
-            tcpkeepalive = power_settings.get("tcpkeepalive", 0)
-            womp = power_settings.get("womp", 0)
+            # A setting pmset does not list is "not reported", never "disabled".
+            powernap = power_settings.get("powernap")
+            proximitywake = power_settings.get("proximitywake")
+            tcpkeepalive = power_settings.get("tcpkeepalive")
+            womp = power_settings.get("womp")
 
             # WARNING: Power Nap enabled with external display (battery drain in clamshell)
             if powernap == 1 and external_display_connected:
                 findings.append(
                     Finding(
-                        title="Power Nap is on while your Mac is in clamshell mode",
+                        title="Power Nap is on while an external display is connected",
                         description=(
                             "Power Nap lets your Mac do background tasks (like checking "
-                            "email) even when it looks asleep. Because your Mac is connected "
-                            "to an external display, Power Nap is currently active. This "
-                            "can drain your battery faster than expected.\n\n"
+                            "email) even when it looks asleep. An external display is "
+                            "connected and Power Nap is on. If you close the lid and run "
+                            "on battery, this can drain the battery faster than expected. "
+                            "It is a default setting, not a fault.\n\n"
                             "What to do: Open System Settings > Battery > Options and "
                             "turn off Power Nap. Alternatively, if you prefer to keep "
                             "it on for plugged-in use, you can disable it specifically "
                             "for battery power in Terminal: sudo pmset -b powernap 0"
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "setting": "powernap",
@@ -188,36 +198,73 @@ class Module(ModuleBase):
 
         return settings
 
-    def _has_external_display(self) -> bool:
-        """Check if external display is connected via system_profiler SPDisplaysDataType."""
+    def _has_external_display(self) -> bool | None:
+        """True/False from `system_profiler SPDisplaysDataType`; None if it could not be read.
+
+        Real output nests each screen under a "Displays:" heading:
+
+              Displays:
+                Color LCD:
+                  Display Type: Built-in Liquid Retina XDR Display
+                  Connection Type: Internal
+                LG ULTRAGEAR:
+                  Resolution: 2560 x 1440 ...
+                  Online: Yes
+
+        A screen is external when it is not internal / built-in and not offline.
+        """
         try:
             result = subprocess.run(
                 ["system_profiler", "SPDisplaysDataType"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            return False
+        except (subprocess.SubprocessError, FileNotFoundError, OSError):
+            return None
 
-        if result.returncode != 0:
-            return False
+        if result.returncode != 0 or not isinstance(result.stdout, str) or not result.stdout.strip():
+            return None
 
-        # Look for external display indicator
-        # Builtin displays won't have connector info, external displays will
-        output_lines = result.stdout.lower()
+        lines = result.stdout.split("\n")
+        blocks: list[list[str]] = []
+        heading_indent = None
+        entry_indent = None
+        for line in lines:
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            text = line.strip()
+            if text == "Displays:":
+                heading_indent = indent
+                entry_indent = None
+                continue
+            if heading_indent is None:
+                continue
+            if indent <= heading_indent:
+                heading_indent = None  # left the Displays section (next GPU)
+                continue
+            if entry_indent is None:
+                entry_indent = indent
+            if indent == entry_indent and text.endswith(":"):
+                blocks.append([text])
+            elif blocks:
+                blocks[-1].append(text)
 
-        # Check for indicators of external display
-        # External displays typically have "connector:", "plug/unplug", or are not "built-in"
-        if "connector:" in output_lines or "plug/unplug" in output_lines:
-            return True
+        for block in blocks:
+            joined = "\n".join(block).lower()
+            internal = "connection type: internal" in joined or "built-in" in joined
+            offline = "online: no" in joined
+            if not internal and not offline:
+                return True
+        return False
 
-        # If there's more than one display entry or a non-builtin display
-        display_count = output_lines.count("display:")
-        builtin_count = output_lines.count("built-in")
-
-        # If we have displays but fewer builtin displays than total, likely external
-        return display_count > builtin_count if display_count > 0 else False
+    @staticmethod
+    def _state(value) -> str:
+        if value is None:
+            return "not reported by this Mac"
+        return "enabled" if value == 1 else "disabled"
 
     def _format_settings_summary(
         self,
@@ -225,14 +272,15 @@ class Module(ModuleBase):
         womp: int,
         proximitywake: int,
         tcpkeepalive: int,
-        external_display: bool,
+        external_display: bool | None,
     ) -> str:
         """Format a summary of clamshell-relevant power settings."""
         lines = [
-            f"External display connected: {'yes' if external_display else 'no'}",
-            f"Power Nap: {'enabled' if powernap == 1 else 'disabled'}",
-            f"Wake-on-LAN (womp): {'enabled' if womp == 1 else 'disabled'}",
-            f"Proximity wake: {'enabled' if proximitywake == 1 else 'disabled'}",
-            f"TCP keep-alive: {'enabled' if tcpkeepalive == 1 else 'disabled'}",
+            "External display connected: "
+            + ("could not be read" if external_display is None else "yes" if external_display else "no"),
+            f"Power Nap: {self._state(powernap)}",
+            f"Wake-on-LAN (womp): {self._state(womp)}",
+            f"Proximity wake: {self._state(proximitywake)}",
+            f"TCP keep-alive: {self._state(tcpkeepalive)}",
         ]
         return "\n".join(lines)

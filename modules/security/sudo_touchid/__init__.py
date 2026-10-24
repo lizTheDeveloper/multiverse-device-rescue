@@ -1,3 +1,5 @@
+import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -50,7 +52,9 @@ class Module(ModuleBase):
         # Report Touch ID status
         if has_touchid_hardware:
             status = "Touch ID hardware detected"
-            if fingerprint_count > 0:
+            if fingerprint_count is None:
+                status += "; macOS did not say how many fingerprints are enrolled"
+            elif fingerprint_count > 0:
                 status += f" with {fingerprint_count} fingerprint(s) enrolled"
             else:
                 status += " but no fingerprints enrolled"
@@ -143,21 +147,27 @@ class Module(ModuleBase):
             if check == "touchid_status":
                 label = "Touch ID status"
                 description = (
-                    f"Found {finding.data.get('fingerprints', 0)} fingerprint(s) enrolled. "
+                    (
+                        f"Found {finding.data['fingerprints']} fingerprint(s) enrolled. "
+                        if finding.data.get("fingerprints") is not None
+                        else "macOS did not say how many fingerprints are enrolled. "
+                    )
+                    +
                     "Touch ID provides biometric authentication for your Mac."
                 )
             elif check == "no_fingerprints":
                 label = "Enroll fingerprints for Touch ID"
                 description = (
-                    "To enroll fingerprints: System Settings > Face ID & Passcode > "
+                    "To enroll fingerprints: System Settings > Touch ID & Password > "
                     "Add Fingerprint (follow the on-screen prompts to scan your fingerprints)"
                 )
             elif check == "sudo_not_enabled":
                 label = "Enable Touch ID for sudo"
                 description = (
-                    "To enable: Edit /etc/pam.d/sudo and add the line "
-                    "'auth       sufficient     pam_tid.so' after the 'auth       sufficient     pam_smartcard.so' line. "
-                    "This requires root privileges and sudo access."
+                    "To enable (this is only for people who use sudo in Terminal): create "
+                    "the file /etc/pam.d/sudo_local, which survives macOS updates, with the "
+                    "single line 'auth       sufficient     pam_tid.so'. "
+                    "This requires administrator access."
                 )
             elif check == "applepay_enabled":
                 label = "Touch ID for Apple Pay is enabled"
@@ -199,6 +209,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0 and isinstance(result.stdout, str):
                 if "Biometrics functionality: 1" in result.stdout:
@@ -216,26 +227,31 @@ class Module(ModuleBase):
         except (OSError, subprocess.TimeoutExpired):
             return False
 
-    def _get_enrolled_fingerprints(self) -> int:
-        """Get the number of enrolled fingerprints using bioutil -rs."""
+    def _get_enrolled_fingerprints(self) -> int | None:
+        """Number of fingerprints enrolled for the current user, or None if it could not be read.
+
+        `bioutil -c` prints e.g. "User 501:\t1 biometric template(s)".
+        (`bioutil -rs` prints settings, one per line, not fingerprints.)
+        """
         try:
             result = subprocess.run(
-                ["bioutil", "-rs"],
+                ["bioutil", "-c"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
-            # Count non-empty, non-header lines that represent fingerprints
-            if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")
-                # Filter out empty lines and header-like lines
-                fingerprint_lines = [
-                    l for l in lines if l.strip() and not l.startswith("Fingerprints")
-                ]
-                return len(fingerprint_lines)
-            return 0
-        except (OSError, subprocess.TimeoutExpired):
-            return 0
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not isinstance(result.stdout, str):
+            return None
+        rows = re.findall(r"User\s+(\d+):\s*(\d+)\s+biometric template", result.stdout)
+        if not rows:
+            return None
+        for uid, count in rows:
+            if int(uid) == os.getuid():
+                return int(count)
+        return int(rows[0][1]) if len(rows) == 1 else None
 
     def _is_sudo_touchid_enabled(self) -> bool:
         """Check if Touch ID for sudo is enabled by checking /etc/pam.d/sudo."""

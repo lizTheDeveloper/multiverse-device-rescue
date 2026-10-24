@@ -1,6 +1,8 @@
 import json
+import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 from rescue.models import (
     Action,
@@ -34,62 +36,120 @@ class Module(ModuleBase):
         "security.browser_hijack_check.firefox_homepage_suspicious",
         "security.browser_hijack_check.firefox_search_engine_suspicious",
         "security.browser_hijack_check.all_browsers_clean",
+        "security.browser_hijack_check.couldnt_check",
     ]
 
-    # Known legitimate search engines and homepages
-    LEGITIMATE_SEARCH_ENGINES = {
-        "com.google.Chrome.safe_browsing",
-        "com.google.Chrome",
-        "google",
-        "Google",
-        "bing",
-        "Bing",
-        "duckduckgo",
-        "DuckDuckGo",
-        "yahoo",
-        "Yahoo",
-    }
+    # Registrable domains of well-known search engines and start pages. A host
+    # matches only if it IS one of these or a subdomain of one (never a substring,
+    # so "google.evil-search.xyz" does not match).
+    LEGITIMATE_DOMAINS = (
+        "bing.com",
+        "duckduckgo.com",
+        "yahoo.com",
+        "yahoo.co.jp",
+        "apple.com",
+        "ecosia.org",
+        "brave.com",
+        "startpage.com",
+        "qwant.com",
+        "kagi.com",
+        "msn.com",
+        "live.com",
+    )
+    # Google's search/home domains: google.com plus Google's published country
+    # domains (an explicit list, not a pattern). Only the bare domain and www. count;
+    # sites.google.com, docs.google.com etc. host content anyone can publish.
+    GOOGLE_COUNTRY_SUFFIXES = frozenset("ad ae al am as at az ba be bf bg bi bj bs bt by ca cat cd cf cg ch ci cl cm cn co.ao co.bw co.ck co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.uz co.ve co.vi co.za co.zm co.zw com.af com.ag com.ai com.ar com.au com.bd com.bh com.bn com.bo com.br com.bz com.co com.cu com.cy com.do com.ec com.eg com.et com.fj com.gh com.gi com.gt com.hk com.jm com.kh com.kw com.lb com.ly com.mm com.mt com.mx com.my com.na com.ng com.ni com.np com.om com.pa com.pe com.pg com.ph com.pk com.pr com.py com.qa com.sa com.sb com.sg com.sl com.sv com.tj com.tr com.tw com.ua com.uy com.vc com.vn cv cz de dj dk dm dz ee es fi fm fr ga ge gg gl gm gr gy hn hr ht hu ie im iq is it je jo kg ki kz la li lk lt lu lv md me mg mk ml mn ms mu mv mw ne nl no nr nu pl pn ps pt ro rs ru rw sc se sh si sk sm sn so sr st td tg tk tl tm tn to tt vg vu ws".split())
 
-    LEGITIMATE_HOMEPAGES = {
+    # Hosts typical of browser hijackers.
+    HIJACKER_HOST_RE = re.compile(
+        r"(trovi|conduit|babylon|delta-?search|mysearch|search-?marquis|searchbaron|"
+        r"yessearch|hao123|webssearches|izito|myway|mystart|search-?(?:results|hub)|"
+        r"[a-z0-9-]*-search\.[a-z]+$)"
+    )
+
+    LEGITIMATE_PAGES = {
         "about:blank",
         "about:home",
         "about:newtab",
-        "https://www.google.com",
-        "https://www.bing.com",
-        "https://www.duckduckgo.com",
-        "https://www.yahoo.com",
-        "https://www.apple.com",
-        "https://apple.com",
+        "about:welcome",
+        "chrome://newtab",
+        "chrome://new-tab-page",
+        "chrome-search://local-ntp/local-ntp.html",
+        "edge://newtab",
+        "favorites://",
+        "topsites://",
+    }
+
+    # Exact Safari/Chrome/Firefox search-engine identifiers (compared whole, not as substrings).
+    LEGITIMATE_SEARCH_ENGINES = {
+        "com.google.www",
+        "com.google.chrome",
+        "com.bing.www",
+        "com.duckduckgo",
+        "com.yahoo.www",
+        "com.ecosia.www",
+        "google",
+        "bing",
+        "duckduckgo",
+        "yahoo",
+        "ecosia",
+        "startpage",
+        "qwant",
+        "brave",
+        "kagi",
     }
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._checked: list[str] = []
+        self._not_checked: list[str] = []
 
-        # Check Safari
-        safari_findings = self._check_safari()
-        findings.extend(safari_findings)
+        findings.extend(self._check_safari())
+        findings.extend(self._check_chrome())
+        findings.extend(self._check_firefox())
 
-        # Check Chrome
-        chrome_findings = self._check_chrome()
-        findings.extend(chrome_findings)
-
-        # Check Firefox
-        firefox_findings = self._check_firefox()
-        findings.extend(firefox_findings)
-
-        # If no findings, report all good
-        if not findings:
+        if self._not_checked:
             findings.append(
                 Finding(
-                    title="Browser hijacking check passed",
+                    title="Couldn't check part of your browser settings",
                     description=(
-                        "All detected browsers have standard homepages and search engines configured. "
-                        "No signs of browser hijacking detected."
+                        "These were not checked, which is not the same as being fine: "
+                        + "; ".join(self._not_checked)
+                        + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.browser_hijack_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": list(self._not_checked)},
+                )
+            )
+
+        if not self._checked and not findings:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason="No browser settings could be read on this Mac.",
+            )
+
+        # Nothing suspicious: say exactly what was looked at.
+        if not any(f.severity != Severity.INFO for f in findings):
+            findings.append(
+                Finding(
+                    title="No signs of browser hijacking in the settings checked",
+                    description=(
+                        "Checked: "
+                        + "; ".join(self._checked)
+                        + ". All of these point to well-known sites. This only covers "
+                        "home pages, start-up pages and the default search engine; "
+                        "a browser extension that redirects searches is covered by "
+                        "the browser extensions check."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.browser_hijack_check.all_browsers_clean",
-                    data={"check": "all_browsers_clean"},
+                    data={"check": "all_browsers_clean", "checked": list(self._checked)},
                 )
             )
 
@@ -231,71 +291,155 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
+    def _warn(self, browser: str, kind: str, value: str, display: str | None = None, code: str = "") -> Finding:
+        """Build a homepage/search-engine finding. kind is 'homepage' or 'search_engine'."""
+        shown = display or value
+        if kind == "homepage":
+            noun, what = "opening to a website", "open to"
+            tail = "when you start it"
+            advice = {
+                "Safari": "Open Safari, go to Settings (or Preferences) > General, and change the 'Homepage' back to a site you trust, like apple.com or your preferred search engine.",
+                "Chrome": "Open Chrome, go to Settings > On startup, and change the setting to 'Open the New Tab page' or enter a site you trust.",
+                "Firefox": "Open Firefox, go to Settings > Home, and change the 'Homepage and new windows' option back to a site you trust.",
+            }[browser]
+        else:
+            noun, what = "a search engine", "use"
+            tail = "for your searches"
+            advice = {
+                "Safari": "Open Safari, go to Settings (or Preferences) > Search, and select a search engine you trust, like Google, Bing, or DuckDuckGo.",
+                "Chrome": "Open Chrome, go to Settings > Search engine > Search engine used in the address bar, and select a search engine you trust.",
+                "Firefox": "Open Firefox, go to Settings > Search, and select a search engine you trust from the 'Default Search Engine' dropdown.",
+            }[browser]
+        verb = "is opening to" if kind == "homepage" else "is using"
+        code_kind = "homepage" if kind == "homepage" else "search_engine"
+        key = "homepage" if kind == "homepage" else "engine"
+        return Finding(
+            title=f"{browser} {verb} {'a website' if kind == 'homepage' else 'a search engine'} you may not recognize ({shown})",
+            description=(
+                f"Your {browser} browser is set to {what} {shown} {tail}. "
+                "This is not one of the standard, well-known sites. It may be your own "
+                "choice; it also often happens when a piece of software changes your "
+                "browser settings without asking.\n\n"
+                f"What to do: {advice}"
+            ),
+            severity=Severity.WARNING,
+            category=self.category,
+            code=code,
+            data={"check": f"{browser.lower()}_{code_kind}_suspicious", key: shown},
+        )
+
     def _check_safari(self) -> list[Finding]:
-        """Check Safari homepage and search engine settings."""
         findings = []
-
-        # Check homepage
-        homepage = self._get_safari_homepage()
-        if homepage:
-            is_suspicious = not self._is_legitimate_homepage(homepage)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Safari is opening to a website you may not recognize ({homepage})"
-                        ),
-                        description=(
-                            f"Your Safari browser is set to open to {homepage} when you "
-                            "start it. This website is not one of the standard, well-known "
-                            "homepages. This often happens when a piece of software changes "
-                            "your browser settings without asking.\n\n"
-                            "What to do: Open Safari, go to Settings (or Preferences) "
-                            "> General, and change the 'Homepage' back to a site you "
-                            "trust, like apple.com or your preferred search engine."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.safari_homepage_suspicious",
-                        data={"check": "safari_homepage_suspicious", "homepage": homepage},
-                    )
-                )
-
-        # Check search engine
-        search_engine = self._get_safari_search_engine()
-        if search_engine:
-            is_suspicious = not self._is_legitimate_search_engine(search_engine)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Safari is using a search engine you may not recognize ({search_engine})"
-                        ),
-                        description=(
-                            f"Your Safari browser is set to use {search_engine} for your "
-                            "searches. This is not one of the standard search engines. "
-                            "This often happens when a piece of software changes your "
-                            "browser settings without asking.\n\n"
-                            "What to do: Open Safari, go to Settings (or Preferences) "
-                            "> Search, and select a search engine you trust, like Google, "
-                            "Bing, or DuckDuckGo."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.safari_search_engine_suspicious",
-                        data={"check": "safari_search_engine_suspicious", "engine": search_engine},
-                    )
-                )
-
+        homepage, ok1 = self._get_safari_default("HomePage")
+        engine, ok2 = self._get_safari_default("SearchProviderIdentifier")
+        if not (ok1 and ok2):
+            self._not_checked.append("Safari's settings (the `defaults` tool did not answer)")
+            return findings
+        self._checked.append("Safari home page and search engine")
+        if homepage and not self._is_legitimate_homepage(homepage):
+            findings.append(self._warn("Safari", "homepage", homepage, code="security.browser_hijack_check.safari_homepage_suspicious"))
+        if engine and not self._is_legitimate_search_engine(engine):
+            findings.append(self._warn("Safari", "search_engine", engine, code="security.browser_hijack_check.safari_search_engine_suspicious"))
         return findings
 
-    def _check_chrome(self) -> list[Finding]:
-        """Check Chrome homepage, search engine, and policy settings."""
-        findings = []
+    def _chrome_dir(self) -> Path:
+        return Path.home() / "Library/Application Support/Google/Chrome"
 
-        # Check if Chrome is managed by policy
-        is_managed = self._is_chrome_managed()
-        if is_managed:
+    def _chrome_profiles(self) -> list[Path]:
+        base = self._chrome_dir()
+        if not base.exists():
+            return []
+        try:
+            dirs = [
+                d for d in base.iterdir()
+                if d.is_dir() and (d.name == "Default" or d.name.startswith("Profile "))
+            ]
+        except OSError:
+            return []
+        return sorted(d for d in dirs if (d / "Preferences").exists())
+
+    def _check_chrome(self) -> list[Finding]:
+        findings = []
+        profiles = self._chrome_profiles()
+        if not profiles:
+            return findings
+
+        managed = Path("/Library/Managed Preferences/com.google.Chrome.plist").exists()
+        read = 0
+        search_read = 0
+        startup_pages: list[str] = []
+        for prof in profiles:
+            try:
+                with open(prof / "Preferences", "r") as f:
+                    prefs = json.load(f)
+            except (OSError, ValueError):
+                self._not_checked.append(f"Chrome profile '{prof.name}' (its settings file could not be read)")
+                continue
+            read += 1
+            if prefs.get("managed_configuration_hash") or "policy" in prefs:
+                managed = True
+
+            urls = []
+            home = prefs.get("homepage")
+            if home and not prefs.get("homepage_is_newtabpage", False):
+                urls.append(home)
+            session = prefs.get("session", {}) or {}
+            if session.get("restore_on_startup") == 4:
+                urls.extend(u for u in (session.get("startup_urls") or []) if isinstance(u, str))
+            for u in urls:
+                if not self._is_legitimate_homepage(u):
+                    if u not in startup_pages:
+                        startup_pages.append(u)
+
+            sp = prefs.get("default_search_provider_data", {}) or {}
+            tpl = sp.get("template_url_data") or sp.get("mirrored_template_url_data") or {}
+            if "default_search_provider" in prefs and not (
+                isinstance(tpl, dict) and (tpl.get("url") or tpl.get("keyword"))
+            ):
+                # Chrome keeps an engine choice for this profile but we found no
+                # readable record of which one.
+                self._not_checked.append(
+                    f"Chrome search engine in profile '{prof.name}' (no readable record of it)"
+                )
+            else:
+                search_read += 1
+            if isinstance(tpl, dict) and (tpl.get("url") or tpl.get("keyword")):
+                url = tpl.get("url") or ""
+                ok = self._is_legitimate_homepage(url) if url else self._is_legitimate_homepage(tpl.get("keyword", ""))
+                if not ok:
+                    host = (urlparse(url).hostname if url else tpl.get("keyword")) or url
+                    name = tpl.get("short_name") or host
+                    findings.append(self._warn("Chrome", "search_engine", f"{name} ({host})", code="security.browser_hijack_check.chrome_search_engine_suspicious"))
+
+        if read:
+            self._checked.append(
+                f"Chrome home page and start-up pages ({read} profile{'s' if read != 1 else ''}), "
+                f"search engine ({search_read} of {read})"
+            )
+        ordinary = [u for u in startup_pages if self._is_ordinary_page(u)]
+        for u in startup_pages:
+            if u not in ordinary:
+                findings.append(self._warn(
+                    "Chrome", "homepage", u,
+                    code="security.browser_hijack_check.chrome_homepage_suspicious"))
+        if ordinary:
+            findings.append(
+                Finding(
+                    title="Chrome opens specific pages when it starts",
+                    description=(
+                        "Chrome is set to open these pages: "
+                        + ", ".join(ordinary[:5])
+                        + ". Many people choose this on purpose.\n\n"
+                        "What to do: If you did not set them, check Chrome > Settings > "
+                        "On startup."
+                    ),
+                    severity=Severity.WARNING if managed else Severity.INFO,
+                    category=self.category,
+                    code="security.browser_hijack_check.chrome_homepage_suspicious",
+                    data={"check": "chrome_homepage_suspicious", "homepage": ", ".join(ordinary[:5])},
+                )
+            )
+        if managed:
             findings.append(
                 Finding(
                     title="Chrome is controlled by an organization policy",
@@ -317,338 +461,114 @@ class Module(ModuleBase):
                     data={"check": "chrome_managed_by_policy"},
                 )
             )
-
-        # Check homepage
-        homepage = self._get_chrome_homepage()
-        if homepage:
-            is_suspicious = not self._is_legitimate_homepage(homepage)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Chrome is opening to a website you may not recognize ({homepage})"
-                        ),
-                        description=(
-                            f"Your Chrome browser is set to open to {homepage} when you "
-                            "start it. This website is not one of the standard, well-known "
-                            "homepages. This often happens when a piece of software changes "
-                            "your browser settings without asking.\n\n"
-                            "What to do: Open Chrome, go to Settings > On startup, and "
-                            "change the setting to 'Open a specific page or set of pages' "
-                            "and enter a site you trust."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.chrome_homepage_suspicious",
-                        data={"check": "chrome_homepage_suspicious", "homepage": homepage},
-                    )
-                )
-
-        # Check default search provider
-        search_engine = self._get_chrome_search_engine()
-        if search_engine:
-            is_suspicious = not self._is_legitimate_search_engine(search_engine)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Chrome is using a search engine you may not recognize ({search_engine})"
-                        ),
-                        description=(
-                            f"Your Chrome browser is set to use {search_engine} for your "
-                            "searches. This is not one of the standard search engines. "
-                            "This often happens when a piece of software changes your "
-                            "browser settings without asking.\n\n"
-                            "What to do: Open Chrome, go to Settings > Search engine "
-                            "> Search engine used in the address bar, and select a search "
-                            "engine you trust."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.chrome_search_engine_suspicious",
-                        data={"check": "chrome_search_engine_suspicious", "engine": search_engine},
-                    )
-                )
-
         return findings
 
     def _check_firefox(self) -> list[Finding]:
-        """Check Firefox homepage and search engine settings."""
         findings = []
-
-        # Check homepage
-        homepage = self._get_firefox_homepage()
-        if homepage:
-            is_suspicious = not self._is_legitimate_homepage(homepage)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Firefox is opening to a website you may not recognize ({homepage})"
-                        ),
-                        description=(
-                            f"Your Firefox browser is set to open to {homepage} when you "
-                            "start it. This website is not one of the standard, well-known "
-                            "homepages. This often happens when a piece of software changes "
-                            "your browser settings without asking.\n\n"
-                            "What to do: Open Firefox, go to Settings > Home, and change "
-                            "the 'Homepage and new windows' option back to a site you "
-                            "trust."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.firefox_homepage_suspicious",
-                        data={"check": "firefox_homepage_suspicious", "homepage": homepage},
-                    )
-                )
-
-        # Check search engine
-        search_engine = self._get_firefox_search_engine()
-        if search_engine:
-            is_suspicious = not self._is_legitimate_search_engine(search_engine)
-            if is_suspicious:
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Firefox is using a search engine you may not recognize ({search_engine})"
-                        ),
-                        description=(
-                            f"Your Firefox browser is set to use {search_engine} for your "
-                            "searches. This is not one of the standard search engines. "
-                            "This often happens when a piece of software changes your "
-                            "browser settings without asking.\n\n"
-                            "What to do: Open Firefox, go to Settings > Search, and select "
-                            "a search engine you trust from the 'Default Search Engine' "
-                            "dropdown."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.browser_hijack_check.firefox_search_engine_suspicious",
-                        data={"check": "firefox_search_engine_suspicious", "engine": search_engine},
-                    )
-                )
-
+        base = Path.home() / "Library/Application Support/Firefox/Profiles"
+        if not base.exists():
+            return findings
+        try:
+            profiles = sorted(
+                d for d in base.iterdir()
+                if d.is_dir() and not d.name.startswith(".") and (d / "prefs.js").exists()
+            )
+        except OSError:
+            self._not_checked.append("Firefox (its profiles folder could not be listed)")
+            return findings
+        read = 0
+        engine_unreadable = False
+        for prof in profiles:
+            try:
+                text = (prof / "prefs.js").read_text(errors="replace")
+            except OSError:
+                self._not_checked.append(f"a Firefox profile ({prof.name}; its settings file could not be read)")
+                continue
+            read += 1
+            m = re.search(r'user_pref\("browser\.startup\.homepage",\s*"([^"]*)"\)', text)
+            if m:
+                for u in m.group(1).split("|"):
+                    if u and not self._is_legitimate_homepage(u):
+                        findings.append(self._warn("Firefox", "homepage", u, code="security.browser_hijack_check.firefox_homepage_suspicious"))
+            m = re.search(r'user_pref\("browser\.search\.defaultenginename",\s*"([^"]*)"\)', text)
+            if m:
+                name = m.group(1)
+                if not self._is_legitimate_search_engine(name.split()[0].strip("!") if name.split() else name):
+                    findings.append(self._warn("Firefox", "search_engine", name, code="security.browser_hijack_check.firefox_search_engine_suspicious"))
+            elif (prof / "search.json.mozlz4").exists():
+                engine_unreadable = True
+        if read:
+            self._checked.append(f"Firefox home page ({read} profile{'s' if read != 1 else ''})")
+        if engine_unreadable:
+            self._not_checked.append(
+                "Firefox's default search engine (it is kept in a compressed file this check cannot read)"
+            )
         return findings
 
-    def _get_safari_homepage(self) -> str | None:
-        """Get Safari homepage from defaults."""
+    def _get_safari_default(self, key: str) -> tuple[str | None, bool]:
+        """Read a Safari preference. Returns (value or None if unset, could_read)."""
         try:
             result = subprocess.run(
-                ["defaults", "read", "com.apple.Safari", "HomePage"],
+                ["defaults", "read", "com.apple.Safari", key],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-            return None
-        except (OSError, subprocess.CalledProcessError):
-            return None
+        except (OSError, subprocess.SubprocessError):
+            return None, False
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip(), True
+        # A missing key means "default setting"; that exits non-zero with
+        # "does not exist". Any other failure is a failed read.
+        if result.returncode != 0 and "does not exist" not in (result.stderr or ""):
+            if (result.stderr or "").strip():
+                return None, False
+        return None, True
 
-    def _get_safari_search_engine(self) -> str | None:
-        """Get Safari search engine from defaults."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.Safari", "SearchProviderIdentifier"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-            return None
-        except (OSError, subprocess.CalledProcessError):
-            return None
-
-    def _get_chrome_homepage(self) -> str | None:
-        """Get Chrome homepage from Preferences JSON."""
-        try:
-            prefs_path = (
-                Path.home()
-                / "Library/Application Support/Google/Chrome/Default/Preferences"
-            )
-            if not prefs_path.exists():
-                return None
-
-            with open(prefs_path, "r") as f:
-                prefs = json.load(f)
-
-            homepage = prefs.get("homepage")
-            return homepage if homepage else None
-        except (OSError, json.JSONDecodeError, IOError):
-            return None
-
-    def _get_chrome_search_engine(self) -> str | None:
-        """Get Chrome default search provider from Preferences JSON."""
-        try:
-            prefs_path = (
-                Path.home()
-                / "Library/Application Support/Google/Chrome/Default/Preferences"
-            )
-            if not prefs_path.exists():
-                return None
-
-            with open(prefs_path, "r") as f:
-                prefs = json.load(f)
-
-            # Chrome stores search engine info in extensions.settings
-            search_engines = prefs.get("extensions", {}).get("settings", {})
-            # Look for the default search provider extension
-            for ext_id, settings in search_engines.items():
-                if settings.get("manifest", {}).get("name"):
-                    name = settings.get("manifest", {}).get("name")
-                    # Check if this is the default search provider
-                    if any(
-                        keyword in name.lower()
-                        for keyword in ["google", "bing", "duckduckgo", "yahoo"]
-                    ):
-                        return name
-
-            # Fallback: check for default_search_provider_data
-            default_search = prefs.get("default_search_provider_data", {})
-            if default_search:
-                template_url = default_search.get("template_url", "")
-                return template_url if template_url else None
-
-            return None
-        except (OSError, json.JSONDecodeError, IOError):
-            return None
-
-    def _is_chrome_managed(self) -> bool:
-        """Check if Chrome is managed by enterprise policy."""
-        try:
-            prefs_path = (
-                Path.home()
-                / "Library/Application Support/Google/Chrome/Default/Preferences"
-            )
-            if not prefs_path.exists():
-                return False
-
-            with open(prefs_path, "r") as f:
-                prefs = json.load(f)
-
-            # Check for managed policies
-            managed_policies = prefs.get("managed_configuration_hash", "")
-            if managed_policies:
-                return True
-
-            # Check for policies key
-            if "policy" in prefs:
-                return True
-
+    @staticmethod
+    def _host_allowed(host: str) -> bool:
+        host = host.lower().rstrip(".")
+        if not host:
             return False
-        except (OSError, json.JSONDecodeError, IOError):
-            return False
-
-    def _get_firefox_homepage(self) -> str | None:
-        """Get Firefox homepage from prefs.js."""
-        try:
-            firefox_profiles_dir = (
-                Path.home() / "Library/Application Support/Firefox/Profiles"
-            )
-            if not firefox_profiles_dir.exists():
-                return None
-
-            # Find the first profile directory
-            profile_dir = None
-            for item in firefox_profiles_dir.iterdir():
-                if item.is_dir() and not item.name.startswith("."):
-                    profile_dir = item
-                    break
-
-            if not profile_dir:
-                return None
-
-            prefs_file = profile_dir / "prefs.js"
-            if not prefs_file.exists():
-                return None
-
-            with open(prefs_file, "r") as f:
-                for line in f:
-                    if 'user_pref("browser.startup.homepage"' in line:
-                        # Parse the preference line: user_pref("key", "value");
-                        # Extract value between quotes
-                        parts = line.split('"')
-                        if len(parts) >= 4:
-                            return parts[3]
-
-            return None
-        except (OSError, IOError):
-            return None
-
-    def _get_firefox_search_engine(self) -> str | None:
-        """Get Firefox default search engine from prefs.js."""
-        try:
-            firefox_profiles_dir = (
-                Path.home() / "Library/Application Support/Firefox/Profiles"
-            )
-            if not firefox_profiles_dir.exists():
-                return None
-
-            # Find the first profile directory
-            profile_dir = None
-            for item in firefox_profiles_dir.iterdir():
-                if item.is_dir() and not item.name.startswith("."):
-                    profile_dir = item
-                    break
-
-            if not profile_dir:
-                return None
-
-            prefs_file = profile_dir / "prefs.js"
-            if not prefs_file.exists():
-                return None
-
-            with open(prefs_file, "r") as f:
-                for line in f:
-                    if 'user_pref("browser.search.defaultenginename"' in line:
-                        # Parse the preference line: user_pref("key", "value");
-                        # Extract value between quotes
-                        parts = line.split('"')
-                        if len(parts) >= 4:
-                            return parts[3]
-
-            return None
-        except (OSError, IOError):
-            return None
+        for lead in ("", "www."):
+            if host.startswith(lead) and lead + "google." == host[: len(lead) + 7]:
+                rest = host[len(lead) + 7:]
+                if rest == "com" or rest in Module.GOOGLE_COUNTRY_SUFFIXES:
+                    return True
+        return any(host == d or host.endswith("." + d) for d in Module.LEGITIMATE_DOMAINS)
 
     def _is_legitimate_homepage(self, homepage: str) -> bool:
-        """Check if homepage is in the legitimate list."""
+        """True if the URL is a blank/new-tab page or a host that is (a subdomain of) a known site."""
         if not homepage:
             return True
-
-        # Check exact matches
-        if homepage in self.LEGITIMATE_HOMEPAGES:
+        value = homepage.strip()
+        low = value.lower()
+        if low.rstrip("/") in self.LEGITIMATE_PAGES or low in self.LEGITIMATE_PAGES or low.startswith("{google:"):
             return True
+        if low.startswith(("about:", "chrome:", "edge:", "file:", "javascript:", "data:")):
+            return False
+        if "://" not in low:
+            low = "http://" + low
+        try:
+            host = urlparse(low).hostname
+        except ValueError:
+            return False
+        return bool(host) and self._host_allowed(host)
 
-        # Check if it contains a legitimate domain
-        hostname_lower = homepage.lower()
-        legitimate_domains = {
-            "google",
-            "bing",
-            "duckduckgo",
-            "yahoo",
-            "apple",
-            "about:",
-        }
-
-        for domain in legitimate_domains:
-            if domain in hostname_lower:
-                return True
-
-        return False
+    def _is_ordinary_page(self, url: str) -> bool:
+        """A plain http(s) page on a host that does not look like a hijacker's."""
+        low = url.strip().lower()
+        if not low.startswith(("https://", "http://")):
+            return False
+        try:
+            host = urlparse(low).hostname or ""
+        except ValueError:
+            return False
+        return bool(host) and not self.HIJACKER_HOST_RE.search(host)
 
     def _is_legitimate_search_engine(self, engine: str) -> bool:
-        """Check if search engine is in the legitimate list."""
+        """True only if the identifier IS a known search engine (whole-value match)."""
         if not engine:
             return True
-
-        # Check exact matches
-        if engine in self.LEGITIMATE_SEARCH_ENGINES:
-            return True
-
-        # Check if it contains a legitimate search engine name
-        engine_lower = engine.lower()
-        for search_engine in self.LEGITIMATE_SEARCH_ENGINES:
-            if search_engine.lower() in engine_lower:
-                return True
-
-        return False
+        return engine.strip().lower() in self.LEGITIMATE_SEARCH_ENGINES

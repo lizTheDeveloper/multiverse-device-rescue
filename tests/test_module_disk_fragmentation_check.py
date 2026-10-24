@@ -67,9 +67,10 @@ def _make_diskutil_result(is_ssd=True, filesystem="APFS"):
 
 
 def _make_df_result(total_bytes, used_bytes, free_bytes):
-    """Create df -b output."""
-    return f"""Filesystem                    Blocks       Used  Available Capacity  Mounted on
-/dev/disk0s2           {total_bytes:11d} {used_bytes:10d} {free_bytes:10d}   {int((used_bytes/total_bytes)*100)}%  /
+    """Create `df -k` output (1024-byte blocks), as the module now asks for."""
+    k = 1024
+    return f"""Filesystem     1024-blocks      Used Available Capacity  iused ifree %iused  Mounted on
+/dev/disk3s5   {total_bytes // k:11d} {used_bytes // k:10d} {free_bytes // k:10d}   {int((used_bytes/total_bytes)*100)}%  1 1 0%   /System/Volumes/Data
 """
 
 
@@ -415,3 +416,52 @@ class TestDiskFragmentationDataFormat:
 
         assert all("data" in dir(f) for f in result.findings)
         assert all(isinstance(f.data, dict) for f in result.findings)
+
+
+class TestRealMacVolumes:
+    """Regression (macOS 26.3.1): df -b on / read the sealed System volume (20% / 'used 1%')
+    while the Data volume was 95% full, and 512-byte blocks were read as bytes."""
+
+    REAL_DF_K_DATA = (
+        "Filesystem     1024-blocks      Used Available Capacity  iused     ifree %iused  Mounted on\n"
+        "/dev/disk3s5     971350180 887790048  48855304    95% 13130291 488553040    3%   /System/Volumes/Data\n"
+    )
+    REAL_DF_K_ROOT = (
+        "Filesystem     1024-blocks      Used Available Capacity  iused     ifree %iused  Mounted on\n"
+        "/dev/disk3s1s1   971350180  12168176  48855304    20%   455008 488553040    0%   /\n"
+    )
+
+    def _info(self, df_by_mount):
+        mod = _get_module()
+
+        def run(cmd, **kwargs):
+            r = MagicMock()
+            r.returncode = 0
+            if "diskutil" in cmd:
+                r.stdout = _make_diskutil_result(is_ssd=True, filesystem="APFS")
+            elif cmd[0] == "df":
+                r.stdout = df_by_mount[cmd[-1]]
+            return r
+
+        with patch("subprocess.run", side_effect=run):
+            return mod._get_disk_info()
+
+    def test_data_volume_is_measured(self):
+        info = self._info({"/System/Volumes/Data": self.REAL_DF_K_DATA, "/": self.REAL_DF_K_ROOT})
+        assert info["usage_percent"] == 95
+        assert info["used_bytes"] == 887790048 * 1024
+
+    def test_unreadable_usage_is_none_not_zero(self):
+        mod = _get_module()
+
+        def run(cmd, **kwargs):
+            r = MagicMock()
+            r.returncode = 0 if "diskutil" in cmd else 1
+            r.stdout = _make_diskutil_result(is_ssd=False, filesystem="HFS+") if "diskutil" in cmd else ""
+            return r
+
+        with patch("subprocess.run", side_effect=run):
+            info = mod._get_disk_info()
+            result = mod.check(_make_profile())
+        assert info["usage_percent"] is None
+        assert not any("0%" in f.description for f in result.findings)

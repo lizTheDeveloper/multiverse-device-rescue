@@ -32,7 +32,7 @@ class Module(ModuleBase):
 
             is_ssd = disk_info.get("is_ssd", None)
             filesystem = disk_info.get("filesystem", "unknown")
-            usage_percent = disk_info.get("usage_percent", 0)
+            usage_percent = disk_info.get("usage_percent")
             total_bytes = disk_info.get("total_bytes", 0)
             used_bytes = disk_info.get("used_bytes", 0)
             free_bytes = disk_info.get("free_bytes", 0)
@@ -63,8 +63,13 @@ class Module(ModuleBase):
                     Finding(
                         title=f"Your hard drive ({filesystem}) can slow down as it fills",
                         description=(
-                            f"This Mac has a traditional hard drive (HDD). Currently using {usage_percent}% of "
-                            f"disk space with {_fmt_bytes(free_bytes)} free. Filesystem: {filesystem}. "
+                            f"This Mac has a traditional hard drive (HDD). "
+                            + (
+                                f"Currently using {usage_percent}% of disk space with {_fmt_bytes(free_bytes)} free. "
+                                if usage_percent is not None
+                                else "How full it is could not be read. "
+                            )
+                            + f"Filesystem: {filesystem}. "
                             f"HDD fragmentation becomes problematic when disk usage is very high."
                         ),
                         severity=Severity.INFO,
@@ -81,7 +86,7 @@ class Module(ModuleBase):
                 )
 
                 # Warning: HDD >90% full
-                if usage_percent > 90:
+                if usage_percent is not None and usage_percent > 90:
                     findings.append(
                         Finding(
                             title=f"Your hard drive is nearly full ({usage_percent}%)",
@@ -107,7 +112,7 @@ class Module(ModuleBase):
                     )
 
                 # Warning: HFS+ on HDD with high usage
-                elif filesystem == "HFS+" and usage_percent > 70:
+                elif filesystem == "HFS+" and usage_percent is not None and usage_percent > 70:
                     findings.append(
                         Finding(
                             title=(
@@ -278,7 +283,7 @@ class Module(ModuleBase):
             disk_info = {
                 "is_ssd": None,
                 "filesystem": "unknown",
-                "usage_percent": 0,
+                "usage_percent": None,
                 "total_bytes": 0,
                 "used_bytes": 0,
                 "free_bytes": 0,
@@ -298,30 +303,35 @@ class Module(ModuleBase):
                             disk_info["filesystem"] = fs_type.upper() if fs_type.upper() in ("APFS", "HFS+") else "APFS"
                         break
 
-            # Get space info
-            try:
-                space_result = subprocess.run(
-                    ["df", "-b", "/"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-
-                if space_result.returncode == 0:
+            # Get space info. On modern macOS "/" is the small read-only System
+            # volume (about 1% full); the person's files live on the Data volume,
+            # so measure that. `df -k` (1024-byte blocks): `df -b` counts 512-byte
+            # blocks and was read as bytes.
+            disk_info["usage_percent"] = None
+            for mount in ("/System/Volumes/Data", "/"):
+                try:
+                    space_result = subprocess.run(
+                        ["df", "-k", mount],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        stdin=subprocess.DEVNULL,
+                    )
+                    if space_result.returncode != 0:
+                        continue
                     lines = space_result.stdout.strip().split("\n")
-                    if len(lines) > 1:
-                        parts = lines[1].split()
-                        if len(parts) >= 3:
-                            total = int(parts[1])
-                            used = int(parts[2])
-                            free = int(parts[3])
-                            disk_info["total_bytes"] = total
-                            disk_info["used_bytes"] = used
-                            disk_info["free_bytes"] = free
-                            if total > 0:
-                                disk_info["usage_percent"] = int((used / total) * 100)
-            except (ValueError, IndexError, subprocess.TimeoutExpired):
-                pass
+                    parts = lines[1].split()
+                    used = int(parts[2]) * 1024
+                    free = int(parts[3]) * 1024
+                except (ValueError, IndexError, subprocess.SubprocessError, OSError):
+                    continue
+                total = used + free  # same basis as df's own Capacity column
+                disk_info["total_bytes"] = total
+                disk_info["used_bytes"] = used
+                disk_info["free_bytes"] = free
+                if total > 0:
+                    disk_info["usage_percent"] = round(used / total * 100)
+                break
 
             return disk_info
 

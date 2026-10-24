@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -27,16 +28,26 @@ class Module(ModuleBase):
         "security.rootkit_check.sip_disabled",
         "security.rootkit_check.binary_integrity",
         "security.rootkit_check.kernel_extensions",
+        # Retired, never emitted: macOS has no reliable way to compare process lists
+        # (the old `sysctl kern.proc.all` does not exist). Kept declared because a
+        # remediation guide still lists it: code="security.rootkit_check.hidden_processes"
         "security.rootkit_check.hidden_processes",
         "security.rootkit_check.hidden_files",
         "security.rootkit_check.all_clean",
+        "security.rootkit_check.couldnt_check",
     ]
+
+    # Why a sub-check could not run; filled in by check().
+    _not_checked: list[str]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._not_checked = []
 
         # Check SIP status - rootkits require SIP to be disabled
         sip_enabled = self._check_sip_status()
+        if sip_enabled is None:
+            self._not_checked.append("whether System Integrity Protection is on")
         if sip_enabled is False:
             findings.append(
                 Finding(
@@ -70,31 +81,62 @@ class Module(ModuleBase):
         for issue in kext_issues:
             findings.append(issue)
 
-        # Check for hidden processes
-        process_issues = self._check_hidden_processes()
-        for issue in process_issues:
-            findings.append(issue)
-
         # Check for hidden files in root directory
         hidden_file_issues = self._check_hidden_root_files()
         for issue in hidden_file_issues:
             findings.append(issue)
 
-        # If no findings, add an INFO finding
-        if not findings:
+        checked = []
+        if "whether System Integrity Protection is on" not in self._not_checked:
+            checked.append("System Integrity Protection is on")
+        if not any("system files" in n for n in self._not_checked):
+            checked.append("four core system programs pass Apple's signature check")
+        if not any("kernel extensions" in n for n in self._not_checked):
+            checked.append("no kernel extensions from outside Apple are loaded")
+        if not any("hidden files" in n for n in self._not_checked):
+            checked.append("no unusual hidden items sit at the top of the disk")
+
+        if not findings and checked:
             findings.append(
                 Finding(
-                    title="Rootkit checks passed",
+                    title="Rootkit checks found nothing unusual",
                     description=(
-                        "All rootkit detection checks passed. "
-                        "System binaries are code-signed, no suspicious kernel extensions detected, "
-                        "process counts match, and no suspicious hidden files found."
+                        "What was checked, and found fine: "
+                        + "; ".join(checked)
+                        + ". This is a limited set of checks. It does not look for "
+                        "processes hiding themselves, and software that hides deeply "
+                        "can evade checks like these, so it lowers the odds of a "
+                        "problem without ruling one out."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.rootkit_check.all_clean",
-                    data={"check": "all_clean"},
+                    data={"check": "all_clean", "checked": checked},
                 )
+            )
+
+        if self._not_checked:
+            findings.append(
+                Finding(
+                    title="Couldn't check part of the rootkit checkup",
+                    description=(
+                        "These were not checked, which is not the same as being fine: "
+                        + "; ".join(self._not_checked)
+                        + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.rootkit_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": list(self._not_checked)},
+                )
+            )
+
+        if not checked:
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason="None of the rootkit checks could run on this Mac.",
             )
 
         return CheckResult(module_name=self.name, findings=findings)
@@ -114,8 +156,10 @@ class Module(ModuleBase):
                     Action(
                         title="Re-enable System Integrity Protection (SIP)",
                         description=(
-                            "Reboot into Recovery Mode (Cmd+R during startup), open Terminal, "
-                            "and run: csrutil enable\n"
+                            "Reboot into Recovery (Apple silicon: hold the power button "
+                            "until startup options appear, then choose Options; Intel: "
+                            "hold Command-R), open Terminal from Utilities, and run: "
+                            "csrutil enable\n"
                             "Then reboot normally. SIP protection is critical for system security."
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -159,24 +203,6 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif check == "hidden_processes":
-                actions.append(
-                    Action(
-                        title="Investigate process count discrepancy",
-                        description=(
-                            "Process count from 'ps' does not match system records. "
-                            "This may indicate hidden processes typical of rootkits.\n"
-                            "Steps to investigate:\n"
-                            "1. Compare: ps -eo pid | wc -l vs sysctl kern.proc.all | wc -l\n"
-                            "2. Run: lsof to see all open file descriptors\n"
-                            "3. Run security scans for process-hiding rootkits\n"
-                            "4. Boot into safe mode to see if processes still hidden"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
             elif check == "hidden_files":
                 actions.append(
                     Action(
@@ -207,11 +233,17 @@ class Module(ModuleBase):
                 ["/usr/bin/csrutil", "status"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
             output = result.stdout.lower()
-            return "enabled" in output
+            if "status: enabled" in output:
+                return True
+            if "status: disabled" in output:
+                return False
+            return None
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -234,6 +266,8 @@ class Module(ModuleBase):
                     ["/usr/bin/codesign", "-v", binary],
                     capture_output=True,
                     text=True,
+                    timeout=30,
+                    stdin=subprocess.DEVNULL,
                 )
                 if result.returncode != 0:
                     findings.append(
@@ -259,8 +293,7 @@ class Module(ModuleBase):
                         )
                     )
             except (OSError, subprocess.SubprocessError):
-                # If we can't run codesign, we can't verify - skip this binary
-                pass
+                self._not_checked.append(f"the signature of system files ({binary})")
 
         return findings
 
@@ -276,12 +309,24 @@ class Module(ModuleBase):
                 ["/usr/sbin/kextstat"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
+                self._not_checked.append("which kernel extensions are loaded (kextstat failed)")
                 return findings
 
             lines = result.stdout.strip().split("\n")
             non_apple_kexts = []
+            # A real answer has the "Index" header and at least one module row.
+            if not (
+                any(l.startswith("Index") for l in lines)
+                and any(re.search(r"\S+\s+\([\d.]+\)", l) for l in lines if not l.startswith("Index"))
+            ):
+                self._not_checked.append(
+                    "which kernel extensions are loaded (kextstat gave an empty or unreadable answer)"
+                )
+                return findings
 
             for line in lines:
                 # Skip header line and empty lines
@@ -332,78 +377,7 @@ class Module(ModuleBase):
                 )
 
         except (OSError, subprocess.SubprocessError):
-            pass
-
-        return findings
-
-    def _check_hidden_processes(self) -> list[Finding]:
-        """
-        Check for hidden processes by comparing process counts.
-        Compares: ps -eo pid count vs sysctl kern.proc.all count
-        Returns WARNING if discrepancy detected.
-        """
-        findings = []
-
-        try:
-            # Get process count from ps
-            ps_result = subprocess.run(
-                ["/bin/ps", "-eo", "pid"],
-                capture_output=True,
-                text=True,
-            )
-            if ps_result.returncode == 0:
-                ps_count = len(ps_result.stdout.strip().split("\n")) - 1  # -1 for header
-
-                # Get process count from sysctl
-                sysctl_result = subprocess.run(
-                    ["/usr/sbin/sysctl", "kern.proc.all"],
-                    capture_output=True,
-                    text=True,
-                )
-                if sysctl_result.returncode == 0:
-                    # sysctl output format: "kern.proc.all: <count>"
-                    sysctl_count_str = sysctl_result.stdout.split(":")[-1].strip()
-                    try:
-                        sysctl_count = int(sysctl_count_str)
-
-                        # Allow small discrepancies (up to 10 processes)
-                        if abs(ps_count - sysctl_count) > 10:
-                            findings.append(
-                                Finding(
-                                    title=(
-                                        f"Your Mac is hiding processes from view ({ps_count} "
-                                        f"vs {sysctl_count})"
-                                    ),
-                                    description=(
-                                        "Two ways of counting running programs disagree: "
-                                        f"{ps_count} versus {sysctl_count}. Programs start "
-                                        "and stop all the time, so a small gap can be "
-                                        "a coincidence of timing. A gap that stays can "
-                                        "mean something is hiding itself, which is what "
-                                        "some monitoring tools do.\n\n"
-                                        "If you think someone close to you may have put "
-                                        "monitoring software on this Mac, removing it "
-                                        "can alert them. Talk to an advocate first (US "
-                                        "National Domestic Violence Hotline: 1-800-799-7233, "
-                                        "or text START to 88788).\n\n"
-                                        "What to do: Run the checkup again. If the gap "
-                                        "is still there, follow the steps below."
-                                    ),
-                                    severity=Severity.WARNING,
-                                    category=self.category,
-                                    code="security.rootkit_check.hidden_processes",
-                                    data={
-                                        "check": "hidden_processes",
-                                        "ps_count": ps_count,
-                                        "sysctl_count": sysctl_count,
-                                    },
-                                )
-                            )
-                    except ValueError:
-                        pass
-
-        except (OSError, subprocess.SubprocessError):
-            pass
+            self._not_checked.append("which kernel extensions are loaded (kextstat did not run)")
 
         return findings
 
@@ -460,6 +434,7 @@ class Module(ModuleBase):
         try:
             entries = self._list_root_dot_entries()
         except OSError:
+            self._not_checked.append("hidden files at the top of the disk (could not list it)")
             return findings
 
         hidden_items = [

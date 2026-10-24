@@ -27,6 +27,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "5s"
 
+    emits_codes = ["performance.font_cache.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -74,24 +76,39 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check if atsutil server is running
-        atsutil_running = self._is_atsutil_running()
-        findings.append(
-            Finding(
-                title=(
-                    f"Font service status: {'running' if atsutil_running else 'not running'}"
-                ),
-                description=(
-                    f"The Apple Type Services (atsutil) server is responsible for "
-                    f"font caching and management. "
-                    f"Current status: {'running' if atsutil_running else 'not running'}. "
-                    f"If you experience font rendering issues, you can reset the font cache."
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                data={"atsutil_running": atsutil_running},
+        # Is the font service (fontd) running? (`atsutil server` was retired; fontd is
+        # what macOS uses now.)
+        running = self._is_atsutil_running()
+        if running is None:
+            findings.append(
+                Finding(
+                    title="Couldn't check the font service",
+                    description=(
+                        "macOS did not say whether its font service (fontd) is running, "
+                        "so this was not checked."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.font_cache.couldnt_check",
+                    data={"atsutil_running": None},
+                )
             )
-        )
+        else:
+            state = "running" if running else "not running"
+            findings.append(
+                Finding(
+                    title=f"Font service status: {state}",
+                    description=(
+                        "macOS's font service (fontd) looks after font caching and "
+                        f"loading. Current status: {state}. It starts by itself when an "
+                        "app needs fonts, so \"not running\" is not a problem on its own. "
+                        "If fonts look wrong, restarting your Mac rebuilds the font cache."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"atsutil_running": running},
+                )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -120,24 +137,26 @@ class Module(ModuleBase):
                         description=(
                             f"If you experience font rendering issues or app crashes related to fonts:\n"
                             f"1. Quit all applications\n"
-                            f"2. Run: sudo atsutil databases -remove\n"
-                            f"3. Restart your Mac\n"
+                            f"2. Restart your Mac (macOS rebuilds its font cache at startup). "
+                            f"If it is still wrong, restart in Safe Mode once (Apple silicon: shut "
+                            f"down, hold the power button until startup options appear, select your "
+                            f"disk, hold Shift and choose Continue in Safe Mode; Intel: hold Shift "
+                            f"while starting), which clears system caches, then restart normally.\n"
                             f"\n"
-                            f"This will remove the font cache at {finding.data.get('cache_location')} "
-                            f"and force macOS to rebuild it. Do not run this command unless you "
-                            f"experience font-related issues."
+                            f"Do not delete anything in {finding.data.get('cache_location')} yourself; "
+                            f"only do this if you see font-related problems."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
                     )
                 )
-            elif "atsutil_running" in finding.data:
+            elif finding.data.get("atsutil_running") is not None and "atsutil_running" in finding.data:
                 if finding.data.get("atsutil_running"):
                     actions.append(
                         Action(
                             title="Font server is running normally",
                             description=(
-                                "The atsutil server is running and font caching is active. "
+                                "The font service (fontd) is running. "
                                 "No action needed."
                             ),
                             risk_level=RiskLevel.SAFE,
@@ -149,8 +168,8 @@ class Module(ModuleBase):
                         Action(
                             title="Font server is not running",
                             description=(
-                                "The atsutil server is not currently running. "
-                                "It should start automatically. If you experience font issues, "
+                                "The font service (fontd) is not running right now. "
+                                "It starts by itself when needed. If you experience font issues, "
                                 "try restarting your Mac."
                             ),
                             risk_level=RiskLevel.SAFE,
@@ -161,10 +180,11 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _count_installed_fonts(self) -> int:
-        """Count all installed fonts in system and user font directories."""
+        """Count fonts installed by the user or an app (not the ones macOS ships)."""
         font_paths = [
+            # Fonts someone installed. /System/Library/Fonts ships with macOS and
+            # cannot be removed, so it is not counted.
             Path("/Library/Fonts"),
-            Path("/System/Library/Fonts"),
             Path.home() / "Library/Fonts",
         ]
 
@@ -192,10 +212,9 @@ class Module(ModuleBase):
                 return None, 0
 
             # Search for com.apple.FontRegistry in /var/folders
-            cache_locations = []
-            for item in var_folders.rglob("*"):
-                if "com.apple.FontRegistry" in str(item):
-                    cache_locations.append(item)
+            # The cache lives at /var/folders/<xx>/<hash>/C/com.apple.FontRegistry; a
+            # targeted glob avoids walking every temp file on the machine (~7 s).
+            cache_locations = list(var_folders.glob("*/*/C/com.apple.FontRegistry"))
 
             if cache_locations:
                 # Return the largest cache directory
@@ -207,17 +226,23 @@ class Module(ModuleBase):
 
         return None, 0
 
-    def _is_atsutil_running(self) -> bool:
-        """Check if the atsutil (font server) process is running."""
+    def _is_atsutil_running(self) -> bool | None:
+        """Is fontd (macOS's font service) running? None if that could not be checked."""
         try:
             result = subprocess.run(
-                ["pgrep", "-f", "atsutil"],
+                ["pgrep", "-x", "fontd"],
                 capture_output=True,
                 text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
             )
-            return result.returncode == 0
         except Exception:
+            return None
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:  # pgrep: no process matched
             return False
+        return None
 
     def _get_directory_size(self, path: Path) -> int:
         """Calculate total size of all files in directory."""

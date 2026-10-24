@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 import tempfile
 import os
+import plistlib
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -49,26 +50,58 @@ def test_notification_center_check_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
+# Shape of the real com.apple.ncprefs (macOS 26.3.1): {"apps": [{"bundle-id", "path", "flags", "auth"?}, ...]}
+def _ncprefs_bytes(n):
+    apps = [
+        {"bundle-id": f"com.example.app{i}", "path": f"/Applications/App{i}.app",
+         "flags": 41951246, "auth": 7 if i % 2 else 0}
+        for i in range(n)
+    ]
+    return plistlib.dumps({"apps": apps, "version": 1, "summarize_previews": True})
+
+
+def _run_returning(stdout, returncode=0):
+    def run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = returncode
+        r.stdout = stdout
+        r.stderr = b""
+        return r
+    return run
+
+
+def _check(mod, run):
+    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
+        with patch("modules.performance.notification_center_check.subprocess.run", side_effect=run):
+            return mod.check(_make_profile())
+
+
 def test_notification_center_check_clean(tmp_path):
-    """Test when notification center is clean (no issues)."""
     mod = _get_module(tmp_path)
+    result = _check(mod, _run_returning(_ncprefs_bytes(20)))
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)
+    summary = next(f for f in result.findings if f.data.get("check") == "configuration_summary")
+    assert summary.data["app_count"] == 20
 
-    def mock_walk(path):
-        return []
 
-    with patch("modules.performance.notification_center_check.os.walk", side_effect=mock_walk):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            # Mock defaults read to return minimal output
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = "some defaults output"
-            mock_run.return_value = mock_result
+def test_real_style_plist_is_counted_not_zero(tmp_path):
+    """Regression: 114 apps were reported as 'Apps with permissions: 0' because the parser
+    looked for 'com.x = {' lines that `defaults read` never prints."""
+    mod = _get_module(tmp_path)
+    result = _check(mod, _run_returning(_ncprefs_bytes(114)))
+    summary = next(f for f in result.findings if f.data.get("check") == "configuration_summary")
+    assert summary.data["app_count"] == 114
+    many = [f for f in result.findings if f.data.get("check") == "app_permission_count"]
+    assert many and many[0].severity == Severity.INFO
 
-            result = mod.check(_make_profile())
 
-    # Should have at most configuration summary info finding
-    assert not any(f.severity == Severity.WARNING for f in result.findings)
-    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
+def test_no_invented_alert_or_dnd_numbers(tmp_path):
+    mod = _get_module(tmp_path)
+    result = _check(mod, _run_returning(_ncprefs_bytes(114)))
+    text = " ".join(f.title + f.description for f in result.findings)
+    assert "Alerts style: 0" not in text
+    assert "Do Not Disturb active: No" not in text
+    assert not any(f.data.get("check") == "alert_style_count" for f in result.findings)
 
 
 def test_notification_center_check_large_database(tmp_path):
@@ -105,262 +138,36 @@ def test_notification_center_check_large_database(tmp_path):
     assert isinstance(result.findings, list)
 
 
-def test_notification_center_check_too_many_apps(tmp_path):
-    """Test detection of too many apps with notification permissions."""
-    mod = _get_module(tmp_path)
-
-    # Create defaults output with 60 apps (using correct format)
-    defaults_output = "\n".join(
-        [f"com.example.app{i} = {{" for i in range(60)]
-    )
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            result = mod.check(_make_profile())
-
-    # Should have WARNING about too many apps
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) > 0
-    app_warnings = [f for f in warnings if f.data.get("check") == "app_permission_count"]
-    assert len(app_warnings) > 0
-    assert "many apps" in app_warnings[0].title.lower()
-
-
-def test_notification_center_check_too_many_alerts(tmp_path):
-    """Test detection of too many apps using Alerts style."""
-    mod = _get_module(tmp_path)
-
-    # Create defaults output with 15 apps using alertStyle = 1 (Alerts)
-    defaults_output = "\n".join(
-        [
-            "com.example.app0 = {",
-            "    alertStyle = 1;",
-            "}",
-        ]
-        * 15
-    )
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            result = mod.check(_make_profile())
-
-    # Should have WARNING about too many alerts
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) > 0
-    alert_warnings = [f for f in warnings if f.data.get("check") == "alert_style_count"]
-    assert len(alert_warnings) > 0
-    assert "alerts" in alert_warnings[0].title.lower()
-
-
-def test_notification_center_check_dnd_active(tmp_path):
-    """Test detection of active Do Not Disturb."""
-    mod = _get_module(tmp_path)
-
-    defaults_output = """
-    com.example.app1 = {
-        alertStyle = 0;
-    };
-    doNotDisturb = 1;
-    """
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            result = mod.check(_make_profile())
-
-    # Should have INFO about dnd being active
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) > 0
-    summary_findings = [f for f in info_findings if f.data.get("check") == "configuration_summary"]
-    assert len(summary_findings) > 0
-    assert summary_findings[0].data.get("dnd_active") is True
-
-
-def test_notification_center_check_multiple_issues(tmp_path):
-    """Test detection of multiple notification issues simultaneously."""
-    mod = _get_module(tmp_path)
-
-    # Create defaults output with >50 apps and >10 using alerts
-    defaults_output = "\n".join(
-        [
-            "com.example.app0 = {",
-            "    alertStyle = 1;",
-            "}",
-        ]
-        * 15
-        + [
-            "com.example.app{} = {{".format(i)
-            for i in range(15, 60)
-        ]
-    )
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            result = mod.check(_make_profile())
-
-    # Should have both app_permission_count and alert_style_count warnings
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) >= 2  # At least app count and alert count warnings
-
-    checks = [f.data.get("check") for f in warnings]
-    assert "app_permission_count" in checks
-    assert "alert_style_count" in checks
-
-
 def test_notification_center_check_fix_recommendations_exist(tmp_path):
-    """Test that fix provides recommendations for findings."""
     mod = _get_module(tmp_path)
-
-    defaults_output = "\n".join([f"com.example.app{i} = {{" for i in range(60)])
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-
-    # Should have actions for the findings
-    assert len(fix.actions) > 0
-    # All fix actions should be safe
+    result = _check(mod, _run_returning(_ncprefs_bytes(60)))
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.all_succeeded
+    assert any("notification" in a.title.lower() for a in fix.actions)
     assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-    assert all(a.success is True for a in fix.actions)
 
 
-def test_notification_center_check_fix_app_permissions(tmp_path):
-    """Test fix recommendations for too many app permissions."""
+def test_unreadable_prefs_say_couldnt_check(tmp_path):
     mod = _get_module(tmp_path)
-
-    defaults_output = "\n".join([f"com.example.app{i} = {{" for i in range(60)])
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-
-    # Should have actions for app permission issues
-    app_actions = [
-        a for a in fix.actions if "permission" in a.title.lower() or "many apps" in a.title.lower()
-    ]
-    assert len(app_actions) > 0
-    assert all(a.risk_level == RiskLevel.SAFE for a in app_actions)
-
-
-def test_notification_center_check_fix_alerts(tmp_path):
-    """Test fix recommendations for too many alerts."""
-    mod = _get_module(tmp_path)
-
-    defaults_output = "\n".join(
-        [
-            "com.example.app0 = {",
-            "    alertStyle = 1;",
-            "}",
-        ]
-        * 15
-    )
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = defaults_output
-            mock_run.return_value = mock_result
-
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-
-    # Should have actions for alert style issues
-    alert_actions = [a for a in fix.actions if "alert" in a.title.lower()]
-    assert len(alert_actions) > 0
-    assert all(a.risk_level == RiskLevel.SAFE for a in alert_actions)
+    for run in (_run_returning(b"", 1), _run_returning(b"not a plist")):
+        result = _check(mod, run)
+        assert any(f.code == "performance.notification_center_check.couldnt_check" for f in result.findings)
+        assert not any(f.data.get("check") == "configuration_summary" for f in result.findings)
 
 
 def test_notification_center_check_subprocess_error(tmp_path):
-    """Test graceful handling of subprocess errors."""
     mod = _get_module(tmp_path)
 
     def error_run(cmd, **kwargs):
         raise OSError("Command failed")
 
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run", side_effect=error_run):
-            result = mod.check(_make_profile())
-
-    # Should complete without crashing
-    assert isinstance(result.findings, list)
-
-
-def test_notification_center_check_subprocess_timeout(tmp_path):
-    """Test graceful handling of subprocess timeout."""
-    mod = _get_module(tmp_path)
-
-    def timeout_run(cmd, **kwargs):
-        raise Exception("Timeout")
-
-    with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
-        with patch("modules.performance.notification_center_check.subprocess.run", side_effect=timeout_run):
-            result = mod.check(_make_profile())
-
-    # Should complete without crashing
-    assert isinstance(result.findings, list)
+    result = _check(mod, error_run)
+    assert any(f.code == "performance.notification_center_check.couldnt_check" for f in result.findings)
 
 
 def test_notification_center_check_missing_prefs(tmp_path):
-    """Test handling when preferences file doesn't exist."""
     mod = _get_module(tmp_path)
-
     with patch("modules.performance.notification_center_check.os.walk", return_value=[]):
         with patch("modules.performance.notification_center_check.Path.exists", return_value=False):
             result = mod.check(_make_profile())
-
-    # Should complete without crashing
-    assert isinstance(result.findings, list)
-
-
-def test_notification_center_check_empty_database(tmp_path):
-    """Test when notification database is very small."""
-    mod = _get_module(tmp_path)
-
-    def mock_walk(path):
-        # Return empty - no database files
-        return []
-
-    with patch("modules.performance.notification_center_check.os.walk", side_effect=mock_walk):
-        with patch("modules.performance.notification_center_check.Path.exists", return_value=False):
-            with patch("modules.performance.notification_center_check.subprocess.run") as mock_run:
-                mock_result = MagicMock()
-                mock_result.returncode = 0
-                mock_result.stdout = "minimal"
-                mock_run.return_value = mock_result
-
-                result = mod.check(_make_profile())
-
-    # Should have no warnings when clean
-    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.code == "performance.notification_center_check.couldnt_check" for f in result.findings)

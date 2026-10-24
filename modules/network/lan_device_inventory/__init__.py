@@ -12,6 +12,8 @@ incomplete (a quiet device may not appear), which the findings say plainly
 rather than implying the network has been fully enumerated.
 """
 
+import re
+import subprocess
 from typing import Any
 
 from rescue.models import (
@@ -104,6 +106,19 @@ class Module(ModuleBase):
                 ),
             )
 
+        # macOS lists this computer's own address in its ARP table ("permanent");
+        # it is not a neighbour.
+        own_ips = self._local_ips(profile.platform.value)
+        entries = [e for e in entries if e.ip not in own_ips]
+        if not entries:
+            return CheckResult(
+                module_name=self.name,
+                error=(
+                    "No other devices were visible in the neighbour table. Check that "
+                    "this machine is connected to the network."
+                ),
+            )
+
         gateway_ips = {gw.ip for gw in neighbors.read_gateways(profile.platform.value)}
         vendors = neighbors.load_oui_vendors(_LAN_COMMON_DIR)
 
@@ -165,6 +180,25 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     # ---------------- internals ----------------
+
+    @staticmethod
+    def _local_ips(platform: str) -> set[str]:
+        """IPv4 addresses that belong to this computer ({} if they can't be read)."""
+        commands = {
+            "darwin": (["ifconfig"], r"\binet (\d{1,3}(?:\.\d{1,3}){3})"),
+            "linux": (["ip", "-o", "-4", "addr", "show"], r"\binet (\d{1,3}(?:\.\d{1,3}){3})"),
+            "win32": (["ipconfig"], r"IPv4[^:\n]*:\s*(\d{1,3}(?:\.\d{1,3}){3})"),
+        }
+        spec = commands.get(platform)
+        if not spec:
+            return set()
+        try:
+            out = subprocess.run(
+                spec[0], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return set(re.findall(spec[1], out)) if isinstance(out, str) else set()
 
     def _describe_devices(
         self,

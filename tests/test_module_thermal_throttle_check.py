@@ -67,12 +67,23 @@ def _make_subprocess_result(
             else:
                 result.stdout = ""
 
-        # pmset -g thermlog
+        # pmset -g therm (one-shot; `thermlog` streams forever and must not be used)
         elif "pmset" in cmd_str and "thermlog" in cmd_str:
+            raise AssertionError("pmset -g thermlog never returns")
+        elif "pmset" in cmd_str and "therm" in cmd_str:
             if throttled:
-                result.stdout = "Thermal conditions are active. Throttling is true.\n"
+                # man pmset: -g therm lists CPU_Speed_Limit etc. when limited
+                result.stdout = (
+                    "CPU_Scheduler_Limit \t= 100\nCPU_Available_CPUs \t= 16\n"
+                    "CPU_Speed_Limit \t= 70\n"
+                )
             else:
-                result.stdout = "Thermal conditions are inactive. Throttling is false.\n"
+                # captured on a real Apple silicon Mac
+                result.stdout = (
+                    "Note: No thermal warning level has been recorded\n"
+                    "Note: No performance warning level has been recorded\n"
+                    "Note: No CPU power status has been recorded\n"
+                )
 
         # ioreg for AppleSMCFan
         elif "ioreg" in cmd_str and "AppleSMCFan" in cmd_str:
@@ -199,8 +210,8 @@ def test_thermal_cpu_frequency_normal():
         result = mod.check(_make_profile())
     assert result.has_issues
     freq_findings = [f for f in result.findings if f.data.get("check") == "cpu_frequency"]
-    assert len(freq_findings) > 0
-    assert freq_findings[0].severity == Severity.INFO
+    # Intel hw.cpufrequency is the nominal clock, not a measurement: no "normal" claim
+    assert freq_findings == []
 
 
 def test_thermal_throttle_active():
@@ -294,7 +305,7 @@ def test_thermal_critical_fix():
     critical_actions = [a for a in fix.actions if "critical" in a.title.lower()]
     assert len(critical_actions) > 0
     assert "shut down" in critical_actions[0].description.lower()
-    assert "thermal paste" in critical_actions[0].description.lower()
+    assert "service provider" in critical_actions[0].description.lower()
 
 
 def test_thermal_warning_fix():
@@ -389,3 +400,78 @@ def test_thermal_clean_system():
     warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
     assert len(critical_findings) == 0
     assert len(warning_findings) == 0
+
+
+def test_apple_silicon_without_root_is_not_ok_with_nothing():
+    """Real Apple silicon, no root: ioreg AppleSMC/AppleSMCFan print nothing, hw.cpufrequency
+    prints nothing, pmset has no data. Must say it couldn't check, not return ok with no findings."""
+    mod = _get_module()
+    fake_run = _make_subprocess_result()  # nothing readable
+
+    def run(cmd, **kwargs):
+        if "pmset" in " ".join(cmd):
+            r = fake_run(cmd, **kwargs)
+            r.stdout = ""
+            return r
+        return fake_run(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_apple_silicon_reports_throttle_state_and_what_it_could_not_read():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_subprocess_result()):
+        result = mod.check(_make_profile())
+    assert result.supported
+    checks = {f.data.get("check") for f in result.findings}
+    assert "thermal_throttle_state" in checks
+    cc = [f for f in result.findings if f.code == "performance.thermal_throttle_check.couldnt_check"]
+    assert cc and "temperature" in cc[0].description and "fan" in cc[0].description
+
+
+def test_never_calls_sudo_or_thermlog():
+    mod = _get_module()
+    seen = []
+    base = _make_subprocess_result()
+
+    def spy(cmd, **kwargs):
+        seen.append(cmd)
+        return base(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    flat = [" ".join(c) for c in seen]
+    assert not any(c.startswith("sudo") or "thermlog" in c for c in flat)
+
+
+def _pmset_run(text):
+    base = _make_subprocess_result()
+
+    def run(cmd, **kw):
+        if "pmset" in " ".join(cmd):
+            r = base(cmd, **kw)
+            r.stdout = text
+            return r
+        return base(cmd, **kw)
+    return run
+
+
+def test_one_no_note_plus_recorded_warning_is_not_all_clear():
+    mod = _get_module()
+    text = ("Note: No thermal warning level has been recorded\n"
+            "Performance warning level = 70\n")
+    with patch("subprocess.run", side_effect=_pmset_run(text)):
+        result = mod.check(_make_profile())
+    f = [f for f in result.findings if f.data.get("check") == "thermal_throttle_state"]
+    assert f and f[0].severity == Severity.WARNING
+
+
+def test_all_clear_needs_both_thermal_and_performance_notes():
+    mod = _get_module()
+    text = "Note: No thermal warning level has been recorded\nNote: No CPU power status has been recorded\n"
+    with patch("subprocess.run", side_effect=_pmset_run(text)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "thermal_throttle_state" for f in result.findings)

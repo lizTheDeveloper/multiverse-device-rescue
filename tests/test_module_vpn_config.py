@@ -23,7 +23,11 @@ def _make_profile():
 def _get_module():
     modules_dir = Path(__file__).parent.parent / "modules"
     modules = discover_modules(modules_dir)
-    return next(m for m in modules if m.name == "vpn_config")
+    mod = next(m for m in modules if m.name == "vpn_config")
+    # Never look at this machine's real Applications / LaunchDaemons folders.
+    mod.APP_DIRS = ()
+    mod.DAEMON_DIRS = ()
+    return mod
 
 
 def _fake_scutil_run(vpn_list_output, status_output=None):
@@ -203,10 +207,13 @@ def test_vpn_config_multiple_vpns():
 def test_vpn_config_with_third_party_apps():
     """Test detection of third-party VPN apps."""
     vpn_list_output = ""
-    extension_output = """
-    com.mullvad.vpn [enabled]
-    com.expressvpn.app [enabled]
-    """
+    # Real `systemextensionsctl list` row format (tab separated)
+    extension_output = (
+        "1 extension(s)\n"
+        "--- com.apple.system_extension.network_extension (Go to 'System Settings')\n"
+        "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+        "*\t*\tCG7WG4Z3HX\tcom.expressvpn.vpn.extension (1.0/1)\tExpressVPN\t[activated enabled]\n"
+    )
 
     mod = _get_module()
 
@@ -305,9 +312,9 @@ def test_vpn_config_scutil_error():
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
 
-    # Should still complete without crashing
-    # Will report no VPN found
-    assert isinstance(result, type(mod.check(_make_profile())))
+    # A failed read is not "No VPN configured"
+    assert not any(f.code == "security.vpn_config.no_vpn" for f in result.findings)
+    assert any(f.code == "security.vpn_config.couldnt_check" for f in result.findings)
 
 
 def test_vpn_config_extract_vpn_name():
@@ -363,3 +370,47 @@ def test_macos26_vpn_app_profile_is_found():
     assert mod._parse_nc_line(_NC_LIST_MACOS26.splitlines()[2]) == (
         "Speedify", "com.connectify.Speedify")
     assert mod._parse_nc_line(_NC_LIST_MACOS26.splitlines()[1]) is None  # a modem, not a VPN
+
+
+def test_disconnected_vpn_is_not_reported_as_connected():
+    """Regression: 'connected' in 'disconnected' is True."""
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = "Disconnected\n" if cmd[:3] == ["scutil", "--nc", "status"] else ""
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        assert mod._check_vpn_status("Speedify") == "Disconnected"
+
+
+def test_list_line_status_is_used():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_scutil_run(_NC_LIST_MACOS26)):
+        mod._list_vpn_configs()
+    assert mod._nc_status["Speedify"] == "Disconnected"
+
+
+def test_mullvad_app_and_daemon_are_found_once(tmp_path):
+    """Real Mac: Mullvad is neither a scutil service nor a system extension; it is an
+    app plus a LaunchDaemon (net.mullvad.daemon.plist)."""
+    mod = _get_module()
+    apps = tmp_path / "Applications"
+    daemons = tmp_path / "LaunchDaemons"
+    apps.mkdir()
+    daemons.mkdir()
+    (apps / "Mullvad VPN.app").mkdir()
+    (apps / "Safari.app").mkdir()
+    (daemons / "net.mullvad.daemon.plist").write_text("")
+    (daemons / "com.apple.something.plist").write_text("")
+    mod.APP_DIRS = (str(apps),)
+    mod.DAEMON_DIRS = (str(daemons),)
+    with patch("subprocess.run", side_effect=_fake_scutil_run("")):
+        found = mod._check_third_party_vpns()
+        result = mod.check(_make_profile())
+    assert found == ["Mullvad VPN (app)"]
+    assert not any(f.code == "security.vpn_config.no_vpn" for f in result.findings)
+    assert any(f.code == "security.vpn_config.third_party_vpns" for f in result.findings)

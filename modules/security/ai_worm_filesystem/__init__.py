@@ -33,18 +33,20 @@ except Exception:
     pass
 
 _OBFUSCATION_PATTERNS = [
-    re.compile(r"exec\s*\(\s*base64\.b64decode\s*\("),
-    re.compile(r"eval\s*\(\s*atob\s*\("),
-    re.compile(r"eval\s*\(\s*Buffer\.from\s*\(.*,\s*['\"]base64['\"]\s*\)"),
-    re.compile(r"exec\s*\(\s*compile\s*\(\s*base64\."),
+    re.compile(r"\bexec\s*\(\s*base64\.b64decode\s*\("),
+    re.compile(r"\beval\s*\(\s*atob\s*\("),
+    re.compile(r"\beval\s*\(\s*Buffer\.from\s*\(.*,\s*['\"]base64['\"]\s*\)"),
+    re.compile(r"\bexec\s*\(\s*compile\s*\(\s*base64\."),
 ]
 
 # Plain-text "download and run" one-liners. Not obfuscated, but worth a look in
 # a loose script; ordinary in library source that prints install instructions.
 _PIPE_TO_SHELL_PATTERNS = [
-    re.compile(r"curl\s+[^\n]*\|\s*(bash|sh|zsh|python|node)"),
-    re.compile(r"wget\s+[^\n]*\|\s*(bash|sh|zsh|python|node)"),
-    re.compile(r"wget\s+-O\s*-\s+[^\n]*\|\s*(bash|sh|zsh|python|node)"),
+    # Piped straight into a shell, or into python/node reading the script from
+    # stdin. `| python -c "..."` / `| python3 -m json.tool` just parse the output
+    # (very common with curl) and are NOT "download and run".
+    re.compile(r"\b(?:curl|wget)\s+[^\n]*\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b(?!\.)"),
+    re.compile(r"\b(?:curl|wget)\s+[^\n]*\|\s*(?:sudo\s+)?(?:python3?|node)\s*(?:-\s*)?(?=$|[;&)\"'`\n]|\s*$)", re.M),
 ]
 
 # Directory markers for package-manager-managed trees. Files here are installed
@@ -54,6 +56,21 @@ _PACKAGE_TREE_MARKERS = (
     "/.npm/", "/.cargo/registry/", "/.pnpm/", "/pnpm/store/", "/.pnpm-store/",
     "/Library/pnpm/", "/Cellar/", "/.venv/", "/venv/",
 )
+
+
+def _is_mention(content: str, start: int, kind: str = "obfuscated") -> bool:
+    """True if the match sits in a comment or a quoted string - text ABOUT the pattern
+    (a security tool's rules, docs), not code that runs it."""
+    line_start = content.rfind("\n", 0, start) + 1
+    prefix = content[line_start:start]
+    stripped = prefix.lstrip()
+    if stripped.startswith(("*", "//", "#", "/*")):
+        return True
+    if kind == "pipe_to_shell":
+        # os.system("curl ... | sh") is how a real dropper is written; a quote
+        # before the command does not make it harmless.
+        return False
+    return prefix.rstrip().endswith(("'", '"', "`"))
 
 
 def _in_package_tree(path: str) -> bool:
@@ -267,6 +284,12 @@ class Module(ModuleBase):
         for result in self._scan_for_obfuscated_scripts(profile):
             kind = result.get("kind", "obfuscated")
             path = result["path"]
+            if result.get("mention") or (
+                kind == "pipe_to_shell"
+                and result.get("in_package_tree", _in_package_tree(path))
+            ):
+                library_mentions.append(path)
+                continue
             if kind == "pipe_to_shell":
                 if result.get("in_package_tree", _in_package_tree(path)):
                     library_mentions.append(path)
@@ -329,10 +352,11 @@ class Module(ModuleBase):
                         "files)"
                     ),
                     description=(
-                        "Some installed software packages contain text like "
-                        "'curl ... | bash' (for example, install instructions they "
-                        "print). That is normal for library source code and is listed "
-                        "here only for completeness."
+                        "Some files only mention suspicious-looking code in comments or "
+                        "quoted text, or are installed library code with install "
+                        "instructions such as 'curl ... | bash'. Security tools and "
+                        "documentation do this, and nothing here runs it. Listed only "
+                        "for completeness."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -386,6 +410,7 @@ class Module(ModuleBase):
                                         "path": str(f),
                                         "pattern": match.group(0),
                                         "kind": kind,
+                                        "mention": _is_mention(content, match.start(), kind),
                                         "in_package_tree": _in_package_tree(str(f)),
                                     }
                                 )

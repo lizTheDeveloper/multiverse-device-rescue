@@ -48,68 +48,47 @@ def _fake_run_no_extensions():
     return fake_run
 
 
-def _fake_run_single_active_extension():
-    """Single active network extension"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
+REAL_OUTPUT = (
+    "4 extension(s)\n"
+    "--- com.apple.system_extension.cmio (Go to 'System Settings > General > Login Items & Extensions > Camera Extensions' to modify these system extension(s))\n"
+    "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+    "*\t*\t2MMRE5MTB8\tcom.obsproject.obs-studio.mac-camera-extension (32.2.2/31845296735)\tOBS Virtual Camera\t[activated enabled]\n"
+    "*\t*\tRYV39G6US3\tcom.emeet.studio.next.mac-camera-extension (0.3/0.0.3)\tcom.emeet.studio.next.mac-camera-extension\t[activated enabled]\n"
+    "*\t*\t97Z3HJWCRT\tcom.opalcamera.Opal.v2.opalCameraExtension (1.1.2/24)\topalCameraExtension\t[activated enabled]\n"
+    "--- com.apple.system_extension.driver_extension (Go to 'System Settings > General > Login Items & Extensions > Driver Extensions' to modify these system extension(s))\n"
+    "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+    "*\t*\t52444FG85C\tcom.silabs.cp210x (6.0.2/1)\tcom.silabs.cp210x\t[activated enabled]\n"
+)
 
-        if "systemextensionsctl" in cmd_str and "list" in cmd_str:
-            return _make_subprocess_result(
-                "[com.apple.ABCD1234] com.apple.networkext - version 1.0 - activated [Network Extension]\n"
-            )
-        return _make_subprocess_result()
+
+def _run_with(stdout, returncode=0):
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result(stdout, "", returncode)
     return fake_run
+
+
+def _fake_run_single_active_extension():
+    return _run_with(REAL_OUTPUT)
 
 
 def _fake_run_multiple_extensions():
-    """Multiple extensions with different states and categories"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "systemextensionsctl" in cmd_str and "list" in cmd_str:
-            return _make_subprocess_result(
-                "[com.apple.ABCD1234] com.apple.networkext - version 1.0 - activated [Network Extension]\n"
-                "[com.apple.EFGH5678] com.apple.endpointsec - version 2.0 - activated [Endpoint Security]\n"
-                "[com.vendor.IJKL9999] com.vendor.driverkit - version 1.5 - deactivated [DriverKit]\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
+    return _run_with(
+        REAL_OUTPUT.replace("4 extension(s)", "5 extension(s)")
+        + "\t*\tABCD123456\tcom.vendor.driverkit (1.5/1)\tVendor Driver\t[terminated waiting to uninstall on reboot]\n"
+    )
 
 
 def _fake_run_extension_waiting_approval():
-    """Extension waiting for user approval"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "systemextensionsctl" in cmd_str and "list" in cmd_str:
-            return _make_subprocess_result(
-                "[com.apple.ABCD1234] com.apple.networkext - version 1.0 - waiting for user approval [Network Extension]\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
+    return _run_with(
+        "1 extension(s)\n"
+        "--- com.apple.system_extension.network_extension (Go to 'System Settings')\n"
+        "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+        "\t*\tABCD123456\tcom.vendor.filter (1.0/1)\tVendor Filter\t[activated waiting for user]\n"
+    )
 
 
 def _fake_run_systemextensionsctl_not_available():
-    """systemextensionsctl command not found (older macOS)"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "systemextensionsctl" in cmd_str:
-            return _make_subprocess_result("", "command not found", 127)
-        return _make_subprocess_result()
-    return fake_run
+    return _run_with("", 127)
 
 
 def test_system_extensions_discovered():
@@ -124,7 +103,40 @@ def test_system_extensions_no_extensions():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_no_extensions()):
         result = mod.check(_make_profile())
-    assert not result.has_issues
+    # Empty output with exit 0 and no "0 extension(s)" line is not "none installed"
+    assert result.supported is False
+    with patch("subprocess.run", side_effect=_run_with("0 extension(s)\n")):
+        result = mod.check(_make_profile())
+    assert result.supported and not result.findings
+
+
+def test_system_extensions_real_output_finds_all_four():
+    """Regression: the old parser matched nothing in real output (0 findings, 4 installed)."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_single_active_extension()):
+        result = mod.check(_make_profile())
+    assert result.supported
+    names = sorted(f.data["name"] for f in result.findings)
+    assert len(names) == 4
+    assert "OBS Virtual Camera" in names
+    assert {f.data["category"] for f in result.findings} == {"cmio", "driver_extension"}
+
+
+def test_system_extensions_unreadable_output_is_not_clean():
+    mod = _get_module()
+    garbage = "2 extension(s)\nsomething completely different\n"
+    with patch("subprocess.run", side_effect=_run_with(garbage)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_system_extensions_terminated_is_info_not_warning():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_multiple_extensions()):
+        result = mod.check(_make_profile())
+    term = [f for f in result.findings if f.data["name"] == "Vendor Driver"]
+    assert term and term[0].severity == Severity.INFO
 
 
 def test_system_extensions_single_active():
@@ -145,7 +157,7 @@ def test_system_extensions_multiple_extensions():
     assert result.has_issues
     # Should have findings for active extensions
     info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) >= 2  # At least 2 active extensions
+    assert len(info_findings) >= 4
 
 
 def test_system_extensions_waiting_approval():
@@ -163,8 +175,8 @@ def test_system_extensions_not_available():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_systemextensionsctl_not_available()):
         result = mod.check(_make_profile())
-    # Should not crash, may have no findings or a note that it's not available
-    assert isinstance(result, object)
+    assert result.supported is False
+    assert not result.findings
 
 
 def test_system_extensions_fix_is_informational():

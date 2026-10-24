@@ -210,3 +210,25 @@ def test_mail_config_fix_check_frequency():
     # Should have actions for all findings
     assert len(fix.actions) > 0
     assert fix.all_succeeded
+
+
+def test_unreadable_account_list_does_not_report_zero():
+    """Real macOS 26: `defaults read com.apple.mail MailAccounts` -> 'does not exist'.
+    The finding must not carry count 0 / 'POP 0, disabled 0' as if measured."""
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "The domain/default pair of (com.apple.mail, MailAccounts) does not exist"
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        with patch.object(mod, '_get_mail_directory_size', return_value=0):
+            result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "mail_accounts")
+    assert f.data["count"] is None and f.data["pop_count"] is None
+    assert f.code == "integrity.mail_config.couldnt_check"
+    fix = mod.fix(result, Mode.MANUAL)
+    assert all("0 mail account" not in a.description for a in fix.actions)

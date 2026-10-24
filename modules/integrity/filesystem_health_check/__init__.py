@@ -24,6 +24,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.filesystem_health_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -130,9 +132,26 @@ class Module(ModuleBase):
 
         # Check filesystem consistency
         verify_result = self._run_verify_volume()
-        if verify_result:
-            verify_findings = self._parse_verify_output(verify_result)
-            findings.extend(verify_findings)
+        verify_findings = self._parse_verify_output(verify_result) if verify_result else []
+        findings.extend(verify_findings)
+        if not verify_findings:
+            # Timed out, failed, or said something we don't recognise: not "clean".
+            findings.append(
+                Finding(
+                    title="Couldn't finish the disk check",
+                    description=(
+                        "The check of your main drive's structure (diskutil verifyVolume) "
+                        "did not finish or gave an answer this checkup does not "
+                        "recognise, so the drive's structure was not verified. That is "
+                        "not the same as a clean result. You can run First Aid in Disk "
+                        "Utility yourself."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.filesystem_health_check.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
 
         # Check inode usage
         inode_info = self._check_inode_usage()
@@ -407,8 +426,13 @@ class Module(ModuleBase):
         """Check for excessive APFS snapshots."""
         findings = []
 
-        # Count snapshot lines
-        snapshot_lines = [line for line in apfs_output.split("\n") if "Snapshot" in line]
+        # Count snapshots. `diskutil apfs list` prints several lines per snapshot
+        # ("Snapshot:", "Snapshot Disk:", "Snapshot Mount Point:", "Snapshot Sealed:"),
+        # so count only the "Snapshot: <UUID>" line.
+        snapshot_lines = [
+            line for line in apfs_output.split("\n")
+            if re.search(r"Snapshot:\s+[0-9A-Fa-f]{8}-[0-9A-Fa-f-]{27}\b", line)
+        ]
         snapshot_count = len(snapshot_lines)
 
         if snapshot_count > 50:

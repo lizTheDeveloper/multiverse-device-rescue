@@ -237,3 +237,6 @@ def test_macos26_recovery_key_needs_root_is_info_and_not_present():
     text = " ".join(f.description for f in result.findings)
     assert "recovery key: present" not in text
     assert "Personal recovery key: couldn't check" in text
+    # `fdesetup list` needs root: the summary must not claim "none detected"
+    assert "none detected" not in text
+    assert "could not be listed" in text

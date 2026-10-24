@@ -45,14 +45,22 @@ class Module(ModuleBase):
         "security.xprotect_status.xprotect_outdated",
         "security.xprotect_status.xprotect_old",
         "security.xprotect_status.mrt_version",
+        # Retired, never emitted: Apple stopped updating MRT, so its age is not a problem.
+        # Kept declared because a guide lists it: code="security.xprotect_status.mrt_outdated"
         "security.xprotect_status.mrt_outdated",
+        "security.xprotect_status.couldnt_check",
     ]
+    _xprotect_unreadable = False
+    _history_cache = None
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
         # Check Gatekeeper status (CRITICAL if disabled)
         gatekeeper_status = self._get_gatekeeper_status()
+        if gatekeeper_status is None:
+            not_checked.append("whether Gatekeeper (the app safety check) is on")
         if gatekeeper_status == "disabled":
             findings.append(
                 Finding(
@@ -88,8 +96,10 @@ class Module(ModuleBase):
 
         # Check XProtect definitions version
         xprotect_version = self._get_xprotect_version()
-        if xprotect_version is None:
-            # XProtect bundle is missing or unreadable
+        if xprotect_version is None and self._xprotect_unreadable:
+            not_checked.append("the XProtect version (the read failed)")
+        elif xprotect_version is None:
+            # XProtect bundle is missing
             findings.append(
                 Finding(
                     title="Your Mac's built-in virus list is missing",
@@ -142,8 +152,13 @@ class Module(ModuleBase):
                     )
                 )
 
-            # Check last update date
-            last_update = self._get_xprotect_last_update()
+            # Check last update date (one read of the install history serves XProtect and MRT)
+            history = self._get_install_history()
+            last_update = self._latest_date(history, "XProtectPlistConfigData") if history else None
+            if history is None or last_update is None:
+                not_checked.append(
+                    "when XProtect was last updated (the install history could not be read)"
+                )
             if last_update:
                 if not self._is_recent(last_update):
                     findings.append(
@@ -164,15 +179,25 @@ class Module(ModuleBase):
                         )
                     )
 
-        # Check MRT version and last update
-        mrt_version, mrt_last_update = self._get_mrt_info()
+        # MRT (the older Malware Removal Tool) is no longer updated by Apple; its
+        # newer replacement ships inside the XProtect updates checked above. So a
+        # stale MRT date is normal and is reported as information only.
+        mrt_version, mrt_last_update = (
+            self._mrt_from_history(self._get_install_history_cached()) if xprotect_version is not None else (None, None)
+        )
         if mrt_version:
             findings.append(
                 Finding(
                     title=f"Malware removal tool: version {mrt_version}",
                     description=(
                         f"Malware Removal Tool version is {mrt_version}. "
-                        f"Last update: {mrt_last_update or 'unknown'}"
+                        + (
+                            f"Last update: {mrt_last_update}. "
+                            if mrt_last_update
+                            else "Its last update date could not be read. "
+                        )
+                        + "Apple no longer updates this older tool; newer protection "
+                        "arrives with the XProtect updates."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -181,24 +206,21 @@ class Module(ModuleBase):
                 )
             )
 
-            # Check if MRT is old
-            if mrt_last_update and not self._is_recent(mrt_last_update):
-                findings.append(
-                    Finding(
-                        title="Your Mac's malware cleaner is out of date",
-                        description=(
-                            "Your Mac has a tool that removes bad software, but its last "
-                            f"update was on {mrt_last_update}. That was more than {DEFINITIONS_MAX_AGE_DAYS} "
-                            "days ago, so it may not catch the newest threats.\n\n"
-                            "What to do: Open System Settings, go to General > Software "
-                            "Update, and install the latest updates."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        code="security.xprotect_status.mrt_outdated",
-                        data={"check": "mrt_outdated", "last_update": mrt_last_update},
-                    )
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Couldn't check part of your Mac's built-in protection",
+                    description=(
+                        "These were not checked, which is not the same as being fine: "
+                        + "; ".join(not_checked)
+                        + "."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.xprotect_status.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
                 )
+            )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -261,6 +283,8 @@ class Module(ModuleBase):
                 ["spctl", "--status"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -274,103 +298,98 @@ class Module(ModuleBase):
             return None
 
     def _get_xprotect_version(self) -> int | None:
+        """XProtect definitions version via defaults read.
+
+        Returns the version, or None. When None, self._xprotect_unreadable says
+        whether the read failed (True) or the file is simply not there (False).
         """
-        Retrieve XProtect definitions version via defaults read.
-        Returns the version as an integer, or None if the bundle is missing/unreadable.
-        """
+        self._xprotect_unreadable = False
         try:
             result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    XPROTECT_META_PLIST,
-                    "Version",
-                ],
+                ["defaults", "read", XPROTECT_META_PLIST, "Version"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                # Bundle missing or unreadable
-                return None
-            version_str = result.stdout.strip()
-            # Parse the version string to an integer (e.g., "4001" -> 4001)
-            return int(version_str)
-        except (OSError, ValueError):
-            # OSError: command not found or execution failed
-            # ValueError: version string is not a valid integer
+        except (OSError, subprocess.SubprocessError):
+            self._xprotect_unreadable = True
+            return None
+        if result.returncode != 0:
+            if "does not exist" not in (result.stderr or ""):
+                # Failed for some other reason: do not claim the list is missing.
+                self._xprotect_unreadable = bool((result.stderr or "").strip())
+            return None
+        try:
+            return int(result.stdout.strip())
+        except ValueError:
+            self._xprotect_unreadable = True
             return None
 
-    def _get_xprotect_last_update(self) -> str | None:
-        """Get XProtect last update date from system_profiler.
+    def _get_install_history(self) -> list[dict] | None:
+        """Parse `system_profiler SPInstallHistoryDataType` (one run per check).
 
-        Returns: date string in format "YYYY-MM-DD" or None
+        Real format (indented blocks, dates are MM/DD/YY, H:MM AM):
+
+            XProtectPlistConfigData:
+
+              Version: 5368
+              Source: Apple
+              Install Date: 10/21/26, 7:28 PM
         """
+        self._history_cache = None
         try:
             result = subprocess.run(
                 ["system_profiler", "SPInstallHistoryDataType"],
                 capture_output=True,
                 text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout:
+            return None
+        entries = []
+        for name, body in re.findall(
+            r"^    (\S[^\n]*):\n\n((?:      [^\n]+\n?)+)", result.stdout, re.M
+        ):
+            d = re.search(r"Install Date: (\d{1,2})/(\d{1,2})/(\d{2,4})", body)
+            if not d:
+                continue
+            mo, dy, yr = (int(x) for x in d.groups())
+            yr += 2000 if yr < 100 else 0
+            try:
+                date = datetime(yr, mo, dy).date()
+            except ValueError:
+                continue
+            v = re.search(r"Version: (\S+)", body)
+            entries.append({"name": name, "version": v.group(1) if v else None, "date": date})
+        if not entries:
+            return None
+        self._history_cache = entries
+        return entries
 
-            for line in result.stdout.split("\n"):
-                if "XProtect" in line:
-                    # Look for date patterns like "2024-07-15"
-                    match = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-                    if match:
-                        return match.group(1)
-        except Exception:
-            pass
+    def _get_install_history_cached(self) -> list[dict] | None:
+        return self._history_cache
 
-        return None
+    @staticmethod
+    def _latest_date(history: list[dict], name: str) -> str | None:
+        dates = [e["date"] for e in history if e["name"] == name]
+        return max(dates).strftime("%Y-%m-%d") if dates else None
 
-    def _get_mrt_info(self) -> tuple[str | None, str | None]:
-        """Get MRT (Malware Removal Tool) version and last update date.
-
-        Returns: (version, last_update_date) tuple where last_update_date is in format "YYYY-MM-DD"
-        """
-        version = None
-        last_update = None
-
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPInstallHistoryDataType"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return None, None
-
-            for line in result.stdout.split("\n"):
-                if "MRT" in line or "Malware Removal" in line:
-                    # Extract version (e.g., "1.2.3" or "4001")
-                    version_match = re.search(r"(\d+(?:\.\d+)*)", line)
-                    if version_match and not version:
-                        version = version_match.group(1)
-
-                    # Extract date (e.g., "2024-07-15")
-                    date_match = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-                    if date_match and not last_update:
-                        last_update = date_match.group(1)
-
-                    if version and last_update:
-                        break
-        except Exception:
-            pass
-
-        return version, last_update
+    @staticmethod
+    def _mrt_from_history(history: list[dict] | None) -> tuple[str | None, str | None]:
+        if not history:
+            return None, None
+        mrt = [e for e in history if e["name"] == "MRTConfigData"]
+        if not mrt:
+            return None, None
+        latest = max(mrt, key=lambda e: e["date"])
+        return latest["version"], latest["date"].strftime("%Y-%m-%d")
 
     def _is_recent(self, date_str: str) -> bool:
-        """Check if a date string is recent (within DEFINITIONS_MAX_AGE_DAYS).
-
-        date_str should be in format "YYYY-MM-DD"
-        Returns: True if within max age, False if older
-        """
-        try:
-            date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
-            today = datetime.now().date()
-            age = (today - date_obj).days
-            return age <= DEFINITIONS_MAX_AGE_DAYS
-        except Exception:
-            return True  # If we can't parse, assume it's recent
+        """True if a YYYY-MM-DD date is within DEFINITIONS_MAX_AGE_DAYS."""
+        date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+        age = (datetime.now().date() - date_obj).days
+        return age <= DEFINITIONS_MAX_AGE_DAYS
