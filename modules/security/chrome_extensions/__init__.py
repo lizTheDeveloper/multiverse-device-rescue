@@ -36,7 +36,23 @@ class Module(ModuleBase):
     # Powers that let an extension control or intercept your browsing, on top of
     # being able to read every site. (activeTab is narrow - only the tab you click
     # on - and is NOT broad. "tabs" only exposes page addresses and titles.)
-    RISKY_PERMISSIONS = {"webRequestBlocking", "debugger", "proxy"}
+    RISKY_PERMISSIONS = {
+        "webRequest", "webRequestBlocking", "debugger", "proxy",
+        "cookies", "nativeMessaging", "management",
+    }
+    STORE_UPDATE_URLS = (
+        "https://clients2.google.com/service/update2/crx",
+        "http://clients2.google.com/service/update2/crx",
+    )
+    _PLAIN = {
+        "cookies": "read your sign-in cookies",
+        "nativeMessaging": "talk to programs on your Mac",
+        "management": "switch other extensions on and off",
+        "debugger": "control the pages you have open",
+        "proxy": "reroute your internet traffic",
+        "webRequest": "watch your web traffic",
+        "webRequestBlocking": "block or change your web traffic",
+    }
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
@@ -55,33 +71,47 @@ class Module(ModuleBase):
             extension_info[name] = perms
             if ext_data.get("all_sites"):
                 all_site_names.append(name)
-                risky = sorted(p for p in perms if p in self.RISKY_PERMISSIONS)
-                if risky:
-                    warn_list.append((name, risky))
+                risky = sorted(p for p in set(perms) if p in self.RISKY_PERMISSIONS)
+                from_store = bool(ext_data.get("from_store"))
+                if risky or not from_store:
+                    warn_list.append((name, risky, from_store))
 
-        for ext_name, risky in warn_list:
+        for ext_name, risky, from_store in warn_list:
+            can = "can read and change every site you visit"
+            if risky:
+                can += " and " + ", ".join(self._PLAIN[r] for r in risky)
+            if from_store:
+                lead = (
+                    f"The extension '{ext_name}' came from the Chrome Web Store and {can}. "
+                    "Many well-known tools (password managers, shopping and writing "
+                    "helpers) work this way. It is listed so you know."
+                )
+                sev = Severity.INFO
+            else:
+                lead = (
+                    f"The extension '{ext_name}' did not come from the Chrome Web Store "
+                    f"(it was added another way) and {can}. Adware and data-stealing "
+                    "extensions are usually installed this way."
+                )
+                sev = Severity.WARNING
             findings.append(
                 Finding(
                     title=f"Extension with broad permissions: {ext_name}",
                     description=(
-                        f"The extension '{ext_name}' can read and change what you see on "
-                        f"every website, and it also asks for: {', '.join(risky)}. "
-                        "That combination lets an extension watch or alter almost "
-                        "everything you do in the browser. Many useful tools ask for "
-                        "this, but a compromised or malicious extension could abuse it. "
-                        "If you do not recognize this extension or no longer use it, "
-                        "it is a good idea to remove it.\n\n"
+                        lead + " If you do not recognize it or no longer use it, "
+                        "review it and remove it.\n\n"
                         "What to do: Go to chrome://extensions in your browser, find "
                         "the extension, and turn it off or remove it if you don't trust "
                         "it."
                     ),
-                    severity=Severity.WARNING,
+                    severity=sev,
                     category=self.category,
                     code="security.chrome_extensions.broad_permissions",
                     data={
                         "check": "broad_permissions",
                         "extension": ext_name,
                         "permissions": risky + ["all websites"],
+                        "from_web_store": from_store,
                     },
                 )
             )
@@ -258,6 +288,7 @@ class Module(ModuleBase):
 
         for prof in profiles:
             disabled = self._disabled_ids(prof)
+            settings = self._ext_settings(prof)
             ids = set()
             try:
                 ext_dirs = [d for d in (prof / "Extensions").iterdir() if d.is_dir()]
@@ -303,7 +334,15 @@ class Module(ModuleBase):
                     x in self.ALL_SITE_PATTERNS or x == "all_urls"
                     for x in perms + hosts + scripts
                 )
+                upd = manifest.get("update_url")
+                st = settings.get(ext_id) or {}
+                from_store = (
+                    isinstance(upd, str)
+                    and upd.rstrip("/") in self.STORE_UPDATE_URLS
+                    and st.get("location") != 4  # 4 = loaded unpacked
+                )
                 merged[ext_id] = {
+                    "from_store": from_store,
                     "name": self._extension_name(manifest, version_dir, ext_id),
                     "permissions": perms + hosts,
                     "all_sites": all_sites,
@@ -312,6 +351,17 @@ class Module(ModuleBase):
                 }
             self._profile_counts[prof.name] = ids
         return merged, unreadable
+
+    @staticmethod
+    def _ext_settings(profile_dir: Path) -> dict:
+        out: dict = {}
+        for fname in ("Preferences", "Secure Preferences"):
+            try:
+                with open(profile_dir / fname, "r") as f:
+                    out.update(json.load(f).get("extensions", {}).get("settings", {}))
+            except (OSError, ValueError, AttributeError):
+                continue
+        return out
 
     @staticmethod
     def _disabled_ids(profile_dir: Path) -> set:

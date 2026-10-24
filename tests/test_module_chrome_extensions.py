@@ -301,10 +301,10 @@ def test_other_profiles_are_read(tmp_path):
 def test_host_permissions_and_content_scripts_count_as_all_sites(tmp_path):
     mod = _get_module()
     # Coinbase Wallet / Grammarly style: v3 host_permissions
-    _create_extension(tmp_path, "c" * 32, "Wallet", permissions=["storage"], host_permissions=["https://*/*"])
+    _create_extension(tmp_path, "c" * 32, "Wallet", permissions=["storage"], host_permissions=["https://*/*"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
     # Content-script-only reach
     _create_extension(tmp_path, "d" * 32, "Scripty", permissions=[],
-                      extra={"content_scripts": [{"matches": ["*://*/*"], "js": ["a.js"]}]})
+                      extra={"content_scripts": [{"matches": ["*://*/*"], "js": ["a.js"]}], "update_url": "https://clients2.google.com/service/update2/crx"})
     with patch("pathlib.Path.home", return_value=tmp_path):
         result = mod.check(_make_profile())
     inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
@@ -379,3 +379,34 @@ def test_switched_off_extension_is_listed_but_not_warned(tmp_path):
     inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
     assert inst.data["switched_off"] == ["IE Tab"]
     assert inst.data["count"] == 0
+
+
+def test_store_extension_with_cookies_is_info_and_plain(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "j" * 32, "Honey", permissions=["cookies"],
+                      host_permissions=["<all_urls>"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.INFO
+    assert "read your sign-in cookies" in f.description
+
+
+def test_sideloaded_all_sites_extension_with_cookies_is_warning(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "k" * 32, "Shady", permissions=["cookies"], host_permissions=["<all_urls>"])
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING and f.data["from_web_store"] is False
+
+
+def test_unpacked_location_is_not_store_even_with_store_update_url(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "l" * 32, "Dev", permissions=[], host_permissions=["<all_urls>"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+    prefs = tmp_path / "Library/Application Support/Google/Chrome/Default/Preferences"
+    prefs.write_text(json.dumps({"extensions": {"settings": {"l" * 32: {"location": 4}}}}))
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING
