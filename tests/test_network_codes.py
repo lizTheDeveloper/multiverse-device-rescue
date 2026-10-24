@@ -63,6 +63,7 @@ EXPECTED_CODES: dict[str, set[str]] = {
         "network.vpn_leak_check.dns_leak",
         "network.vpn_leak_check.split_tunneling",
         "network.vpn_leak_check.vpn_not_connected",
+        "network.vpn_leak_check.couldnt_check",
     },
     "network_proxy_check": {
         "network.network_proxy_check.network_query_failed",

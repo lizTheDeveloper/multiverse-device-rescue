@@ -6,10 +6,12 @@ remediates:
   - network.vpn_leak_check.dns_leak
   - network.vpn_leak_check.split_tunneling
   - network.vpn_leak_check.vpn_not_connected
+  - network.vpn_leak_check.couldnt_check
 steps_for:
   network.vpn_leak_check.dns_leak: [1, 4]
   network.vpn_leak_check.split_tunneling: [2, 4]
   network.vpn_leak_check.vpn_not_connected: [3, 4]
+  network.vpn_leak_check.couldnt_check: [4]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4]
 monitoring_risk: false

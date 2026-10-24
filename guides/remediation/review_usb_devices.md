@@ -7,11 +7,13 @@ remediates:
   - security.usb_device_audit.no_vendor_devices
   - security.usb_device_audit.storage_devices
   - security.usb_device_audit.usb_hubs
+  - security.usb_device_audit.couldnt_check
 steps_for:
   security.usb_device_audit.usb_devices: [1]
   security.usb_device_audit.no_vendor_devices: [1, 2]
   security.usb_device_audit.storage_devices: [1, 3]
   security.usb_device_audit.usb_hubs: [1, 4]
+  security.usb_device_audit.couldnt_check: [1]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4]
 ---
