@@ -13,6 +13,12 @@ from rescue.models import (
 )
 from rescue.module_base import ModuleBase
 
+# Targets Windows itself creates for its own sign-in plumbing (not something the user saved)
+WINDOWS_OWN_TARGETS = (
+    "windowslive:", "microsoftaccount:", "virtualapp/", "onedrive cached credential",
+    "xboxlive", "sso_pop_device", "microsoft_oc", "windows live",
+)
+
 # Sensitive service keywords to detect Generic-type credentials to sensitive services
 SENSITIVE_SERVICES = {
     "microsoft.com",
@@ -60,9 +66,27 @@ class Module(ModuleBase):
 
         # Get stored credentials
         creds_output = self._run_cmdkey_list()
+        if creds_output is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows' stored-credential list (cmdkey /list) could not be read, "
+                    "so saved logins were not checked."
+                ),
+            )
         credentials = _parse_cmdkey_output(creds_output)
+        if not credentials and "* none *" not in creds_output.lower():
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The stored-credential list could not be understood (this check "
+                    "reads English Windows output), so saved logins were not checked."
+                ),
+            )
 
-        # Check if domain joined
+        # Check if domain joined (None = could not tell)
         is_domain_joined = self._is_domain_joined()
 
         # Analyze credentials
@@ -85,7 +109,12 @@ class Module(ModuleBase):
                 service_summary[service] = service_summary.get(service, 0) + 1
 
             # Check for generic credentials to sensitive services
-            if cred_type == "Generic" and self._is_sensitive_service(target):
+            if (
+                cred_type == "Generic"
+                and self._is_sensitive_service(target)
+                and not target.lower().replace(":target=", ":").startswith(WINDOWS_OWN_TARGETS)
+                and not any(w in target.lower() for w in WINDOWS_OWN_TARGETS)
+            ):
                 generic_sensitive_creds.append(
                     {
                         "target": target,
@@ -117,7 +146,7 @@ class Module(ModuleBase):
                         "and select it. Look through the list and remove any entries "
                         "for accounts or websites you no longer use."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_credential_manager_audit.credential_sprawl",
                     data={"credential_count": total_count},
@@ -125,20 +154,20 @@ class Module(ModuleBase):
             )
 
         # WARNING: Domain credentials on non-domain-joined machine
-        if domain_type_creds and not is_domain_joined:
+        if domain_type_creds and is_domain_joined is False:
             findings.append(
                 Finding(
-                    title=f"Old work login details found ({len(domain_type_creds)})",
+                    title=f"Saved logins for other computers or networks ({len(domain_type_creds)})",
                     description=(
-                        f"We found {len(domain_type_creds)} saved passwords for work or "
-                        "school networks. Your computer is not currently connected to "
-                        "those networks, so these are likely leftovers from a previous "
-                        "job or a remote session.\n\n"
+                        f"We found {len(domain_type_creds)} saved network logins (of the "
+                        "'Domain Password' kind). On a home computer these are usually "
+                        "for a shared PC, a NAS or a printer, or leftovers from a former "
+                        "work or school network.\n\n"
                         "What to do: Open the Start menu, type 'Credential Manager', "
                         "and select it. Check the list for any work or school accounts "
                         "you no longer need and remove them."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_credential_manager_audit.domain_credentials_non_domain_joined",
                     data={
@@ -153,17 +182,16 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=(
-                        f"Basic passwords saved for important services ({len(generic_sensitive_creds)})"
+                        f"Saved logins for cloud or remote-access services ({len(generic_sensitive_creds)})"
                     ),
                     description=(
-                        f"We found {len(generic_sensitive_creds)} passwords saved in a "
-                        "basic format for important system services. A password "
-                        "manager keeps them more safely.\n\n"
-                        "What to do: You can usually ignore this if you are not a technical "
-                        "user. If you want to be extra safe, open 'Credential Manager' "
-                        "from the Start menu and review these entries."
+                        f"We found {len(generic_sensitive_creds)} saved logins that look like "
+                        "they belong to cloud, code-hosting or remote-access services. Programs "
+                        "store these here so you stay signed in; that is normal.\n\n"
+                        "What to do: Nothing is needed. If you do not recognise one, open "
+                        "'Credential Manager' from the Start menu and review these entries."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_credential_manager_audit.generic_credentials_sensitive_services",
                     data={
@@ -179,7 +207,7 @@ class Module(ModuleBase):
         )
         findings.append(
             Finding(
-                title="Your saved Windows passwords",
+                title="Logins saved in Windows Credential Manager",
                 description=inventory_summary,
                 severity=Severity.INFO,
                 category=self.category,
@@ -198,7 +226,7 @@ class Module(ModuleBase):
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         actions = []
         for finding in findings.findings:
-            if finding.severity == Severity.WARNING:
+            if finding.severity in (Severity.WARNING, Severity.INFO):
                 if finding.code == "security.win_credential_manager_audit.credential_sprawl":
                     actions.append(
                         Action(
@@ -222,8 +250,7 @@ class Module(ModuleBase):
                             description=(
                                 f"Found {finding.data.get('domain_credential_count', '?')} cached domain credentials "
                                 "on a machine that is not domain-joined. Open Credential Manager and review these "
-                                "credentials. Delete domain credentials from previous domain memberships or "
-                                "archived infrastructure that is no longer in use."
+                                "credentials. Delete any for computers or networks you no longer use."
                             ),
                             risk_level=RiskLevel.SAFE,
                             success=True,
@@ -236,10 +263,8 @@ class Module(ModuleBase):
                             title="Review and secure generic credentials",
                             description=(
                                 f"Found {finding.data.get('generic_sensitive_count', '?')} credentials stored as "
-                                "Generic type for sensitive services. Open Credential Manager and review these "
-                                "credentials. Where possible, upgrade to Domain Password type credentials or "
-                                "use application-specific tokens/API keys instead of generic credentials for "
-                                "sensitive services."
+                                "Generic type for cloud or remote-access services. Open Credential Manager and review "
+                                "these credentials, and remove any you do not recognise."
                             ),
                             risk_level=RiskLevel.SAFE,
                             success=True,
@@ -249,34 +274,44 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _run_cmdkey_list(self) -> str:
-        """Get stored credentials via cmdkey /list."""
+    def _run_cmdkey_list(self) -> str | None:
+        """Get stored credentials via cmdkey /list; None when it could not be run."""
         try:
             result = subprocess.run(
                 ["cmdkey", "/list"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
         except (OSError, subprocess.SubprocessError):
-            return ""
+            return None
+        return result.stdout if result.returncode == 0 else None
 
-    def _is_domain_joined(self) -> bool:
-        """Check if machine is domain-joined via wmic."""
+    def _is_domain_joined(self) -> bool | None:
+        """True / False from Win32_ComputerSystem.PartOfDomain, None if it could not be read.
+
+        (wmic, used before, is removed from current Windows 11 builds.)
+        """
         try:
             result = subprocess.run(
-                ["wmic", "computersystem", "get", "partofdomain"],
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "(Get-CimInstance Win32_ComputerSystem).PartOfDomain",
+                ],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            output = result.stdout.strip()
-            # Output looks like "PartOfDomain\nTRUE" or "PartOfDomain\nFALSE"
-            lines = output.splitlines()
-            if len(lines) > 1:
-                return lines[1].strip().upper() == "TRUE"
-            return False
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
+        if result.returncode != 0:
+            return None
+        lines = [ln.strip().upper() for ln in result.stdout.splitlines() if ln.strip()]
+        if not lines or lines[-1] not in ("TRUE", "FALSE"):
+            return None
+        return lines[-1] == "TRUE"
 
     def _extract_service_name(self, target: str) -> str:
         """Extract service name from target string."""
@@ -312,7 +347,7 @@ class Module(ModuleBase):
         """Format credential inventory for display."""
         lines = [
             f"Total stored credentials: {total}",
-            f"Domain-joined: {'Yes' if is_domain_joined else 'No'}",
+            "Domain-joined: " + {True: "Yes", False: "No", None: "could not be read"}[is_domain_joined],
             "",
             "Credentials by type:",
         ]
@@ -332,6 +367,8 @@ class Module(ModuleBase):
             if len(by_service) > 10:
                 lines.append(f"  ... and {len(by_service) - 10} more services")
 
+        lines.append("")
+        lines.append("This lists Windows Credential Manager only, not passwords saved in browsers.")
         return "\n".join(lines)
 
 
