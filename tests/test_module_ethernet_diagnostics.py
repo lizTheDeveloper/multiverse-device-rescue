@@ -32,6 +32,10 @@ REAL_PORTS = """Hardware Port: Ethernet Adapter (en4)
 Device: en4
 Ethernet Address: 00:00:00:00:00:01
 
+Hardware Port: Ethernet Adapter (en5)
+Device: en5
+Ethernet Address: 3e:59:83:d8:8d:16
+
 Hardware Port: AX88179B
 Device: en14
 Ethernet Address: 00:00:00:00:00:02
@@ -229,3 +233,21 @@ def test_every_finding_carries_its_check_code():
     ).findings
     assert_codes_match_check(findings, "ethernet_diagnostics")
     assert {f.data["check"] for f in findings} == {c.rsplit(".", 1)[1] for c in mod.emits_codes}
+
+
+def test_virtual_ethernet_port_with_locally_administered_mac_is_not_a_port():
+    # Real: "Ethernet Adapter (en5)" with a 3e:... MAC is a virtual interface on this
+    # MacBook: there is no socket to plug a cable into.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run()):
+        assert mod._get_ethernet_interfaces() == ["en4", "en14"]
+    result = _check(ifconfig={**ALL_INACTIVE, "en5": IFCONFIG_INACTIVE.format(d="en5")})
+    assert not any(f.data.get("interface") == "en5" for f in result.findings)
+    assert "en5" not in next(f for f in result.findings if f.data["check"] == "ethernet_summary").description
+
+
+def test_physical_adapter_with_locally_administered_mac_is_kept_if_system_profiler_lists_it():
+    mod = _get_module()
+    sp = REAL_SP_ETHERNET.replace("en14", "en5")
+    with patch("subprocess.run", side_effect=_fake_run(sp=sp)):
+        assert "en5" in mod._get_ethernet_interfaces()

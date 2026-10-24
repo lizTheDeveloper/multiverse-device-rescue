@@ -206,16 +206,36 @@ class Module(ModuleBase):
         profiler_devices = self._profiler_ethernet_devices()
         interfaces: list[str] = []
         port = None
+        device = None
+
+        def consider(mac: str | None):
+            if device is None or port is None:
+                return
+            looks_ethernet = bool(re.search(r"ethernet|\blan\b", port, re.IGNORECASE))
+            listed = device in profiler_devices
+            # A locally administered MAC (second-lowest bit of the first byte set) with
+            # no system_profiler entry is a virtual interface: nothing to plug into.
+            virtual = False
+            if mac and not listed:
+                try:
+                    virtual = bool(int(mac.split(":")[0], 16) & 0x02)
+                except ValueError:
+                    virtual = False
+            if (looks_ethernet or listed) and not virtual and device not in interfaces:
+                interfaces.append(device)
+
         for raw in result.stdout.split("\n"):
             line = raw.strip()
             if line.startswith("Hardware Port:"):
+                consider(None)  # previous port had no MAC line
                 port = line.split(":", 1)[1].strip()
+                device = None
             elif line.startswith("Device:") and port is not None:
                 device = line.split(":", 1)[1].strip()
-                looks_ethernet = bool(re.search(r"ethernet|\blan\b", port, re.IGNORECASE))
-                if (looks_ethernet or device in profiler_devices) and device not in interfaces:
-                    interfaces.append(device)
-                port = None
+            elif line.startswith("Ethernet Address:") and device is not None:
+                consider(line.split(":", 1)[1].strip())
+                port = device = None
+        consider(None)
         return interfaces
 
     def _profiler_ethernet_devices(self) -> set[str]:
