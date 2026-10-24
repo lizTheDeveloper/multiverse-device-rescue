@@ -345,3 +345,17 @@ def test_real_output_no_false_findings_for_unconnected_services():
         result = mod.check(_make_profile())
     checks = {f.data.get("check") for f in result.findings}
     assert checks == {"interface_summary"}
+
+
+def test_service_type_is_worked_out_after_the_device_is_known_and_never_unknown():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_real_run()):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "interface_summary")
+    types = {i["service"]: i["type"] for i in summary.data["interfaces"]}
+    assert types["Wi-Fi"] == "Wi-Fi"
+    assert types["Thunderbolt Bridge"] == "Bridge"
+    assert types["Speedify"] is None  # no device, no name hint: omitted rather than guessed
+    assert "unknown" not in summary.description.lower()
+    assert "Speedify:" in summary.description  # no empty "()" either
+    assert "()" not in summary.description

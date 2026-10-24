@@ -66,6 +66,7 @@ class Module(ModuleBase):
                 continue
             if not config.get("interface"):
                 config["interface"] = devices.get(service)
+            config["type"] = self._service_type(service, config.get("interface"))
 
             interface_info = {
                 "service": service,
@@ -76,7 +77,7 @@ class Module(ModuleBase):
                 "dns": config.get("dns", []),
                 "gateway": config.get("gateway"),
                 "mtu": config.get("mtu"),
-                "type": config.get("type", "unknown"),
+                "type": config.get("type"),
             }
             all_interfaces_info.append(interface_info)
 
@@ -435,6 +436,25 @@ class Module(ModuleBase):
                 devices[current] = m.group(1).strip()
         return devices
 
+    @staticmethod
+    def _service_type(service: str, interface) -> Optional[str]:
+        """Kind of connection from its name and device; None when neither says."""
+        name = service.lower()
+        dev = (interface or "").lower()
+        if re.search(r"wi-?fi|airport", name):
+            return "Wi-Fi"
+        if "vpn" in name or dev.startswith(("utun", "ipsec", "tun", "tap")):
+            return "VPN"
+        if dev.startswith("ppp"):
+            return "PPP"
+        if "bridge" in name or dev.startswith("bridge"):
+            return "Bridge"
+        if "iphone" in name or "ipad" in name:
+            return "iPhone USB"
+        if re.search(r"ethernet|\blan\b", name):
+            return "Ethernet"
+        return None
+
     def _get_service_config(self, service: str) -> Optional[dict]:
         """Get configuration for a specific network service.
 
@@ -448,7 +468,7 @@ class Module(ModuleBase):
             "dns": [],
             "gateway": None,
             "mtu": None,
-            "type": "unknown",
+            "type": None,
         }
 
         try:
@@ -531,21 +551,6 @@ class Module(ModuleBase):
             except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
                 pass
 
-            # Determine interface type
-            interface_name = (config.get("interface") or "").lower()
-            if re.search(r"wi-?fi|airport", service.lower()):
-                config["type"] = "Wi-Fi"
-            elif "vpn" in interface_name or service.lower() == "vpn":
-                config["type"] = "VPN"
-            elif "wifi" in interface_name or "en1" in interface_name:
-                config["type"] = "Wi-Fi"
-            elif "eth" in interface_name or "en0" in interface_name:
-                config["type"] = "Ethernet"
-            elif "ppp" in interface_name:
-                config["type"] = "PPP"
-            elif "utun" in interface_name:
-                config["type"] = "VPN (TUN)"
-
             return config
 
         except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
@@ -578,7 +583,7 @@ class Module(ModuleBase):
         lines = []
         for iface in interfaces:
             service = iface.get("service", "unknown")
-            type_ = iface.get("type", "unknown")
+            type_ = iface.get("type")
             ipv4 = iface.get("ipv4") or "none"
             ipv6 = iface.get("ipv6")
             ipv6 = "off" if ipv6 is False else (ipv6 or "none")
@@ -588,7 +593,7 @@ class Module(ModuleBase):
             mtu = iface.get("mtu") or "not connected"
 
             summary = (
-                f"{service} ({type_}): "
+                f"{service}{f' ({type_})' if type_ else ''}: "
                 f"IPv4={ipv4}, IPv6={ipv6}, "
                 f"DHCP={dhcp}, DNS=[{dns}], "
                 f"Gateway={gateway}, MTU={mtu}"
