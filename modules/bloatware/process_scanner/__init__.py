@@ -110,8 +110,9 @@ def _load_known_bloatware() -> list[dict]:
         return json.load(f)
 
 
-# Programs that run other files; their arguments (a script or .jar name) say
-# nothing about what the program itself is.
+# Programs that run other files. Their own path is still checked (a miner copied
+# to /tmp/.x/python3 is caught) and so is the script they were told to run
+# (`node /tmp/xmrig.js`), but not their other arguments.
 _INTERPRETERS = {
     "java", "node", "python", "python3", "ruby", "perl", "php", "bash", "zsh", "sh",
     "osascript", "powershell", "pwsh", "cmd", "wscript", "cscript", "dotnet",
@@ -119,11 +120,8 @@ _INTERPRETERS = {
 
 
 def _program_text(proc: ProcessInfo) -> str:
-    """The program's own name and path, without its command-line arguments."""
+    """The program's own name and path, plus the script an interpreter runs."""
     name = (proc.name or "").lower()
-    base = re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].replace(".exe", ""))
-    if base in _INTERPRETERS:
-        return name
     command = proc.command or ""
     # The program ends where its own name ends in the command line; whatever
     # follows (a file being edited, a flag) is an argument.
@@ -133,7 +131,25 @@ def _program_text(proc: ProcessInfo) -> str:
     else:
         # Name not visible in the command: arguments begin at the first " -flag".
         program = re.split(r"\s-{1,2}\w", command, maxsplit=1)[0]
-    return f"{name} {program}".lower()
+    text = f"{name} {program}".lower()
+    base = re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].replace(".exe", ""))
+    prog_base = re.sub(r"[\d.]+$", "", program.rsplit("/", 1)[-1].lower().replace(".exe", ""))
+    if base in _INTERPRETERS or prog_base in _INTERPRETERS:
+        # java runs .jar files that are usually games/servers: not matched by name
+        if base != "java" and prog_base != "java":
+            script = _script_argument(command[len(program):] if idx >= 0 else command)
+            if script:
+                text += " " + script
+    return text
+
+
+def _script_argument(rest: str) -> str:
+    """Basename of the first non-flag argument (the script), lowercased."""
+    for token in rest.split():
+        if token.startswith("-"):
+            continue
+        return token.strip("\"'").rsplit("/", 1)[-1].lower()
+    return ""
 
 
 def _match_bloatware(proc: ProcessInfo, known_bloatware: list[dict]) -> dict | None:

@@ -110,7 +110,7 @@ def test_minecraft_spigot_server_is_not_spigot_adware():
         ProcessInfo(pid=9, name="java", cpu_percent=5.0, memory_bytes=2 * 1024**3,
                     command="/usr/bin/java -Xmx2G -jar /Users/example/server/spigot-1.20.jar nogui"),
         ProcessInfo(pid=10, name="python3", cpu_percent=1.0, memory_bytes=10 * 1024**2,
-                    command="python3 /Users/example/notes/xmrig_notes.py"),
+                    command="python3 /Users/example/notes/readme.py"),
         ProcessInfo(pid=11, name="vim", cpu_percent=0.0, memory_bytes=10 * 1024**2,
                     command="vim /Users/example/docs/MacKeeper review.txt"),
     ])
@@ -135,3 +135,17 @@ def test_critical_finding_does_not_say_you_can_ignore_it():
     f = mod.check(profile).findings[0]
     assert f.severity == Severity.CRITICAL
     assert "usually ignore" not in f.description
+
+
+def test_interpreter_name_does_not_hide_a_miner():
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=1, name="python3", cpu_percent=300.0, memory_bytes=1,
+                    command="/tmp/.x/xmrig/python3 --donate-level 1"),
+        ProcessInfo(pid=2, name="node", cpu_percent=300.0, memory_bytes=1,
+                    command="node /tmp/.cache/xmrig.js"),
+        ProcessInfo(pid=3, name="node", cpu_percent=1.0, memory_bytes=1,
+                    command="node /Users/example/app/server.js"),
+    ])
+    pids = sorted(f.data["pid"] for f in mod.check(profile).findings)
+    assert pids == [1, 2]
