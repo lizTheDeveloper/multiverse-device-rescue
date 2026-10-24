@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -28,6 +29,7 @@ class Module(ModuleBase):
         "security.usb_device_audit.no_vendor_devices",
         "security.usb_device_audit.storage_devices",
         "security.usb_device_audit.usb_hubs",
+        "security.usb_device_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -45,6 +47,7 @@ class Module(ModuleBase):
                 ),
             )
         device_count = len(usb_devices)
+        storage_unchecked = self._storage_unchecked
 
         # Count USB hubs
         hubs = [d for d in usb_devices if d.get("is_hub")]
@@ -109,6 +112,22 @@ class Module(ModuleBase):
                         "device_count": len(no_vendor_devices),
                         "devices": no_vendor_devices,
                     },
+                )
+            )
+
+        if storage_unchecked:
+            findings.append(
+                Finding(
+                    title="Couldn't tell which USB devices are storage drives",
+                    description=(
+                        "macOS didn't answer when asked which connected devices are "
+                        "storage drives, so USB storage wasn't checked. The list of "
+                        "devices above is still accurate."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.usb_device_audit.couldnt_check",
+                    data={"check": "couldnt_check"},
                 )
             )
 
@@ -251,14 +270,57 @@ class Module(ModuleBase):
         macOS 26 only answers SPUSBHostDataType (SPUSBDataType prints nothing);
         older macOS only answers SPUSBDataType.
         """
+        self._storage_unchecked = False
         out = self._run_profiler("SPUSBHostDataType")
         if out is None:
             out = self._run_profiler("SPUSBDataType")
         if out is None:
             return None
         if "Bus:" in out or "USB Vendor ID:" in out:
-            return self._parse_usb_host_output(out)
+            devices = self._parse_usb_host_output(out)
+            storage_ids = self._mass_storage_locations()
+            if storage_ids is None:
+                # Can't tell by class; don't guess from names.
+                self._storage_unchecked = True
+                for d in devices:
+                    d["is_storage"] = False
+            else:
+                for d in devices:
+                    d["is_storage"] = d.get("location_id") in storage_ids
+            return devices
         return self._parse_usb_output(out)
+
+    _storage_unchecked = False
+
+    def _mass_storage_locations(self) -> set[int] | None:
+        """Location IDs of USB devices with a mass-storage interface (class 8).
+
+        Read from the IOKit tree, where each such interface prints a
+        "USB Device Info" line with its device's locationID and bInterfaceClass.
+        None if ioreg couldn't be read.
+        """
+        try:
+            result = subprocess.run(
+                ["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        ids: set[int] = set()
+        for line in result.stdout.split("\n"):
+            if '"USB Device Info"' not in line:
+                continue
+            if not re.search(r'"bInterfaceClass"=8\b', line):
+                continue
+            m = re.search(r'"locationID"=(\d+)', line)
+            if m:
+                ids.add(int(m.group(1)))
+        return ids
 
     def _parse_usb_host_output(self, output: str) -> list[dict]:
         """Parse system_profiler SPUSBHostDataType: buses with nested devices.
@@ -279,9 +341,7 @@ class Module(ModuleBase):
                         "name": name,
                         "vendor": None,
                         "is_hub": "hub" in name.lower(),
-                        "is_storage": any(
-                            w in name.lower() for w in ("storage", "flash drive", "disk")
-                        ),
+                        "is_storage": False,
                     }
                     devices.append(current)
                 else:
@@ -295,6 +355,11 @@ class Module(ModuleBase):
                 current["vendor"] = value
             elif key == "Serial Number" and value and value != "Not Provided":
                 current["serial"] = value
+            elif key == "Location ID":
+                try:
+                    current["location_id"] = int(value.split()[0], 16)
+                except (ValueError, IndexError):
+                    pass
             elif key == "USB Vendor ID":
                 current["vendor_id"] = value
         return devices

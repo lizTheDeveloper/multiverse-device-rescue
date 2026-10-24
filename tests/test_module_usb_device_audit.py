@@ -237,10 +237,25 @@ def test_emitted_codes_are_declared():
 _FIXTURE = Path(__file__).parent / "fixtures" / "mac_usb_host_datatype.txt"
 
 
-def _fake_run_macos26(*, host=True, rc=0):
+# Real `ioreg -r -c IOUSBHostDevice -l -w0` line (macOS 26) printed under a USB
+# mass-storage interface; locationID 34685184 == 0x02114100, the "USB Storage" device.
+_IOREG_MASS_STORAGE = (
+    '  | |   |     | |   |   |   "USB Device Info" = {"bcdDevice"=563,"idProduct"=1874,'
+    '"bInterfaceSubClass"=6,"locationID"=34685184,"bConfigurationValue"=1,'
+    '"kUSBVendorString"="Generic","USB Product Name"="USB Storage",'
+    '"kUSBProductString"="USB Storage","idVendor"=1507,"bInterfaceProtocol"=80,'
+    '"bInterfaceNumber"=0,"bInterfaceClass"=8,"bNumConfigurations"=1}\n'
+    '  | |   |     | |   |   |   "IOProviderClass" = "IOUSBHostInterface"\n'
+)
+
+
+def _fake_run_macos26(*, host=True, rc=0, ioreg=_IOREG_MASS_STORAGE, ioreg_rc=0, fixture=None):
     def fake_run(cmd, **kwargs):
+        if cmd[0] == "ioreg":
+            return _make_subprocess_result(stdout=ioreg, returncode=ioreg_rc)
         if "SPUSBHostDataType" in cmd and host:
-            return _make_subprocess_result(stdout=_FIXTURE.read_text(), returncode=rc)
+            text = fixture if fixture is not None else _FIXTURE.read_text()
+            return _make_subprocess_result(stdout=text, returncode=rc)
         return _make_subprocess_result(stdout="", returncode=rc)
     return fake_run
 
@@ -276,3 +291,31 @@ def test_usb_device_audit_empty_output_is_couldnt_check():
         result = mod.check(_make_profile())
     assert result.supported is False
     assert result.unsupported_reason
+
+
+def test_usb_storage_is_recognised_by_class_not_by_product_name():
+    # A drive called "My Passport 25E2" has no "storage" in its name.
+    mod = _get_module()
+    renamed = _FIXTURE.read_text().replace("USB Storage:", "My Passport 25E2:")
+    with patch("subprocess.run", side_effect=_fake_run_macos26(fixture=renamed)):
+        result = mod.check(_make_profile())
+    st = next(f for f in result.findings if f.data.get("check") == "storage_devices")
+    assert [d["name"] for d in st.data["devices"]] == ["My Passport 25E2"]
+
+
+def test_device_named_like_storage_but_not_mass_storage_is_not_storage():
+    mod = _get_module()
+    renamed = _FIXTURE.read_text().replace("Opal C1:", "Disk Camera:")
+    with patch("subprocess.run", side_effect=_fake_run_macos26(fixture=renamed)):
+        result = mod.check(_make_profile())
+    st = next(f for f in result.findings if f.data.get("check") == "storage_devices")
+    assert "Disk Camera" not in [d["name"] for d in st.data["devices"]]
+
+
+def test_unreadable_ioreg_says_storage_wasnt_checked():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_macos26(ioreg="", ioreg_rc=1)):
+        result = mod.check(_make_profile())
+    assert result.supported
+    assert any(f.code == "security.usb_device_audit.couldnt_check" for f in result.findings)
+    assert not any(f.data.get("check") == "storage_devices" for f in result.findings)

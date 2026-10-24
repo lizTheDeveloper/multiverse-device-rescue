@@ -495,6 +495,7 @@
 | `security.suspicious_processes.unsigned_apps` | suspicious_processes | Triage suspicious processes |
 | `security.system_extensions.active_extension` | system_extensions | Review macOS System Extensions |
 | `security.system_extensions.unusual_state` | system_extensions | Review macOS System Extensions |
+| `security.usb_device_audit.couldnt_check` | usb_device_audit | Review connected USB devices |
 | `security.usb_device_audit.no_vendor_devices` | usb_device_audit | Review connected USB devices |
 | `security.usb_device_audit.storage_devices` | usb_device_audit | Review connected USB devices |
 | `security.usb_device_audit.usb_devices` | usb_device_audit | Review connected USB devices |
