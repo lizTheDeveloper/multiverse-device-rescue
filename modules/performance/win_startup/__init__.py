@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 from rescue.models import (
@@ -13,8 +14,9 @@ from rescue.models import (
 )
 from rescue.module_base import ModuleBase
 
-WARNING_COUNT = 5
-CRITICAL_COUNT = 10
+# Most PCs have 5-15 startup items, so only a long list is worth a note.
+INFO_COUNT = 10
+WARNING_COUNT = 25
 
 
 class Module(ModuleBase):
@@ -27,14 +29,21 @@ class Module(ModuleBase):
     estimated_duration = "5s"
 
     def check(self, profile: SystemProfile) -> CheckResult:
-        output = self._run_wmic_startup()
-        items = _parse_startup_list(output)
-
+        items = self._get_startup_items()
+        if items is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the startup programs, so they were not "
+                    "counted. That is not the same as having few."
+                ),
+            )
         findings = []
-        if len(items) >= CRITICAL_COUNT:
-            findings.append(self._make_finding(items, Severity.CRITICAL))
-        elif len(items) >= WARNING_COUNT:
+        if len(items) >= WARNING_COUNT:
             findings.append(self._make_finding(items, Severity.WARNING))
+        elif len(items) >= INFO_COUNT:
+            findings.append(self._make_finding(items, Severity.INFO))
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -75,47 +84,43 @@ class Module(ModuleBase):
             data={"names": names, "count": len(items)},
         )
 
-    def _run_wmic_startup(self) -> str:
+    def _get_startup_items(self) -> list[dict[str, str]] | None:
+        """Startup programs from CIM (``wmic`` is gone from current Windows 11).
+
+        None if Windows would not list them. Windows lists each Run-key entry and
+        Startup-folder file once.
+        """
+        ps = (
+            "ConvertTo-Json -InputObject @(Get-CimInstance Win32_StartupCommand | "
+            "Select-Object Name, Command)"
+        )
         try:
             result = subprocess.run(
-                ["wmic", "startup", "list", "full"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
         except (OSError, subprocess.SubprocessError):
-            return ""
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return _parse_startup_list(result.stdout)
 
 
-def _parse_startup_list(output: str) -> list[dict[str, str]]:
-    """Parse `wmic startup list full` output.
-
-    Example::
-
-        Caption=OneDrive
-        Command=C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe /background
-        Location=HKU\\S-1-5-21...\\Run
-        Name=OneDrive
-        User=DESKTOP\\annhoward
-
-        Caption=Skype
-        Command=C:\\Program Files (x86)\\Microsoft\\Skype for Desktop\\Skype.exe /minimized /regrun
-        Location=HKU\\S-1-5-21...\\Run
-        Name=Skype
-        User=DESKTOP\\annhoward
-    """
-    items: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for raw_line in output.splitlines():
-        line = raw_line.strip("\r\n").strip()
-        if not line:
-            if current:
-                items.append(current)
-                current = {}
-            continue
-        if "=" in line:
-            key, _, value = line.partition("=")
-            current[key.strip()] = value.strip()
-    if current:
-        items.append(current)
-    return [item for item in items if item.get("Name")]
+def _parse_startup_list(output: str) -> list[dict[str, str]] | None:
+    """Parse the JSON from ``Get-CimInstance Win32_StartupCommand | ConvertTo-Json``."""
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return None
+    return [
+        {"Name": str(row.get("Name") or ""), "Command": str(row.get("Command") or "")}
+        for row in data
+        if isinstance(row, dict) and row.get("Name")
+    ]
