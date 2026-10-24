@@ -24,29 +24,21 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "20s"
 
+    emits_codes = ["integrity.win_wmi_health.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Check WMI service status
         service_status = self._check_wmi_service()
         if service_status is None:
-            findings.append(
-                Finding(
-                    title="We could not check your WMI service status",
-                    description=(
-                        "We tried to check if your WMI service is running, but the check "
-                        "could not complete. "
-                        "This is not the same as saying everything is fine; it just means "
-                        "we could not verify it. "
-                        "This often happens if the app is not running with administrator "
-                        "rights.\n\n"
-                        "What to do: Close the app, right-click its icon, and choose 'Run "
-                        "as administrator', then run the checkup again."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "service_check_failed"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The WMI service could not be queried, so WMI was not checked. "
+                    "That is not the same as WMI being healthy."
+                ),
             )
         elif service_status["running"]:
             # Service is running, check repository
@@ -61,12 +53,13 @@ class Module(ModuleBase):
                             "This is not the same as saying everything is fine; it just "
                             "means we could not verify it. "
                             "This often happens if the app is not running with administrator "
-                            "rights.\n\n"
+                            "rights, which Windows' repository check needs.\n\n"
                             "What to do: Close the app, right-click its icon, and choose "
                             "'Run as administrator', then run the checkup again."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
+                        code="integrity.win_wmi_health.couldnt_check",
                         data={"check": "repo_verify_failed"},
                     )
                 )
@@ -108,7 +101,7 @@ class Module(ModuleBase):
                                 "smoothly, you can ignore this. If you are experiencing "
                                 "slowdowns, try restarting your computer."
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             data={
                                 "check": "repo_bloated",
@@ -122,10 +115,10 @@ class Module(ModuleBase):
             if wmi_errors is not None and wmi_errors["error_count"] > 0:
                 findings.append(
                     Finding(
-                        title=f"Your WMI log has {wmi_errors['error_count']} recent errors",
+                        title=f"Your WMI log has {wmi_errors['error_count']} errors or warnings in the last 7 days",
                         description=(
-                            f"We found {wmi_errors['error_count']} errors in your WMI "
-                            "activity log. "
+                            f"We found {wmi_errors['error_count']} errors or warnings in your WMI "
+                            "activity log over the last 7 days. "
                             "WMI is a built-in Windows tool. These errors are usually "
                             "minor and often resolve on their own, "
                             "but if you are seeing other system issues, it might be worth "
@@ -134,7 +127,7 @@ class Module(ModuleBase):
                             "you can ignore this. If you are having trouble, try restarting "
                             "your computer."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "wmi_errors",
@@ -184,7 +177,7 @@ class Module(ModuleBase):
                         "Services app. Find 'Windows Management Instrumentation', right-click "
                         "it, and select 'Start'."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={"check": "service_not_running", "status": service_status.get("status", "unknown")},
                 )
@@ -318,18 +311,27 @@ class Module(ModuleBase):
             return None
 
     def _check_wmi_repository(self) -> Optional[dict]:
-        """Verify WMI repository via winmgmt /verifyrepository."""
+        """Verify WMI repository via `winmgmt /verifyrepository` (needs administrator rights).
+
+        Its text answer is "WMI repository is consistent" or "... is inconsistent";
+        the exit code is not reliable (and is non-zero without admin rights).
+        """
         try:
             result = subprocess.run(
                 ["winmgmt", "/verifyrepository"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            # winmgmt /verifyrepository returns 0 if valid, non-zero if corrupted
-            return {"valid": result.returncode == 0}
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        out = (result.stdout or "").lower()
+        if "is inconsistent" in out:
+            return {"valid": False}
+        if "is consistent" in out:
+            return {"valid": True}
+        return None
 
     def _test_wmi_query(self) -> Optional[dict]:
         """Test WMI via PowerShell Get-WmiObject query."""
@@ -377,27 +379,28 @@ class Module(ModuleBase):
             return None
 
     def _get_wmi_errors(self) -> Optional[dict]:
-        """Check for WMI-related errors in Windows event log."""
+        """Count error/warning entries in the WMI-Activity log over the last 7 days (None if unreadable)."""
+        ps_cmd = (
+            "try { "
+            "$e = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WMI-Activity/Operational'; "
+            "Level=1,2,3; StartTime=(Get-Date).AddDays(-7)} -ErrorAction Stop); $e.Count "
+            "} catch { "
+            "if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { exit 1 } "
+            "}"
+        )
         try:
-            ps_cmd = (
-                "Get-WinEvent -LogName 'Microsoft-Windows-WMI-Activity/Operational' "
-                "-MaxEvents 20 -ErrorAction SilentlyContinue | "
-                "Where-Object {$_.Level -le 3} | Measure-Object | Select-Object Count"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            # Parse output to extract count
-            error_count = _parse_event_count(result.stdout)
-            return {"error_count": error_count}
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip().isdigit():
+            return None
+        return {"error_count": int(result.stdout.strip())}
 
 
 def _parse_service_status(sc_output: str) -> dict:
@@ -424,21 +427,6 @@ def _parse_service_status(sc_output: str) -> dict:
         return status
     except (ValueError, IndexError, AttributeError):
         return status
-
-
-def _parse_event_count(output: str) -> int:
-    """Extract count from PowerShell Measure-Object output."""
-    try:
-        for line in output.split("\n"):
-            if "count" in line.lower():
-                # Extract the number
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-        return 0
-    except (ValueError, IndexError):
-        return 0
 
 
 def _parse_wmi_os_info(json_output: str) -> dict:
