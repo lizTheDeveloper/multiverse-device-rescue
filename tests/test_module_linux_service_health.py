@@ -89,14 +89,14 @@ def test_failed_unit_is_reported():
     assert finding.severity is Severity.WARNING
 
 
-def test_failed_backup_unit_is_escalated_to_critical():
+def test_failed_backup_unit_is_called_out_as_a_warning():
     """A silently dead backup is the finding whose cost arrives months later."""
     mod = _get_module()
     failed = "restic-backup.service loaded failed failed Restic backup\n"
     with _systemctl(mod, failed=failed):
         result = mod.check(_profile())
     finding = next(f for f in result.findings if f.code.endswith("failed_backup_unit"))
-    assert finding.severity is Severity.CRITICAL
+    assert finding.severity is Severity.WARNING
 
 
 def test_restart_loop_is_reported():
@@ -130,3 +130,96 @@ def test_fix_is_guidance_only():
     fix = mod.fix(check, Mode.CLI)
     assert fix.actions
     assert fix.executed_mutations == []
+
+
+def test_dpkg_db_backup_is_not_a_backup_failure():
+    """Debian's dpkg-db-backup only snapshots the package database; it is not the user's backups."""
+    mod = _get_module()
+    failed = "dpkg-db-backup.service loaded failed failed Daily dpkg database backup service\n"
+    with _systemctl(mod, failed=failed):
+        result = mod.check(_profile())
+    assert not any(c.endswith("failed_backup_unit") for c in _codes(result))
+    assert any(c.endswith("failed_unit") for c in _codes(result))
+
+
+def test_systemctl_present_but_systemd_not_running_is_not_healthy():
+    """In a container, systemctl exists but cannot list units (non-zero, empty stdout)."""
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        return _result(args, "", returncode=1)
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert result.supported is False
+    assert "container" in result.unsupported_reason
+
+
+def test_no_systemd_answers_means_no_clock_claim():
+    """If is-active cannot answer at all, 'your clock is not syncing' must not be asserted."""
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        if args[1] == "list-units":
+            return _result(args, "")
+        return _result(args, error="No such file or directory")
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert "integrity.linux_service_health.time_sync_inactive" not in _codes(result)
+
+
+def test_timedatectl_says_synchronised_so_no_time_finding():
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        if args[0] == "timedatectl":
+            return _result(args, "yes\n")
+        if args[1] == "list-units":
+            return _result(args, "")
+        return _result(args, "inactive", returncode=3)
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert "integrity.linux_service_health.time_sync_inactive" not in _codes(result)
+
+
+def test_old_restart_count_on_a_long_running_service_is_not_a_loop():
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        if args[1] == "list-units" and "--failed" in args:
+            return _result(args, "")
+        if args[1] == "list-units":
+            return _result(args, "slow.service loaded active running Slow thing\n")
+        if args[1] == "is-active":
+            return _result(args, "active")
+        if args[1] == "show":
+            return _result(
+                args,
+                "NRestarts=6\nSubState=running\nActiveEnterTimestamp=Mon 2020-01-06 08:00:00 UTC\n",
+            )
+        return _result(args, "")
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert "integrity.linux_service_health.restart_loop" not in _codes(result)
+
+
+def test_unit_waiting_to_auto_restart_is_a_loop_even_with_old_timestamp():
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        if args[1] == "list-units" and "--failed" in args:
+            return _result(args, "")
+        if args[1] == "list-units":
+            return _result(args, "loopy.service loaded activating auto-restart Loopy thing\n")
+        if args[1] == "is-active":
+            return _result(args, "active")
+        if args[1] == "show":
+            return _result(args, "NRestarts=9\nSubState=auto-restart\nActiveEnterTimestamp=\n")
+        return _result(args, "")
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert "integrity.linux_service_health.restart_loop" in _codes(result)
