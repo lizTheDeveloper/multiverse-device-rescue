@@ -65,15 +65,20 @@ class Module(ModuleBase):
                 "the list of Wi-Fi networks your Mac has saved"))
             saved_networks = []
         elif saved_networks:
-            if names_hidden or not nearby:
+            findings.extend(self._check_saved_networks(saved_networks, nearby))
+            judged_count = sum(1 for n in saved_networks if n["name"] in nearby)
+            unjudged = len(saved_networks) - judged_count
+            if unjudged:
+                why = (
+                    "macOS hides nearby network names from this check unless it has "
+                    "Location access"
+                    if names_hidden
+                    else "only saved networks that are in range right now, with a visible "
+                    "name, can be judged"
+                )
                 findings.append(self._couldnt_check_finding(
-                    f"the security type of your {len(saved_networks)} saved Wi-Fi networks "
-                    "(macOS hides nearby network names from this check unless it has "
-                    "Location access)"))
-                judged_count = 0
-            else:
-                findings.extend(self._check_saved_networks(saved_networks, nearby))
-                judged_count = sum(1 for n in saved_networks if n['name'] in nearby)
+                    f"the security type of {unjudged} of your {len(saved_networks)} "
+                    f"saved Wi-Fi networks ({why})"))
 
         summary = self._get_summary(current_network, saved_networks, judged_count)
         if summary:
@@ -207,14 +212,16 @@ class Module(ModuleBase):
 
         current = None
         nearby = {}
-        hidden = False
+        redacted = 0
         for iface in interfaces:
             if not isinstance(iface, dict) or "spairport_status_information" not in iface:
                 continue  # not a Wi-Fi radio (e.g. awdl0)
             for net in iface.get("spairport_airport_other_local_wireless_networks") or []:
                 name = net.get("_name")
-                if not name or name == "<redacted>":
-                    hidden = True
+                if name == "<redacted>":
+                    redacted += 1
+                elif not name:
+                    continue  # a hidden-SSID network: nothing to judge, not a redaction
                 else:
                     nearby[name] = _security_label(net.get("spairport_security_mode"))
             if iface.get("spairport_status_information") == "spairport_status_connected":
@@ -224,7 +231,8 @@ class Module(ModuleBase):
                     "name": None if (not name or name == "<redacted>") else name,
                     "security": _security_label(info.get("spairport_security_mode")),
                 }
-        return current, nearby, hidden
+        # macOS redacts names for every entry at once (no Location access)
+        return current, nearby, bool(redacted) and not nearby
 
     def _get_saved_networks(self):
         """Names of saved Wi-Fi networks; None if the list couldn't be read."""

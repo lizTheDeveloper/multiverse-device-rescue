@@ -186,3 +186,18 @@ def test_hidden_names_mean_saved_networks_not_checked_and_summary_says_so():
     assert c and "2 saved" in c[0].description
     summary = next(f for f in result.findings if f.data.get("check") == "wifi_summary")
     assert "0 of them" in summary.description
+
+
+def test_one_hidden_ssid_nearby_does_not_stop_judging_the_others():
+    """A nearby network with no name must not disable the saved-network check."""
+    import json as _j
+    data = _j.loads(_profiler("spairport_security_mode_wpa3_personal", nearby=[
+        ("CafeFree", "spairport_security_mode_none")]))
+    nets = data["SPAirPortDataType"][0]["spairport_airport_interfaces"][0][
+        "spairport_airport_other_local_wireless_networks"]
+    nets.insert(0, {"spairport_security_mode": "spairport_security_mode_wpa2_personal"})  # hidden SSID
+    _, result, _ = _check(profiler_output=_j.dumps(data), saved_output=_saved("CafeFree", "Home"))
+    assert any(f.data.get("check") == "open_saved" and f.data["networks"] == ["CafeFree"]
+               for f in result.findings)
+    c = next(f for f in result.findings if f.code.endswith("couldnt_check"))
+    assert "1 of your 2" in c.description

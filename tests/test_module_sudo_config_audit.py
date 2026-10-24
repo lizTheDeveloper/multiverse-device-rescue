@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -34,6 +35,34 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
+def _real_sudo_l(factory):
+    """Adapt a scenario (sudoers text + timeout) to what macOS really offers:
+    `sudo -n -l` prints "Matching Defaults entries..." and "User may run..." lines;
+    `sudo -n -V` is a usage error with -n, and /etc/sudoers itself is root-only."""
+    def make():
+        old = factory()
+
+        def fake_run(cmd, **kwargs):
+            if isinstance(cmd, list) and cmd[:3] == ["sudo", "-n", "-l"]:
+                content = old(["sudo", "-n", "cat", "/etc/sudoers"], **kwargs).stdout
+                ts = old(["sudo", "-V"], **kwargs).stdout
+                m = re.search(r"timeout: (\d+)", ts or "")
+                rules = [l for l in content.splitlines() if l and not l.startswith("#")]
+                out = "Matching Defaults entries for me on host:\n    !visiblepw, always_set_home"
+                if m and m.group(1) != "5":
+                    out += f", timestamp_timeout={m.group(1)}"
+                out += "\n\nUser me may run the following commands on host:\n"
+                out += "".join("    " + l + "\n" for l in rules if "NOPASSWD" in l)
+                out += "    (ALL) ALL\n"
+                return _make_subprocess_result(stdout=out)
+            if isinstance(cmd, list) and "sudo" in cmd and ("-V" in cmd or "cat" in cmd and "/etc/sudoers" in cmd):
+                return _make_subprocess_result(returncode=1)
+            return old(cmd, **kwargs)
+        return fake_run
+    return make
+
+
+@_real_sudo_l
 def _fake_run_clean_sudoers():
     """No NOPASSWD entries"""
     def fake_run(cmd, **kwargs):
@@ -56,6 +85,7 @@ root ALL=(ALL) ALL
     return fake_run
 
 
+@_real_sudo_l
 def _fake_run_nopasswd_all():
     """Has NOPASSWD ALL (critical)"""
     def fake_run(cmd, **kwargs):
@@ -78,6 +108,7 @@ root ALL=(ALL) ALL
     return fake_run
 
 
+@_real_sudo_l
 def _fake_run_nopasswd_partial():
     """Has NOPASSWD for specific commands"""
     def fake_run(cmd, **kwargs):
@@ -101,6 +132,7 @@ user ALL=(ALL) NOPASSWD: /usr/sbin/reboot
     return fake_run
 
 
+@_real_sudo_l
 def _fake_run_long_timeout():
     """Sudo timestamp timeout is very long"""
     def fake_run(cmd, **kwargs):
@@ -123,6 +155,7 @@ root ALL=(ALL) ALL
     return fake_run
 
 
+@_real_sudo_l
 def _fake_run_touchid_enabled():
     """TouchID is enabled for sudo"""
     def fake_run(cmd, **kwargs):
@@ -147,6 +180,7 @@ root ALL=(ALL) ALL
     return fake_run
 
 
+@_real_sudo_l
 def _fake_run_root_enabled():
     """Root account is enabled"""
     def fake_run(cmd, **kwargs):
@@ -333,3 +367,40 @@ def test_readable_sudoers_has_no_couldnt_check():
     with patch("subprocess.run", side_effect=_fake_run_clean_sudoers()):
         result = mod.check(_make_profile())
     assert not any(f.code.endswith(".couldnt_check") for f in result.findings)
+
+
+def test_password_required_is_the_normal_answer_not_a_failure():
+    """Real macOS 26: `sudo -n -l` -> "sudo: a password is required" (exit 1) when no
+    NOPASSWD rule applies. That is evidence of no password-free rule, not a gap."""
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["sudo", "-n", "-l"]:
+            return _make_subprocess_result(stderr="sudo: a password is required\n", returncode=1)
+        if cmd and cmd[0] == "dscl":
+            return _make_subprocess_result(stdout="No such key: AuthenticationAuthority\n")
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    c = [f for f in result.findings if f.code.endswith(".couldnt_check")]
+    assert c and "sudoers" not in c[0].description.lower().split("could not read")[1].split("not the same")[0]
+    assert "admin password stays valid" in c[0].description
+    assert "needs an administrator password" not in c[0].description
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+
+
+def test_nopasswd_all_found_via_sudo_l_including_sudoers_d():
+    mod = _get_module()
+    listing = ("Matching Defaults entries for me on host:\n    !visiblepw, always_set_home\n\n"
+               "User me may run the following commands on host:\n    (ALL) NOPASSWD: ALL\n")
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["sudo", "-n", "-l"]:
+            return _make_subprocess_result(stdout=listing)
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check_type") == "nopasswd_all" and f.severity == Severity.CRITICAL
+               for f in result.findings)

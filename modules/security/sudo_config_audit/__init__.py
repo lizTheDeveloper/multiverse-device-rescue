@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -38,6 +39,8 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         self._not_checked: list[str] = []
+        self._list_state = None
+        self._list_text = ""
 
         # Check for NOPASSWD entries
         nopasswd_findings = self._check_nopasswd()
@@ -47,8 +50,10 @@ class Module(ModuleBase):
         timestamp_finding = self._check_timestamp_timeout()
         if timestamp_finding:
             findings.append(timestamp_finding)
-        else:
-            self._not_checked.append("how long your admin password stays valid")
+        elif self._list_state != "ok":
+            self._not_checked.append(
+                "how long your admin password stays valid (macOS only shows that to an administrator)"
+            )
 
         # Check TouchID configuration
         touchid_finding = self._check_touchid()
@@ -70,8 +75,8 @@ class Module(ModuleBase):
         return Finding(
             title="Couldn't check parts of your admin settings",
             description=(
-                f"This check could not read {what}. Reading them needs an "
-                "administrator password, and Reclaim City never asks for one. "
+                f"This check could not read {what}. macOS only shows "
+                "them to an administrator, and Reclaim City never asks for a password. "
                 "That is not the same as a clean result: those settings were "
                 "not looked at, and the other findings cover only the rest."
             ),
@@ -225,10 +230,10 @@ class Module(ModuleBase):
 
         try:
             # Read sudoers file
-            sudoers_content = self._read_sudoers_file("/etc/sudoers")
+            sudoers_content = self._sudo_rules_text()
             if sudoers_content is None:
                 self._not_checked.append(
-                    "the list of commands that run without a password (the sudoers file)"
+                    "the list of commands that run without a password (sudo's answer was unclear)"
                 )
                 return findings
             if not sudoers_content:
@@ -313,79 +318,71 @@ class Module(ModuleBase):
         return findings
 
     def _check_timestamp_timeout(self) -> Finding | None:
-        """Check sudo timestamp timeout setting."""
+        """Read `timestamp_timeout` from `sudo -n -l`'s "Matching Defaults" lines.
+
+        It is only printed when someone set it; the default (5 minutes) prints nothing.
+        """
         try:
-            result = subprocess.run(
-                ["sudo", "-n", "-V"],
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                timeout=15,
+            if self._list_state is None:
+                self._sudo_rules_text()
+            if self._list_state != "ok":
+                return None
+            for line in self._list_text.split("\n"):
+                m = re.search(r"timestamp_timeout=(-?[\d.]+)", line)
+                if m:
+                    timeout_value = float(m.group(1))
+                    return self._timeout_finding(int(timeout_value))
+            return None
+        except Exception:
+            return None
+
+    def _timeout_finding(self, timeout: int) -> Finding:
+        if timeout > 30:
+            return Finding(
+                title=(
+                    f"Your admin password stays valid for {timeout} minutes"
+                ),
+                description=(
+                    "When you use your admin password to install "
+                    "updates or change settings, your Mac remembers "
+                    f"that you are an admin for {timeout} minutes. "
+                    "This is longer than the recommended 5-15 minutes. "
+                    "If you step away from your computer during this "
+                    "window, anyone who sits down can run admin commands "
+                    "without needing your password.\n\n"
+                    "What to do: You can leave this as is if you "
+                    "are careful, but it is safer to reduce it. This "
+                    "setting is hidden in the system files and cannot "
+                    "be changed in the standard Settings menu. If "
+                    "you are comfortable with advanced settings, "
+                    "you can ask a tech-savvy friend to help you "
+                    "adjust it."
+                ),
+                severity=Severity.WARNING,
+                category=self.category,
+                code="security.sudo_config_audit.timestamp_long",
+                data={
+                    "check_type": "timestamp_long",
+                    "timeout_minutes": timeout,
+                },
+            )
+        else:
+            # Record INFO if it's reasonable
+            return Finding(
+                title=f"Sudo timestamp timeout: {timeout} minutes",
+                description=(
+                    f"Your sudo authentication remains valid for {timeout} minutes "
+                    "after the last sudo use. This is a reasonable security setting."
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                code="security.sudo_config_audit.timestamp_ok",
+                data={
+                    "check_type": "timestamp_ok",
+                    "timeout_minutes": timeout,
+                },
             )
 
-            if result.returncode != 0:
-                return None
-
-            # Look for "authentication timestamp timeout" line
-            for line in result.stdout.split("\n"):
-                if "authentication timestamp timeout" in line.lower():
-                    # Try to extract the timeout value (usually in minutes)
-                    parts = line.split()
-                    for i, part in enumerate(parts):
-                        try:
-                            timeout = int(part)
-                            if timeout > 30:
-                                return Finding(
-                                    title=(
-                                        f"Your admin password stays valid for {timeout} minutes"
-                                    ),
-                                    description=(
-                                        "When you use your admin password to install "
-                                        "updates or change settings, your Mac remembers "
-                                        f"that you are an admin for {timeout} minutes. "
-                                        "This is longer than the recommended 5-15 minutes. "
-                                        "If you step away from your computer during this "
-                                        "window, anyone who sits down can run admin commands "
-                                        "without needing your password.\n\n"
-                                        "What to do: You can leave this as is if you "
-                                        "are careful, but it is safer to reduce it. This "
-                                        "setting is hidden in the system files and cannot "
-                                        "be changed in the standard Settings menu. If "
-                                        "you are comfortable with advanced settings, "
-                                        "you can ask a tech-savvy friend to help you "
-                                        "adjust it."
-                                    ),
-                                    severity=Severity.WARNING,
-                                    category=self.category,
-                                    code="security.sudo_config_audit.timestamp_long",
-                                    data={
-                                        "check_type": "timestamp_long",
-                                        "timeout_minutes": timeout,
-                                    },
-                                )
-                            else:
-                                # Record INFO if it's reasonable
-                                return Finding(
-                                    title=f"Sudo timestamp timeout: {timeout} minutes",
-                                    description=(
-                                        f"Your sudo authentication remains valid for {timeout} minutes "
-                                        "after the last sudo use. This is a reasonable security setting."
-                                    ),
-                                    severity=Severity.INFO,
-                                    category=self.category,
-                                    code="security.sudo_config_audit.timestamp_ok",
-                                    data={
-                                        "check_type": "timestamp_ok",
-                                        "timeout_minutes": timeout,
-                                    },
-                                )
-                        except ValueError:
-                            continue
-
-        except Exception:
-            pass
-
-        return None
 
     def _check_touchid(self) -> Finding | None:
         """Check if Touch ID is configured for sudo."""
@@ -523,20 +520,31 @@ class Module(ModuleBase):
 
         return None
 
-    def _read_sudoers_file(self, path: str) -> str | None:
-        """Read sudoers file using sudo cat to handle permissions."""
+    def _sudo_rules_text(self) -> str | None:
+        """What `sudo -n -l` says about this account (it covers /etc/sudoers.d too).
+
+        With macOS's default settings it lists the rules without a password when any
+        of them is NOPASSWD, and otherwise answers "sudo: a password is required",
+        which is itself the evidence that no NOPASSWD rule applies. Returns the
+        listing, "" for that normal answer, or None when the answer was unclear.
+        """
         try:
             result = subprocess.run(
-                ["sudo", "-n", "cat", path],
+                ["sudo", "-n", "-l"],
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
                 timeout=15,
             )
-
-            if result.returncode == 0:
-                return result.stdout
-        except Exception:
-            pass
-
+        except (OSError, subprocess.SubprocessError):
+            self._list_state = "failed"
+            return None
+        if result.returncode == 0:
+            self._list_state = "ok"
+            self._list_text = result.stdout
+            return result.stdout
+        if "password is required" in (result.stderr or "").lower():
+            self._list_state = "password"
+            return ""
+        self._list_state = "failed"
         return None
