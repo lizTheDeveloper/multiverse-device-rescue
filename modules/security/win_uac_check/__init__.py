@@ -111,7 +111,16 @@ class Module(ModuleBase):
                 )
             )
 
-        # If no issues found, add an INFO finding
+        # If no issues found, add an INFO finding (only when the main switch was actually read)
+        if not findings and enable_lua != "1":
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The User Account Control settings could not be read from the "
+                    "registry, so UAC was not checked."
+                ),
+            )
         if not findings:
             findings.append(
                 Finding(
@@ -195,6 +204,8 @@ class Module(ModuleBase):
                 ["reg", "query", REG_PATH, "/v", value_name],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
