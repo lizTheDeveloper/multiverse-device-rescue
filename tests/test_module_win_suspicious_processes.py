@@ -78,7 +78,7 @@ TRICKBOT_PROCESS = [
 ]
 
 ENCODED_POWERSHELL_CMD = (
-    "powershell.exe -NoProfile -EncodedCommand JABvAG==",
+    "powershell.exe -NoProfile -EncodedCommand JABvAGIAagBlAGMAdAAgAFMAeQBzAHQAZQBtAC4ARABpAGEAZwBuAG8AcwB0AGkAYwBzAA==",
 )
 
 
@@ -106,6 +106,8 @@ def _fake_process_run(
     processes=None,
     powershell_cmds=None,
     ps_cmd_failure=False,
+    elevated=True,
+    list_fails=False,
 ):
     """Create a fake subprocess.run that returns process data."""
 
@@ -121,10 +123,12 @@ def _fake_process_run(
         if "Get-Process" in " ".join(cmd_list) and "powershell" not in "".join(
             cmd_list[3:]
         ).lower():
-            if processes is not None:
-                result.stdout = json.dumps(processes)
-            else:
-                result.stdout = json.dumps(CLEAN_PROCESSES)
+            if list_fails:
+                result.returncode = 1
+                return result
+            # The module's query prints {"elevated": bool, "processes": [...]}
+            procs = processes if processes is not None else CLEAN_PROCESSES
+            result.stdout = json.dumps({"elevated": elevated, "processes": procs})
 
         # Get-Process powershell for encoded commands
         elif "Get-Process powershell" in " ".join(cmd_list):
@@ -275,3 +279,83 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_suspicious_processes.") for c in declared)
+
+
+# Core Windows processes. Get-Process shows a null Path for these (Idle, Registry,
+# Memory Compression always; csrss, smss, lsass, services... unless run as administrator).
+SYSTEM_PATHLESS = [
+    {"Name": "Idle", "Id": 0, "Path": None},
+    {"Name": "System", "Id": 4, "Path": None},
+    {"Name": "Registry", "Id": 92, "Path": None},
+    {"Name": "Memory Compression", "Id": 2104, "Path": None},
+    {"Name": "Secure System", "Id": 88, "Path": None},
+]
+PROTECTED_NO_PATH = [
+    {"Name": "csrss", "Id": 700, "Path": None},
+    {"Name": "lsass", "Id": 800, "Path": None},
+    {"Name": "svchost", "Id": 900, "Path": None},
+]
+
+
+def test_system_processes_without_a_path_are_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_process_run(processes=CLEAN_PROCESSES + SYSTEM_PATHLESS)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("type") == "no_file_path" for f in result.findings)
+    assert not result.has_issues
+
+
+def test_not_elevated_hides_paths_and_says_so_instead_of_alarming():
+    mod = _get_module()
+    procs = CLEAN_PROCESSES + PROTECTED_NO_PATH + NO_PATH_PROCESS
+    with patch("subprocess.run", side_effect=_fake_process_run(processes=procs, elevated=False)):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    note = next(f for f in result.findings if f.data.get("type") == "paths_unreadable")
+    assert note.data["count"] == 4 and note.severity == Severity.INFO
+
+
+def test_elevated_unknown_path_is_still_flagged_but_protected_system_ones_are_not():
+    mod = _get_module()
+    procs = CLEAN_PROCESSES + SYSTEM_PATHLESS + NO_PATH_PROCESS
+    with patch("subprocess.run", side_effect=_fake_process_run(processes=procs, elevated=True)):
+        result = mod.check(_make_profile())
+    flagged = [f.data["name"] for f in result.findings if f.data.get("type") == "no_file_path"]
+    assert flagged == ["injected.exe"]
+
+
+def test_fix_does_not_invent_an_action_for_the_unreadable_note():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_process_run(processes=PROTECTED_NO_PATH, elevated=False)):
+        check = mod.check(_make_profile())
+        fix = mod.fix(check, Mode.MANUAL)
+    assert fix.actions == []
+
+
+def test_process_list_failure_is_unsupported_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_process_run(list_fails=True)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_powershell_query_does_not_assign_the_readonly_pid_variable():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_process_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    q = next(c for c in seen if "Win32_Process" in c)
+    assert "$pid =" not in q.lower().replace("$_.id -ne $pid", "") and "$procId" in q
+
+
+def test_encoded_powershell_detected_and_plain_dash_e_is_not():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_process_run(powershell_cmds=[ENCODED_POWERSHELL_CMD[0]])):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("type") == "encoded_powershell" for f in result.findings)
+    assert mod._is_encoded_command("tool.exe -e production") is False

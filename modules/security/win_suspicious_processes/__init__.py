@@ -29,6 +29,20 @@ KNOWN_MALWARE = {
     "meterpreter",
 }
 
+# Windows processes that never have a file path (or whose path is hidden from tools
+# without special rights). A missing path on these is normal.
+PATHLESS_SYSTEM_PROCESSES = {
+    "idle", "system", "system idle process", "registry", "memory compression",
+    "memcompression", "secure system", "vmmem", "vmmemwsl", "interrupts",
+}
+
+# Core Windows processes whose path can only be read when running as administrator
+PROTECTED_WHEN_NOT_ELEVATED = {
+    "smss", "csrss", "wininit", "winlogon", "services", "lsass", "lsaiso", "svchost",
+    "fontdrvhost", "dwm", "sihost", "spoolsv", "msmpeng", "nissrv", "securityhealthservice",
+    "sgrmbroker", "wudfhost", "audiodg", "taskhostw", "ctfmon", "conhost",
+}
+
 # Suspicious path patterns
 SUSPICIOUS_PATH_PATTERNS = [
     r"C:\\Users\\[^\\]+\\AppData\\Local\\Temp",
@@ -58,9 +72,19 @@ class Module(ModuleBase):
         findings = []
 
         # Get list of running processes
-        processes = self._get_processes()
-        if not processes:
-            return CheckResult(module_name=self.name, findings=findings)
+        listing = self._get_processes()
+        if listing is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not return the list of running programs, so they "
+                    "were not checked."
+                ),
+            )
+        processes = listing["processes"]
+        elevated = listing["elevated"]
+        unreadable_path_count = 0
 
         # Check for known malware processes
         for proc in processes:
@@ -154,17 +178,27 @@ class Module(ModuleBase):
                 )
                 continue
 
-            # Check for processes with no file path (in-memory injection)
-            if proc["Name"].lower() != "system" and not proc_path:
+            # Check for processes with no file path (possible in-memory injection)
+            pname = proc.get("Name", "")
+            base = pname.lower().removesuffix(".exe")
+            if not proc_path and base not in PATHLESS_SYSTEM_PROCESSES:
+                if base in PROTECTED_WHEN_NOT_ELEVATED and elevated is not True:
+                    unreadable_path_count += 1
+                    continue
+                if elevated is not True:
+                    # Without administrator rights Windows hides other users' and
+                    # protected programs' paths; that is not evidence of anything.
+                    unreadable_path_count += 1
+                    continue
                 findings.append(
                     Finding(
                         title=f"A program named {proc['Name']} has no file location",
                         description=(
                             f"The program {proc['Name']} (ID {proc['Id']}) is running, "
-                            "but we cannot find its file on your disk. This can happen "
-                            "with certain system processes, but it is also a technique "
-                            "used by malware to hide its presence, so it's worth a closer "
-                            "look.\n\n"
+                            "but Windows does not report a file for it even to an "
+                            "administrator. That is unusual: it can happen with certain "
+                            "system components, but it is also a technique used by malware "
+                            "to hide its presence, so it's worth a closer look.\n\n"
                             "What to do: Run a full scan with your antivirus software. "
                             "If the scan is clean and you do not recognize the program "
                             "name, you can safely ignore it, but keep an eye on your "
@@ -186,8 +220,24 @@ class Module(ModuleBase):
         ps_findings = self._check_powershell_commands()
         findings.extend(ps_findings)
 
+        if unreadable_path_count:
+            findings.append(
+                Finding(
+                    title="Some program locations couldn't be read",
+                    description=(
+                        f"Windows would not tell this check where {unreadable_path_count} running "
+                        "program(s) are stored, because the check was not run as an "
+                        "administrator. Those programs were not checked for odd locations."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_suspicious_processes.summary",
+                    data={"type": "paths_unreadable", "count": unreadable_path_count},
+                )
+            )
+
         # Add informational summary if any suspicious processes found
-        if findings:
+        if [f for f in findings if f.severity != Severity.INFO]:
             summary_count = len([f for f in findings if f.severity != Severity.INFO])
             findings.insert(
                 0,
@@ -210,7 +260,7 @@ class Module(ModuleBase):
         actions = []
         for finding in findings.findings:
             # Skip summary findings
-            if finding.data.get("type") == "summary":
+            if finding.data.get("type") in ("summary", "paths_unreadable"):
                 continue
 
             proc_name = finding.data.get("name", "Unknown")
@@ -239,30 +289,49 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_processes(self) -> list[dict]:
-        """Get list of running processes via PowerShell."""
-        try:
-            cmd = [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "Get-Process | Select-Object Name, Id, @{n='Path';e={$_.Path}}, CPU, WorkingSet64 | ConvertTo-Json",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout:
-                import json
+    def _get_processes(self) -> dict | None:
+        """Running programs plus whether the check runs as administrator; None on failure.
 
-                try:
-                    data = json.loads(result.stdout)
-                    # Handle both single process (dict) and multiple (list)
-                    if isinstance(data, dict):
-                        return [data]
-                    return data if isinstance(data, list) else []
-                except json.JSONDecodeError:
-                    return []
-            return []
+        Without administrator rights Get-Process cannot read the path of protected
+        and other users' processes, so the elevation state travels with the list.
+        """
+        import json
+
+        script = (
+            "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent())"
+            ".IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); "
+            "ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ elevated = $admin; "
+            "processes = @(Get-Process | ForEach-Object { [pscustomobject]@{ Name = $_.Name; "
+            "Id = $_.Id; Path = $_.Path } }) })"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            )
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return []
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict) and "processes" in data:
+            procs = data["processes"]
+            elevated = data.get("elevated")
+        else:  # a bare list or object: elevation unknown
+            procs = data
+            elevated = None
+        if isinstance(procs, dict):
+            procs = [procs]
+        if not isinstance(procs, list):
+            return None
+        procs = [p for p in procs if isinstance(p, dict) and p.get("Name") is not None]
+        return {"processes": procs, "elevated": elevated if isinstance(elevated, bool) else None}
 
     def _matches_suspicious_path(self, path: str) -> bool:
         """Check if path matches suspicious patterns."""
@@ -273,16 +342,20 @@ class Module(ModuleBase):
         return False
 
     def _check_powershell_commands(self) -> list[Finding]:
-        """Check for PowerShell processes running encoded commands."""
+        """Check for other PowerShell processes running encoded commands."""
         findings = []
         try:
             cmd = [
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "Get-Process powershell -ErrorAction SilentlyContinue | ForEach-Object { $pid = $_.Id; (Get-CimInstance Win32_Process -Filter \"ProcessId=$pid\").CommandLine } | ConvertTo-Json",
+                "ConvertTo-Json -InputObject @(Get-Process powershell, pwsh -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.Id -ne $PID } | ForEach-Object { $procId = $_.Id; "
+                "(Get-CimInstance Win32_Process -Filter \"ProcessId=$procId\").CommandLine })",
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+            )
             if result.returncode == 0 and result.stdout:
                 import json
 
@@ -299,11 +372,12 @@ class Module(ModuleBase):
                                     description=(
                                         "We found a PowerShell process running a command "
                                         "that is encoded (hidden in a scrambled format). "
-                                        "This is a common technique used by malware to "
-                                        "hide what it is doing.\n\n"
+                                        "Some management and installer software does this "
+                                        "legitimately, but it is also a common technique used by "
+                                        "malware to hide what it is doing.\n\n"
                                         "What to do: Run a full scan with your antivirus "
                                         "software. If you do not use PowerShell regularly, "
-                                        "this is likely a sign of an infection that needs "
+                                        "this may be a sign of an infection that needs "
                                         "to be cleaned."
                                     ),
                                     severity=Severity.WARNING,
@@ -323,16 +397,16 @@ class Module(ModuleBase):
         return findings
 
     def _is_encoded_command(self, cmd_line: str) -> bool:
-        """Check if PowerShell command uses encoding flags."""
-        cmd_lower = cmd_line.lower()
-        # Look for common encoding parameters
-        encoding_patterns = [
-            r"-encodedcommand",
-            r"-ec\s",
-            r"-enc\s",
-            r"-e\s",
-        ]
-        for pattern in encoding_patterns:
-            if re.search(pattern, cmd_lower):
-                return True
-        return False
+        """True if a PowerShell command line passes an encoded (base64) command.
+
+        A bare "-e" argument elsewhere on a command line does not count: the flag
+        must be followed by a long base64-looking blob.
+        """
+        return bool(
+            re.search(
+                r"\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedcom|encodedcomm|"
+                r"encodedcomma|encodedcomman|encodedcommand)\s+[A-Za-z0-9+/=]{16,}",
+                cmd_line,
+                re.IGNORECASE,
+            )
+        )
