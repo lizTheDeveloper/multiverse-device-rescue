@@ -127,8 +127,10 @@ class Module(ModuleBase):
                     description=(
                         "This Mac reports that it is not enrolled in Mobile Device "
                         "Management, either manually or through Apple's automatic "
-                        "enrollment. Settings profiles installed by hand are listed "
-                        "separately if there are any."
+                        "enrollment. Settings profiles installed for your own account are "
+                        "listed separately if there are any; profiles installed for the "
+                        "whole computer need administrator access to list and are not "
+                        "shown here."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -148,7 +150,7 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=(
-                        f"Found {len(profiles_info['profiles'])} installed settings profile(s)"
+                        f"Found {len(profiles_info['profiles'])} settings profile(s) for your account"
                     ),
                     description=(
                         f"The following configuration profiles are installed:\n{profile_list}\n\n"

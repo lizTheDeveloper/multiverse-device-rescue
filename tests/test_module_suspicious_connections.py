@@ -601,3 +601,14 @@ def test_no_partial_view_note_when_run_as_admin():
     with patch("os.geteuid", return_value=0, create=True):
         result = _run_with(lsof)
     assert not [f for f in result.findings if f.data.get("check") == "partial_view"]
+
+
+def test_linux_partial_view_note_does_not_claim_hidden_listeners():
+    # On Linux `ss` still lists every socket; only the owner is hidden.
+    ss = (FIX / "clean_linux_ss.txt").read_text()
+    # a socket with no owner triggers the Linux "owner hidden" limit
+    ss += "\ntcp   LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n"
+    result = _check(Platform.LINUX, ss=ss)
+    notes = [f for f in result.findings if f.data.get("check") == "partial_view"]
+    for note in notes:
+        assert "other accounts" not in note.description

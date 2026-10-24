@@ -447,10 +447,14 @@ class Module(ModuleBase):
                         "this computer, so a result with nothing flagged is not a "
                         "full all-clear. "
                         + " ".join(snap["limits"])
-                        + " Programs run by other accounts on this computer (for "
-                        "example database servers or system services) can be "
-                        "accepting connections from other devices without showing "
-                        "up here."
+                        + (
+                            " Programs run by other accounts on this computer (for "
+                            "example database servers or system services) can be "
+                            "accepting connections from other devices without showing "
+                            "up here."
+                            if platform == "darwin"
+                            else ""
+                        )
                     ),
                     severity=Severity.INFO,
                     category=self.category,

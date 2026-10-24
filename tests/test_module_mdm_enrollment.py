@@ -295,3 +295,11 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.mdm_enrollment.") for c in declared)
+
+
+def test_no_mdm_text_says_only_your_own_profiles_were_visible():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_no_mdm()):
+        result = mod.check(_make_profile())
+    text = next(f for f in result.findings if f.data.get("check") == "no_mdm").description
+    assert "your own account" in text and "administrator" in text
