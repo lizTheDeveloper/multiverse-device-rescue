@@ -87,7 +87,13 @@ class Module(ModuleBase):
     ]
     user_unit_dirs: list[str] = ["~/.config/systemd/user"]
     autostart_dirs: list[str] = ["~/.config/autostart", "/etc/xdg/autostart"]
-    cron_dirs: list[str] = ["/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly"]
+    cron_dirs: list[str] = [
+        "/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly",
+        "/etc/cron.weekly", "/etc/cron.monthly",
+    ]
+    # System-wide login scripts and boot-time scripts
+    profile_d_dirs: list[str] = ["/etc/profile.d"]
+    system_files: list[str] = ["/etc/crontab", "/etc/rc.local", "/etc/profile", "/etc/bash.bashrc"]
     shell_rc_files: list[str] = [
         "~/.bashrc",
         "~/.bash_profile",
@@ -115,6 +121,8 @@ class Module(ModuleBase):
         entries += self._scan_dirs(self.user_unit_dirs, "systemd user unit", ("*.service", "*.timer"))
         entries += self._scan_dirs(self.autostart_dirs, "desktop autostart", ("*.desktop",))
         entries += self._scan_dirs(self.cron_dirs, "cron job", ("*",))
+        entries += self._scan_dirs(self.profile_d_dirs, "system login script", ("*.sh",))
+        entries += self._scan_files(self.system_files, "system startup file")
         entries += self._scan_files(self.shell_rc_files, "shell startup file")
         entries += self._user_crontab()
 
@@ -128,9 +136,14 @@ class Module(ModuleBase):
             Finding(
                 title=f"{len(entries)} items set to start automatically",
                 description=(
-                    "Every place something can arrange to run again on this machine, "
-                    "listed so you can look for the one you do not recognise. Most "
-                    "entries here are ordinary software.\n\n"
+                    "The places this check looked: systemd units you or an installer added "
+                    "under /etc and /usr/local, your own systemd user units, desktop "
+                    "autostart entries, cron folders and /etc/crontab, /etc/rc.local, login "
+                    "scripts in /etc/profile.d, your shell startup files, /etc/ld.so.preload "
+                    "and your own crontab. Not covered: units shipped by your distribution "
+                    "in /usr/lib/systemd/system, other users' crontabs (root only), and "
+                    "kernel modules. Listed so you can look for the one you do not "
+                    "recognise; most entries here are ordinary software.\n\n"
                     + self._inventory_text(entries)
                 ),
                 severity=Severity.INFO,
