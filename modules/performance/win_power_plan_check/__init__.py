@@ -475,7 +475,7 @@ def _ac_setting_index(output: str) -> int | None:
     works with translated labels). An older fixture style "0x64 (100)" is accepted.
     """
     values = re.findall(
-        r":\s*(0x[0-9a-fA-F]+)(?:\s*\(\d+\))?[ \t]*$", output or "", flags=re.MULTILINE
+        r":\s*(0x[0-9a-fA-F]+)(?:\s*\(\d+\))?[ \t\r]*$", output or "", flags=re.MULTILINE
     )
     if len(values) < 2:
         return None
