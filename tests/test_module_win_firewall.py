@@ -185,3 +185,51 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_firewall.") for c in declared)
+
+
+def _run_with_security_center(show_output, products_json=None, products_rc=0):
+    base = _fake_show_run(show_output)
+
+    def fake(cmd, **kw):
+        if cmd[0] == "powershell":
+            r = MagicMock()
+            r.returncode = products_rc
+            r.stdout = products_json or "[]"
+            r.stderr = ""
+            return r
+        return base(cmd, **kw)
+
+    return fake
+
+
+def test_win_firewall_off_with_active_third_party_firewall_is_not_critical():
+    mod = _get_module()
+    products = '[{"name":"Contoso Internet Security Firewall","on":true}]'
+    with patch("subprocess.run", side_effect=_run_with_security_center(PUBLIC_OFF, products)):
+        result = mod.check(_make_profile())
+    assert [f.severity for f in result.findings] == [Severity.INFO]
+    assert "Contoso" in result.findings[0].description
+
+
+def test_win_firewall_off_with_no_other_firewall_is_still_critical():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with_security_center(PUBLIC_OFF, "[]")):
+        result = mod.check(_make_profile())
+    assert result.findings[0].severity == Severity.CRITICAL
+
+
+def test_win_firewall_unreadable_or_non_english_output_is_not_clean():
+    mod = _get_module()
+    for out in ("", "Domänenprofil-Einstellungen:\nStatus                                AUS\n"):
+        with patch("subprocess.run", side_effect=_fake_show_run(out)):
+            result = mod.check(_make_profile())
+        assert result.supported is False
+
+
+def test_win_firewall_fix_does_not_switch_on_windows_firewall_when_another_one_is_active():
+    mod = _get_module()
+    products = '[{"name":"Contoso Internet Security Firewall","on":true}]'
+    with patch("subprocess.run", side_effect=_run_with_security_center(PUBLIC_OFF, products)):
+        check = mod.check(_make_profile())
+        fix = mod.fix(check, Mode.MANUAL)
+    assert fix.actions == []
