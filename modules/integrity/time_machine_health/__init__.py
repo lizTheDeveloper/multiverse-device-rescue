@@ -61,7 +61,10 @@ class Module(ModuleBase):
             return CheckResult(module_name=self.name, findings=findings)
 
         # Check if destination is connected
-        if not destination_info.get("connected", False):
+        is_network = (destination_info.get("kind") or "").lower() == "network"
+        # A NAS or Time Capsule is only mounted while a backup runs, so "not
+        # mounted" is normal for it; it is judged by its last backup date instead.
+        if not destination_info.get("connected", False) and not is_network:
             findings.append(
                 Finding(
                     title=(
@@ -125,8 +128,11 @@ class Module(ModuleBase):
                 )
 
         # Check last backup date
-        last_backup = self._get_last_backup() if destination_info.get("connected") else None
-        if not destination_info.get("connected"):
+        reachable = destination_info.get("connected") or is_network
+        last_backup = self._get_last_backup() if reachable else None
+        if last_backup is None and is_network:
+            last_backup = self._get_last_snapshot_date()
+        if not reachable:
             pass  # the drive is unplugged: the "not connected" finding above covers it
         elif last_backup is not None:
             days_since = (datetime.now() - last_backup).days
@@ -378,6 +384,26 @@ class Module(ModuleBase):
             except OSError:
                 pass  # space unknown: no space finding is made
         return info
+
+    def _get_last_snapshot_date(self) -> datetime | None:
+        """Newest SnapshotDates entry in Time Machine's preferences (no mount needed)."""
+        try:
+            result = subprocess.run(
+                ["defaults", "read", "/Library/Preferences/com.apple.TimeMachine", "Destinations"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        import re
+        dates = re.findall(r'"?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', result.stdout)
+        if not dates:
+            return None
+        try:
+            return max(datetime.strptime(d, "%Y-%m-%d %H:%M:%S") for d in dates)
+        except ValueError:
+            return None
 
     def _get_last_backup(self) -> datetime | None:
         """Get the date of the last backup using tmutil latestbackup."""

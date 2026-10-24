@@ -44,11 +44,11 @@ from collections import namedtuple
 NONE_CONFIGURED = "tmutil: No destinations configured.\n"
 
 
-def DEST(mounted=True):
+def DEST(mounted=True, kind="Local"):
     return (
         "====================================================\n"
         "Name          : Example Backup\n"
-        "Kind          : Local\n"
+        f"Kind          : {kind}\n"
         + ("Mount Point   : /Volumes/Example Backup\n" if mounted else "")
         + "ID            : 9F5ABDA2-0000-0000-0000-000000000000\n"
     )
@@ -172,3 +172,13 @@ def test_parse_real_destination_block():
     assert result["connected"] is True
     assert result["bytes_available"] == 2_000_000_000
     assert mod._parse_destination_info(DEST(mounted=False))["connected"] is False
+
+
+def test_unmounted_network_destination_is_normal_and_judged_by_backup_date():
+    """NAS / Time Capsule are mounted only during a backup."""
+    _, result = _check(dest=DEST(mounted=False, kind="Network"), days_old=2)
+    checks = [f.data.get("check") for f in result.findings]
+    assert "destination_disconnected" not in checks
+    assert "backup_current" in checks
+    _, result = _check(dest=DEST(mounted=False, kind="Network"), days_old=12)
+    assert any(f.data.get("check") == "backup_stale" for f in result.findings)
