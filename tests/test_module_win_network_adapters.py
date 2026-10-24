@@ -311,10 +311,12 @@ def test_win_network_adapters_healthy():
 
     # Should have no critical severity
     assert not any(f.severity == Severity.CRITICAL for f in result.findings)
-    # WiFi adapter is disconnected, so there will be a warning for that
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warnings) > 0
-    assert any("WiFi" in w.description or "disconnected" in w.description.lower() for w in warnings)
+    # An unplugged / disconnected adapter is normal and only informational
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(
+        f.data.get("check") == "adapter_disconnected" and f.severity == Severity.INFO
+        for f in result.findings
+    )
 
 
 def test_win_network_adapters_disconnected():
@@ -331,7 +333,7 @@ def test_win_network_adapters_disconnected():
         f
         for f in result.findings
         if f.data.get("check") == "adapter_disconnected"
-        and f.severity == Severity.WARNING
+        and f.severity == Severity.INFO
     ]
     assert len(disconnected_warnings) > 0
     assert "Ethernet" in disconnected_warnings[0].title
@@ -351,9 +353,10 @@ def test_win_network_adapters_self_assigned_ip():
         f
         for f in result.findings
         if f.data.get("check") == "self_assigned_ip"
-        and f.severity == Severity.CRITICAL
+        and f.severity == Severity.WARNING
     ]
     assert len(self_assigned) > 0
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
     assert "169.254" in self_assigned[0].description
 
 
@@ -371,7 +374,7 @@ def test_win_network_adapters_multiple_gateways():
         f
         for f in result.findings
         if f.data.get("check") == "multiple_gateways"
-        and f.severity == Severity.WARNING
+        and f.severity == Severity.INFO
     ]
     assert len(multi_gw_warnings) > 0
     assert "multiple" in multi_gw_warnings[0].title.lower()
@@ -403,14 +406,7 @@ def test_win_network_adapters_query_failed():
     with patch("subprocess.run", side_effect=_fake_run_query_failed()):
         result = mod.check(_make_profile())
 
-    # Should have issues
-    assert result.has_issues
-
-    # Should report query failure
-    assert any(
-        f.data.get("check") == "adapter_query_failed"
-        for f in result.findings
-    )
+    assert result.supported is False
 
 
 def test_win_network_adapters_fix_is_informational():
@@ -518,3 +514,47 @@ def test_win_network_adapters_fix_healthy():
 
     # All actions should succeed
     assert all(a.success for a in fix.actions)
+
+
+def test_unplugged_secondary_adapter_with_apipa_is_not_alarming_when_another_works():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "Get-NetAdapter" in c:
+            return _make_subprocess_result(
+                '[{"Name":"Ethernet","InterfaceDescription":"x","Status":"Up","LinkSpeed":"1 Gbps","MacAddress":"AA-AA"},'
+                '{"Name":"Hyper-V","InterfaceDescription":"y","Status":"Up","LinkSpeed":"10 Gbps","MacAddress":"BB-BB"}]')
+        if "Get-NetIPConfiguration" in c:
+            return _make_subprocess_result(
+                '[{"InterfaceAlias":"Ethernet","IPv4Address":["192.168.1.20"],"IPv4DefaultGateway":["192.168.1.1"],"IPv6Address":[]},'
+                '{"InterfaceAlias":"Hyper-V","IPv4Address":["169.254.10.5"],"IPv4DefaultGateway":[],"IPv6Address":[]}]')
+        return _make_subprocess_result('{"ServerAddresses":["192.168.1.1"]}')
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "self_assigned_ip")
+    assert f.severity == Severity.INFO
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)
+
+
+def test_unparseable_adapter_json_is_not_silent():
+    mod = _get_module()
+    with patch("subprocess.run", return_value=_make_subprocess_result("not json {")):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_ip_config_failure_is_noted_not_ignored():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "Get-NetAdapter" in c:
+            return _make_subprocess_result('{"Name":"Ethernet","InterfaceDescription":"x","Status":"Up","LinkSpeed":"1 Gbps","MacAddress":"AA"}')
+        return _make_subprocess_result("", returncode=1)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.code == "integrity.win_network_adapters.couldnt_check")
+    assert "IP addresses" in f.description
