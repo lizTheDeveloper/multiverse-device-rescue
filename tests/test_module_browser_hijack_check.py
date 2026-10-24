@@ -258,3 +258,35 @@ def test_unreadable_chrome_profile_is_couldnt_check_not_clean(tmp_path):
     result = _run_with_home(mod, tmp_path)
     cc = [f for f in result.findings if f.data["check"] == "couldnt_check"]
     assert cc and "Default" in cc[0].description
+
+
+@_pytest.mark.parametrize("url", ["https://sites.google.com/view/free-prizes", "https://google.xx", "https://googIe.com", "https://docs.google.com/x", "https://google.co.zz"])
+def test_google_user_content_and_fake_cctlds_are_not_legitimate(url):
+    assert not _get_module()._is_legitimate_homepage(url)
+
+
+@_pytest.mark.parametrize("url", ["https://www.google.co.uk/", "https://google.de", "https://www.google.com.au", "chrome://newtab/"])
+def test_real_google_cctlds_and_trailing_slash_newtab_are_legitimate(url):
+    assert _get_module()._is_legitimate_homepage(url)
+
+
+def test_users_own_startup_pages_are_info_not_warning(tmp_path):
+    mod = _get_module()
+    _chrome_prefs(tmp_path, "Default", {
+        "default_search_provider_data": {"mirrored_template_url_data": _GOOGLE_TPL},
+        "session": {"restore_on_startup": 4, "startup_urls": ["https://github.com/"]},
+    })
+    result = _run_with_home(mod, tmp_path)
+    f = next(f for f in result.findings if f.data["check"] == "chrome_homepage_suspicious")
+    assert f.severity == Severity.INFO
+
+
+def test_clean_message_names_only_what_was_read(tmp_path):
+    mod = _get_module()
+    _chrome_prefs(tmp_path, "Default", {"default_search_provider_data": {"mirrored_template_url_data": _GOOGLE_TPL}})
+    _chrome_prefs(tmp_path, "Profile 1", {"default_search_provider": {"guid": "x"}})
+    result = _run_with_home(mod, tmp_path)
+    clean = next(f for f in result.findings if f.data["check"] == "all_browsers_clean")
+    assert "search engine (1 of 2)" in clean.description
+    cc = next(f for f in result.findings if f.data["check"] == "couldnt_check")
+    assert "Profile 1" in cc.description

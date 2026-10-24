@@ -56,10 +56,10 @@ class Module(ModuleBase):
         "msn.com",
         "live.com",
     )
-    # google.com plus Google's own country domains (google.de, google.co.uk, google.com.au).
-    _GOOGLE_RE = re.compile(
-        r"(?:[a-z0-9-]+\.)*google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})"
-    )
+    # Google's search/home domains: google.com plus Google's published country
+    # domains (an explicit list, not a pattern). Only the bare domain and www. count;
+    # sites.google.com, docs.google.com etc. host content anyone can publish.
+    GOOGLE_COUNTRY_SUFFIXES = frozenset("ad ae al am as at az ba be bf bg bi bj bs bt by ca cat cd cf cg ch ci cl cm cn co.ao co.bw co.ck co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.uz co.ve co.vi co.za co.zm co.zw com.af com.ag com.ai com.ar com.au com.bd com.bh com.bn com.bo com.br com.bz com.co com.cu com.cy com.do com.ec com.eg com.et com.fj com.gh com.gi com.gt com.hk com.jm com.kh com.kw com.lb com.ly com.mm com.mt com.mx com.my com.na com.ng com.ni com.np com.om com.pa com.pe com.pg com.ph com.pk com.pr com.py com.qa com.sa com.sb com.sg com.sl com.sv com.tj com.tr com.tw com.ua com.uy com.vc com.vn cv cz de dj dk dm dz ee es fi fm fr ga ge gg gl gm gr gy hn hr ht hu ie im iq is it je jo kg ki kz la li lk lt lu lv md me mg mk ml mn ms mu mv mw ne nl no nr nu pl pn ps pt ro rs ru rw sc se sh si sk sm sn so sr st td tg tk tl tm tn to tt vg vu ws".split())
 
     LEGITIMATE_PAGES = {
         "about:blank",
@@ -359,6 +359,8 @@ class Module(ModuleBase):
 
         managed = Path("/Library/Managed Preferences/com.google.Chrome.plist").exists()
         read = 0
+        search_read = 0
+        startup_pages: list[str] = []
         for prof in profiles:
             try:
                 with open(prof / "Preferences", "r") as f:
@@ -379,10 +381,21 @@ class Module(ModuleBase):
                 urls.extend(u for u in (session.get("startup_urls") or []) if isinstance(u, str))
             for u in urls:
                 if not self._is_legitimate_homepage(u):
-                    findings.append(self._warn("Chrome", "homepage", u, code="security.browser_hijack_check.chrome_homepage_suspicious"))
+                    if u not in startup_pages:
+                        startup_pages.append(u)
 
             sp = prefs.get("default_search_provider_data", {}) or {}
             tpl = sp.get("template_url_data") or sp.get("mirrored_template_url_data") or {}
+            if "default_search_provider" in prefs and not (
+                isinstance(tpl, dict) and (tpl.get("url") or tpl.get("keyword"))
+            ):
+                # Chrome keeps an engine choice for this profile but we found no
+                # readable record of which one.
+                self._not_checked.append(
+                    f"Chrome search engine in profile '{prof.name}' (no readable record of it)"
+                )
+            else:
+                search_read += 1
             if isinstance(tpl, dict) and (tpl.get("url") or tpl.get("keyword")):
                 url = tpl.get("url") or ""
                 ok = self._is_legitimate_homepage(url) if url else self._is_legitimate_homepage(tpl.get("keyword", ""))
@@ -393,7 +406,24 @@ class Module(ModuleBase):
 
         if read:
             self._checked.append(
-                f"Chrome home page, start-up pages and search engine ({read} profile{'s' if read != 1 else ''})"
+                f"Chrome home page and start-up pages ({read} profile{'s' if read != 1 else ''}), "
+                f"search engine ({search_read} of {read})"
+            )
+        if startup_pages:
+            findings.append(
+                Finding(
+                    title="Chrome opens specific pages when it starts",
+                    description=(
+                        "Chrome is set to open these pages: "
+                        + ", ".join(startup_pages[:5])
+                        + ". Many people choose this on purpose. If you did not set "
+                        "them, check Chrome > Settings > On startup."
+                    ),
+                    severity=Severity.WARNING if managed else Severity.INFO,
+                    category=self.category,
+                    code="security.browser_hijack_check.chrome_homepage_suspicious",
+                    data={"check": "chrome_homepage_suspicious", "homepage": ", ".join(startup_pages[:5])},
+                )
             )
         if managed:
             findings.append(
@@ -487,8 +517,11 @@ class Module(ModuleBase):
         host = host.lower().rstrip(".")
         if not host:
             return False
-        if Module._GOOGLE_RE.fullmatch(host):
-            return True
+        for lead in ("", "www."):
+            if host.startswith(lead) and lead + "google." == host[: len(lead) + 7]:
+                rest = host[len(lead) + 7:]
+                if rest == "com" or rest in Module.GOOGLE_COUNTRY_SUFFIXES:
+                    return True
         return any(host == d or host.endswith("." + d) for d in Module.LEGITIMATE_DOMAINS)
 
     def _is_legitimate_homepage(self, homepage: str) -> bool:
@@ -497,7 +530,7 @@ class Module(ModuleBase):
             return True
         value = homepage.strip()
         low = value.lower()
-        if low in self.LEGITIMATE_PAGES or low.startswith("{google:"):
+        if low.rstrip("/") in self.LEGITIMATE_PAGES or low in self.LEGITIMATE_PAGES or low.startswith("{google:"):
             return True
         if low.startswith(("about:", "chrome:", "edge:", "file:", "javascript:", "data:")):
             return False
