@@ -185,3 +185,46 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.user_account_audit.") for c in declared)
+
+
+def _admin_run(membership, rc=0):
+    def fake_run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        s = " ".join(cmd)
+        if "-list /Users" in s:
+            r.stdout = "annhoward\nroot\n_mbsetupuser\n"
+        elif "/Groups/admin" in s:
+            r.returncode = rc
+            r.stdout = membership
+        else:
+            r.returncode = 1
+        return r
+    return fake_run
+
+
+def test_default_root_and_setup_account_are_not_extra_admins():
+    # Real output on a Mac with one person: the admin group also lists root and _mbsetupuser.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_admin_run("GroupMembership: root annhoward _mbsetupuser\n")):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "admin_accounts" for f in result.findings)
+
+
+def test_two_real_admins_are_reported_without_builtin_accounts():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_admin_run("GroupMembership: root alice bob _mbsetupuser\n")):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "admin_accounts")
+    assert f.data["users"] == ["alice", "bob"]
+    fix = mod.fix(result, Mode.MANUAL)
+    assert not any("GroupMembers" in a.description or "dscl" in a.description for a in fix.actions)
+
+
+def test_admin_lookup_failure_is_said():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_admin_run("", rc=1)):
+        result = mod.check(_make_profile())
+    assert any(f.code == "security.user_account_audit.couldnt_check" for f in result.findings)
