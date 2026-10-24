@@ -153,7 +153,7 @@ def test_win_temp_files_cleanup_excessive_temp():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(warnings) > 0
     assert any(f.data.get("check") == "temp_files" for f in warnings)
 
@@ -174,7 +174,7 @@ def test_win_temp_files_cleanup_large_update_cache():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(warnings) > 0
     assert any(f.data.get("check") == "update_cache" for f in warnings)
 
@@ -195,7 +195,7 @@ def test_win_temp_files_cleanup_large_recycle_bin():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(warnings) > 0
     assert any(f.data.get("check") == "recycle_bin" for f in warnings)
 
@@ -313,7 +313,7 @@ def test_win_temp_files_cleanup_multiple_issues():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     # Should have warnings for: excessive temp, update cache, recycle bin
     assert len(warnings) >= 2
 
@@ -332,3 +332,73 @@ def test_win_temp_files_cleanup_handles_subprocess_error():
     assert isinstance(result.findings, list)
     # Should have at least an error or empty findings
     assert len(result.findings) >= 0
+
+
+def test_prefetch_and_recycle_bin_are_not_counted_as_temp_files():
+    mod = _get_module()
+    fake_run = _make_run_result(
+        user_temp_size=100 * 1024**2, windows_temp_size=0, update_cache_size=0,
+        prefetch_size=4 * 1024**3, recycle_bin_size=4 * 1024**3, old_files_count=0,
+    )
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    report = next(f for f in result.findings if f.title == "Your temporary files report")
+    assert report.data["total_reclaimable"] == 100 * 1024**2
+    assert report.data["breakdown"]["prefetch"] == 4 * 1024**3
+    assert not any(f.data.get("check") == "temp_files" for f in result.findings)
+
+
+def test_failed_measurement_is_noted_not_shown_as_zero():
+    mod = _get_module()
+    base = _make_run_result(expect_clean=True)
+
+    def fake(cmd, **kw):
+        if "Prefetch" in cmd[-1]:
+            r = MagicMock()
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "Access is denied"
+            return r
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    cc = next(f for f in result.findings if f.code == "performance.win_temp_files_cleanup.couldnt_check")
+    assert "Prefetch" in cc.description
+    report = next(f for f in result.findings if f.title == "Your temporary files report")
+    assert "prefetch" not in report.data["breakdown"]
+
+
+def test_failed_old_file_count_is_not_zero():
+    mod = _get_module()
+    base = _make_run_result(expect_clean=True)
+
+    def fake(cmd, **kw):
+        if "$cutoff" in cmd[-1]:
+            r = MagicMock()
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "x"
+            return r
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    report = next(f for f in result.findings if f.title == "Your temporary files report")
+    assert report.data["old_files_count"] is None
+    assert "older than 30 days" not in report.description
+
+
+def test_nothing_measurable_is_unsupported():
+    mod = _get_module()
+
+    def fail(cmd, **kw):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = ""
+        return r
+
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False
