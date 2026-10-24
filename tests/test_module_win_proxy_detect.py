@@ -202,9 +202,11 @@ def test_win_proxy_detect_localhost_suspicious_is_critical():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    assert any(f.severity == Severity.CRITICAL for f in result.findings)
-    critical = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert any("your own computer" in f.title.lower() or "malicious" in f.description.lower() for f in critical)
+    assert any(f.code.endswith("localhost_suspicious") for f in result.findings)
+    # A local proxy may be a VPN / privacy / dev tool the person installed: WARNING, never CRITICAL
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
+    f = next(f for f in result.findings if f.code.endswith("localhost_suspicious"))
+    assert f.severity == Severity.WARNING and "your own computer" in f.title.lower()
 
 
 def test_win_proxy_detect_fix_localhost_suspicious():
@@ -269,3 +271,31 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_proxy_detect.") for c in declared)
+
+
+PROXY_DISABLED_NOW = "HKEY_CURRENT_USER\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n"
+
+
+def test_leftover_proxy_server_value_with_proxy_disabled_is_not_reported():
+    mod = _get_module()
+    with patch(
+        "subprocess.run",
+        side_effect=_make_fake_run(
+            proxy_enable_output=PROXY_DISABLED_NOW,
+            proxy_server_output=PROXY_SERVER_LOCALHOST_SUSPICIOUS,
+        ),
+    ):
+        result = mod.check(_make_profile())
+    assert all(f.severity == Severity.INFO for f in result.findings)
+
+
+def test_port_1080_is_not_mistaken_for_standard_port_80():
+    from importlib import import_module  # noqa: F401
+    mod = _get_module()
+    import sys as _s
+    fn = _s.modules[type(mod).__module__]._is_suspicious_localhost_proxy
+    assert fn("127.0.0.1:1080") is True      # SOCKS-style port, unusual
+    assert fn("127.0.0.1:8080") is False
+    assert fn("http=127.0.0.1:8080;https=127.0.0.1:9999") is True
+    assert fn("proxy.corp.example:12345") is False  # not local
+    assert fn("10.127.0.1:12345") is False          # "127." inside another address

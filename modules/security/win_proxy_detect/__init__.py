@@ -1,3 +1,5 @@
+import ipaddress
+import re
 import subprocess
 
 from rescue.models import (
@@ -41,7 +43,7 @@ class Module(ModuleBase):
         netsh_proxy = self._get_netsh_proxy()
 
         # Flag CRITICAL if proxy points to localhost on unusual port (malware intercepting)
-        if ie_proxy_server:
+        if ie_proxy_enabled and ie_proxy_server:
             is_localhost_suspicious = _is_suspicious_localhost_proxy(ie_proxy_server)
             if is_localhost_suspicious:
                 findings.append(
@@ -49,15 +51,16 @@ class Module(ModuleBase):
                         title=f"Proxy points to your own computer ({ie_proxy_server})",
                         description=(
                             f"Your browser is set to send traffic to {ie_proxy_server}, "
-                            "which is your own computer. This is a common sign of malicious "
-                            "software trying to intercept your web traffic. Unless you "
-                            "are a developer testing specific software, this is not normal "
-                            "and should be fixed.\n\n"
-                            "What to do: Open Settings > Network & internet > Proxies. "
-                            "Turn off 'Use a proxy server'. If it turns back on, run "
-                            "a full antivirus scan."
+                            "which is your own computer, on an unusual port. Some malware "
+                            "does this to intercept your web traffic, but so do VPN, "
+                            "privacy, ad-blocking and developer tools you may have "
+                            "installed yourself.\n\n"
+                            "What to do: If you installed a tool like that, nothing is "
+                            "wrong. If you did not, open Settings > Network & internet > "
+                            "Proxies and turn off 'Use a proxy server'. If it turns back "
+                            "on, run a full antivirus scan."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         code="security.win_proxy_detect.localhost_suspicious",
                         data={"proxy_server": ie_proxy_server, "type": "localhost_suspicious"},
@@ -151,7 +154,7 @@ class Module(ModuleBase):
                     Action(
                         title=f"Remove suspicious proxy: {proxy_server}",
                         description=(
-                            "This proxy configuration appears to be malware/adware intercepting traffic. "
+                            "This local proxy may be a tool you installed, or malware/adware intercepting traffic. "
                             "To remove it:\n"
                             "1. Open Settings > Network & Internet > Proxy\n"
                             "2. Under 'Manual proxy setup', turn OFF 'Use a proxy server'\n"
@@ -210,6 +213,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -231,6 +236,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -252,6 +259,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -267,6 +276,8 @@ class Module(ModuleBase):
                 ["netsh", "winhttp", "show", "proxy"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
@@ -277,20 +288,16 @@ class Module(ModuleBase):
 
 
 def _extract_registry_value(output: str) -> str | None:
-    r"""Extract the value from registry query output.
+    r"""Extract the data of a REG_SZ / REG_EXPAND_SZ value from `reg query` output.
 
     Example output:
     HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
-        ProxyServer    REG_SZ    proxy.example.com:8080
+        ProxyServer    REG_SZ    http=proxy.example.com:8080;https=proxy.example.com:8080
     """
     for line in output.splitlines():
-        line = line.strip()
-        if not line or "ProxyServer" not in line and "AutoConfigURL" not in line:
-            continue
-        # The value is typically the last whitespace-separated field
-        parts = line.split()
-        if len(parts) >= 3:
-            return parts[-1].strip()
+        m = re.match(r"^\s*(?:ProxyServer|AutoConfigURL)\s+REG_(?:EXPAND_)?SZ\s+(.*?)\s*$", line)
+        if m and m.group(1):
+            return m.group(1)
     return None
 
 
@@ -317,36 +324,33 @@ def _parse_netsh_proxy_output(output: str) -> str | None:
     return None
 
 
+_COMMON_PROXY_PORTS = {80, 443, 3128, 8000, 8001, 8002, 8003, 8080, 8888, 9090}
+
+
 def _is_suspicious_localhost_proxy(proxy_server: str) -> bool:
-    """Check if proxy points to localhost on an unusual port (malware indicator).
+    """True if any proxy entry points at this computer on an unusual port.
 
-    Args:
-        proxy_server: Proxy server string (e.g., "127.0.0.1:8080")
-
-    Returns:
-        True if it looks like suspicious localhost proxy, False otherwise
+    ProxyServer is either "host:port" or "http=host:port;https=host:port".
+    Ports are compared exactly (the old substring test made 1080 count as 80).
     """
     if not proxy_server:
         return False
 
-    proxy_lower = proxy_server.lower()
-
-    # Check for localhost patterns
-    localhost_patterns = ["127.0.0.1", "localhost", "127."]
-
-    for pattern in localhost_patterns:
-        if pattern in proxy_lower:
-            # Check if it's on an unusual port (not standard proxy ports)
-            # Standard ports: 3128, 8080, 8888, 9090, 80, 443, 8000, 8001, 8002, 8003
-            standard_ports = ["80", "443", "3128", "8000", "8001", "8002", "8003", "8080", "8888", "9090"]
-
-            # Extract port if present
-            port_part = ""
-            if ":" in proxy_lower:
-                port_part = proxy_lower.split(":")[-1]
-
-            # If we have a port and it's not standard, flag as suspicious
-            if port_part and not any(port in port_part for port in standard_ports):
-                return True
-
+    for entry in proxy_server.split(";"):
+        entry = entry.strip()
+        if "=" in entry:
+            entry = entry.split("=", 1)[1]
+        entry = re.sub(r"^[a-zA-Z]+://", "", entry).rstrip("/")
+        host, _, port = entry.rpartition(":")
+        if not host:
+            host, port = entry, ""
+        host = host.strip("[]").lower()
+        is_local = host == "localhost"
+        if not is_local:
+            try:
+                is_local = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_local = False
+        if is_local and port.isdigit() and int(port) not in _COMMON_PROXY_PORTS:
+            return True
     return False
