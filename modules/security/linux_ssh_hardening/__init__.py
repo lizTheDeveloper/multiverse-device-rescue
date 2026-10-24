@@ -23,6 +23,7 @@ door. The module checks whether sshd is actually running before deciding how
 loudly to complain.
 """
 
+import glob
 from pathlib import Path
 
 from rescue.command import run
@@ -221,15 +222,67 @@ class Module(ModuleBase):
 
     def _effective_config(self) -> tuple[dict[str, str] | None, str]:
         """Return sshd's resolved settings, preferring `sshd -T` over the file."""
-        result = run(["sshd", "-T"], timeout=_TIMEOUT)
-        if result.error is None and result.returncode == 0 and result.stdout.strip():
-            return self._parse(result.stdout), "sshd -T"
+        for binary in ("sshd", "/usr/sbin/sshd"):
+            result = run([binary, "-T"], timeout=_TIMEOUT)
+            if result.error is None and result.returncode == 0 and result.stdout.strip():
+                return self._parse(result.stdout), "sshd -T"
 
         try:
-            text = Path(self.sshd_config_path).read_text(errors="replace")
+            lines = self._file_lines(Path(self.sshd_config_path), depth=0)
         except OSError:
             return None, ""
-        return self._parse(text), self.sshd_config_path
+        config = self._parse_file_lines(lines)
+        # OpenSSH defaults apply to anything the file does not set.
+        for key, default in (
+            ("passwordauthentication", "yes"),
+            ("permitrootlogin", "prohibit-password"),
+            ("permitemptypasswords", "no"),
+        ):
+            config.setdefault(key, default)
+        return config, self.sshd_config_path
+
+    def _file_lines(self, path: Path, depth: int) -> list[str]:
+        """The lines of a config file with ``Include`` directives expanded in place.
+
+        Debian and Ubuntu ship ``Include /etc/ssh/sshd_config.d/*.conf`` at the top of
+        the main file, and those drop-ins (cloud-init, hardening guides) change
+        the effective settings. A relative path is relative to the main file's folder.
+        The main file must be readable (OSError propagates); an unreadable include is
+        skipped.
+        """
+        text = path.read_text(errors="replace")
+        out: list[str] = []
+        for raw in text.splitlines():
+            parts = raw.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "include" and depth < 4:
+                for pattern in parts[1].split():
+                    pat = pattern if pattern.startswith("/") else str(Path(self.sshd_config_path).parent / pattern)
+                    for inc in sorted(glob.glob(pat)):
+                        try:
+                            out.extend(self._file_lines(Path(inc), depth + 1))
+                        except OSError:
+                            continue
+            else:
+                out.append(raw)
+        return out
+
+    @staticmethod
+    def _parse_file_lines(lines: list[str]) -> dict[str, str]:
+        """sshd's rules for a config file: the FIRST occurrence of a keyword wins, and a
+        ``Match`` line starts conditional blocks whose settings apply only to some
+        users/hosts, so reading stops there (they are not global settings)."""
+        config: dict[str, str] = {}
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if parts[0].lower() == "match":
+                break
+            if len(parts) != 2:
+                continue
+            config.setdefault(parts[0].lower(), parts[1].strip().lower())
+        return config
 
     @staticmethod
     def _parse(text: str) -> dict[str, str]:

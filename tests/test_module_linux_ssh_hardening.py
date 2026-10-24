@@ -149,3 +149,57 @@ def test_fix_is_guidance_only_and_warns_about_lockout():
     fix = mod.fix(check, Mode.CLI)
     assert fix.executed_mutations == []
     assert any("lock" in a.description.lower() for a in fix.actions)
+
+
+def _from_file(tmp_path, main, dropins=None, running=False):
+    mod = _get_module()
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text(main)
+    if dropins:
+        d = tmp_path / "sshd_config.d"
+        d.mkdir()
+        for name, text in dropins.items():
+            (d / name).write_text(text)
+    mod.sshd_config_path = str(cfg)
+    with _patched(mod, running=running):
+        return mod.check(_profile())
+
+
+DEBIAN_MAIN = "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\nUsePAM yes\n"
+
+
+def test_include_drop_in_that_turns_password_login_off_is_honoured(tmp_path):
+    """Regression: the file fallback ignored Include, so cloud-init's drop-in was missed."""
+    main = f"Include {tmp_path}/sshd_config.d/*.conf\nPort 22\n"
+    result = _from_file(tmp_path, main, {"50-cloud-init.conf": "PasswordAuthentication no\n"})
+    assert "security.linux_ssh_hardening.password_auth_enabled" not in _codes(result)
+
+
+def test_first_occurrence_wins_like_sshd(tmp_path):
+    main = "PermitRootLogin no\nPasswordAuthentication no\nPermitRootLogin yes\n"
+    result = _from_file(tmp_path, main)
+    assert "security.linux_ssh_hardening.root_login_permitted" not in _codes(result)
+
+
+def test_match_block_settings_are_not_global(tmp_path):
+    """Regression: 'Match User backup / PasswordAuthentication yes' was reported as global."""
+    main = "PasswordAuthentication no\nMatch User backup\n    PasswordAuthentication yes\n    PermitRootLogin yes\n"
+    result = _from_file(tmp_path, main)
+    codes = _codes(result)
+    assert "security.linux_ssh_hardening.password_auth_enabled" not in codes
+    # PermitRootLogin yes inside the Match block must not make root login "open"
+    assert not any(
+        f.code == "security.linux_ssh_hardening.root_login_permitted" and f.severity != Severity.INFO
+        for f in result.findings
+    )
+
+
+def test_defaults_apply_when_the_file_is_silent(tmp_path):
+    """OpenSSH's default PasswordAuthentication is yes; a silent file allows passwords."""
+    result = _from_file(tmp_path, "Port 22\n")
+    assert "security.linux_ssh_hardening.password_auth_enabled" in _codes(result)
+    # default PermitRootLogin is prohibit-password: not the open "yes"
+    assert not any(
+        f.code == "security.linux_ssh_hardening.root_login_permitted" and f.severity != Severity.INFO
+        for f in result.findings
+    )
