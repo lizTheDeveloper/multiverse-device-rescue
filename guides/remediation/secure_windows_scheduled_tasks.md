@@ -3,7 +3,6 @@ title: "Secure Windows scheduled tasks"
 estimated_time: "30 minutes"
 platforms: [windows]
 remediates:
-  - security.win_scheduled_tasks_security.enumeration_failed
   - security.win_scheduled_tasks_security.encoded_powershell
   - security.win_scheduled_tasks_security.temp_path_system
   - security.win_scheduled_tasks_security.non_microsoft_system
@@ -12,7 +11,6 @@ remediates:
   - security.win_scheduled_tasks_security.hidden_attributes
   - security.win_scheduled_tasks_security.inventory
 steps_for:
-  security.win_scheduled_tasks_security.enumeration_failed: [1]
   security.win_scheduled_tasks_security.encoded_powershell: [2]
   security.win_scheduled_tasks_security.temp_path_system: [3]
   security.win_scheduled_tasks_security.non_microsoft_system: [4]

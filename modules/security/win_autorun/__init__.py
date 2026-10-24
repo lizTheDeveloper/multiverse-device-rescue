@@ -26,7 +26,6 @@ class Module(ModuleBase):
     emits_codes = [
         "security.win_autorun.autorun_enabled",
         "security.win_autorun.autorun_disabled_full",
-        "security.win_autorun.autorun_partial",
         "security.win_autorun.autoplay_enabled",
         "security.win_autorun.autoplay_disabled",
         "security.win_autorun.couldnt_check",

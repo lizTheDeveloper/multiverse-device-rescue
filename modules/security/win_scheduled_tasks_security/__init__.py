@@ -27,7 +27,6 @@ class Module(ModuleBase):
     estimated_duration = "10s"
 
     emits_codes = [
-        "security.win_scheduled_tasks_security.enumeration_failed",  # retained: no longer emitted
         "security.win_scheduled_tasks_security.encoded_powershell",
         "security.win_scheduled_tasks_security.temp_path_system",
         "security.win_scheduled_tasks_security.non_microsoft_system",

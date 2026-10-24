@@ -5,12 +5,10 @@ platforms: [windows]
 remediates:
   - security.win_autorun.autorun_enabled
   - security.win_autorun.autorun_disabled_full
-  - security.win_autorun.autorun_partial
   - security.win_autorun.autoplay_enabled
   - security.win_autorun.autoplay_disabled
 steps_for:
   security.win_autorun.autorun_enabled: [1]
-  security.win_autorun.autorun_partial: [1]
   security.win_autorun.autoplay_enabled: [2]
 automatable_steps: []
 human_only_steps: [1, 2]
