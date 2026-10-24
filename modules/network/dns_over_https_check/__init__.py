@@ -46,6 +46,20 @@ class Module(ModuleBase):
         # Analyze DNS servers
         if dns_servers:
             encryption_info = self._analyze_dns_encryption(dns_servers)
+            # Only real encrypted-DNS setup counts: a DNS settings profile, a DoH/DoT
+            # setting, or a local encrypting resolver that the Mac actually points at.
+            loopback = any(sv in ("127.0.0.1", "::1") for sv in dns_servers)
+            if (
+                profile_status["has_profile"]
+                or doh_status["configured"]
+                or (local_resolver["running"] and loopback)
+            ):
+                encryption_info = dict(
+                    encryption_info,
+                    status="Encrypted DNS is set up",
+                    is_encrypted=True,
+                    source="Profile, resolver or system setting",
+                )
 
             # Add finding about DNS servers and encryption status
             findings.append(
@@ -76,15 +90,16 @@ class Module(ModuleBase):
                     Finding(
                         title="Your internet requests are not encrypted",
                         description=(
-                            "Your computer is sending web address lookups in plain text. "
-                            "This means your internet provider, or anyone else on your "
-                            "local network, can see which websites you visit.\n\n"
-                            "What to do: Open System Settings, go to Network, select your "
-                            "active connection, and look for a 'DNS' section. You can "
-                            "add a privacy-focused provider there, or search for 'DNS' "
-                            "in System Settings to find the option."
+                            "Your computer is sending web address lookups in plain text, "
+                            "which is how macOS works unless you set up encrypted DNS. "
+                            "Your internet provider, or anyone else on your local network, "
+                            "can see which websites you look up. This is a privacy "
+                            "limit, not a sign of a problem.\n\n"
+                            "What to do: Only if you want more privacy, install a DNS "
+                            "settings profile from a provider you trust (for example "
+                            "Cloudflare, Quad9 or NextDNS) or use a VPN."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="network.dns_over_https_check.unencrypted_dns",
                         data={
@@ -93,15 +108,16 @@ class Module(ModuleBase):
                         },
                     )
                 )
-            elif encryption_info["is_known_provider"]:
-                # Using known encrypted provider
+            if encryption_info["is_known_provider"]:
+                # Using a provider that offers encrypted DNS
                 findings.append(
                     Finding(
-                        title="Using encrypted DNS provider",
+                        title=f"Using {encryption_info['provider_name']} DNS servers",
                         description=(
-                            f"Detected use of {encryption_info['provider_name']} DNS. "
-                            "This provider supports encryption, but system-level DNS-over-HTTPS "
-                            "or DNS-over-TLS may not be configured."
+                            f"Your Mac asks {encryption_info['provider_name']} to look up "
+                            "websites. That provider offers encrypted DNS, but unless "
+                            "a DNS settings profile or app is set up for it, your Mac "
+                            "still sends these lookups unencrypted."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -132,7 +148,7 @@ class Module(ModuleBase):
                     title="Encrypted DNS profile installed",
                     description=(
                         "An encrypted DNS configuration profile is installed. "
-                        f"Profile details: {profile_status.get('profile_info', 'Unknown')}"
+                        f"Profile details: {profile_status.get('profile_info') or 'details not shown'}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -170,7 +186,7 @@ class Module(ModuleBase):
                     title="Encrypted DNS settings found",
                     description=(
                         "System has DNS-over-HTTPS or DNS-over-TLS configuration. "
-                        f"Details: {doh_status.get('details', 'Unknown')}"
+                        f"Details: {doh_status.get('details') or 'details not shown'}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -196,12 +212,15 @@ class Module(ModuleBase):
                         description=(
                             "We could not find any settings that encrypt the requests "
                             "your computer makes to find websites. It simply means your "
-                            "internet provider can see which sites you visit.\n\n"
+                            "internet provider can see which sites you visit. (Only "
+                            "profiles installed for your own account could be listed; "
+                            "ones installed for the whole Mac need administrator rights "
+                            "to see.)\n\n"
                             "What to do: Nothing urgent. If you want more privacy, you "
                             "can set up encrypted DNS in System Settings > Network, or "
                             "use a browser that supports it."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="network.dns_over_https_check.no_encryption_configured",
                         data={"check": "no_encryption_configured"},
@@ -328,7 +347,7 @@ class Module(ModuleBase):
                 "is_encrypted": False,
                 "is_known_provider": False,
                 "provider_name": None,
-                "source": "Unknown",
+                "source": "not found",
             }
 
         # Known encrypted DNS providers
@@ -356,15 +375,15 @@ class Module(ModuleBase):
 
         if provider_found:
             return {
-                "status": f"Known encrypted DNS provider: {provider_found}",
-                "is_encrypted": True,
+                "status": f"Standard (unencrypted) lookups to {provider_found}, which offers encrypted DNS",
+                "is_encrypted": False,
                 "is_known_provider": True,
                 "provider_name": provider_found,
                 "source": "System DNS configuration",
             }
         elif is_isp_dns:
             return {
-                "status": "ISP DNS (likely unencrypted)",
+                "status": "Router or local DNS (not encrypted)",
                 "is_encrypted": False,
                 "is_known_provider": False,
                 "provider_name": None,
@@ -372,7 +391,7 @@ class Module(ModuleBase):
             }
         else:
             return {
-                "status": "Unknown DNS provider",
+                "status": "Standard (unencrypted) lookups",
                 "is_encrypted": False,
                 "is_known_provider": False,
                 "provider_name": None,
@@ -394,11 +413,11 @@ class Module(ModuleBase):
 
             # Look for DNSSettings in profile output
             output_lower = result.stdout.lower()
-            if "dnssettings" in output_lower or "dns" in output_lower:
+            if "dnssettings" in output_lower:
                 # Try to extract more info
                 profile_info = None
                 for line in result.stdout.split("\n"):
-                    if "dns" in line.lower():
+                    if "dnssettings" in line.lower():
                         profile_info = line.strip()
                         break
 
@@ -461,7 +480,7 @@ class Module(ModuleBase):
 
             if result.returncode == 0:
                 output_lower = result.stdout.lower()
-                if "https" in output_lower or "tls" in output_lower:
+                if "dnssettings" in output_lower and ("https" in output_lower or "tls" in output_lower):
                     return {
                         "configured": True,
                         "details": "DoH/DoT profile detected",

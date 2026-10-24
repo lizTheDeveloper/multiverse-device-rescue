@@ -69,8 +69,11 @@ def test_dns_over_https_check_cloudflare_dns():
     assert any(f.data.get("check") == "dns_configuration" for f in result.findings)
     assert any(f.data.get("check") == "encrypted_dns_provider" for f in result.findings)
 
-    # Should NOT have unencrypted DNS warning
-    assert not any(f.data.get("check") == "unencrypted_dns" for f in result.findings)
+    # Plain UDP to a provider that merely offers encrypted DNS is still unencrypted
+    assert any(f.data.get("check") == "unencrypted_dns" for f in result.findings)
+    cfg = next(f for f in result.findings if f.data.get("check") == "dns_configuration")
+    assert cfg.data["is_encrypted"] is False
+    assert "Known encrypted" not in cfg.description
 
 
 def test_dns_over_https_check_google_dns():
@@ -103,7 +106,7 @@ def test_dns_over_https_check_google_dns():
     assert result.has_issues
     assert any(f.data.get("check") == "dns_configuration" for f in result.findings)
     config = next(f for f in result.findings if f.data.get("check") == "dns_configuration")
-    assert config.data.get("is_encrypted") is True
+    assert config.data.get("is_encrypted") is False  # plain lookups, even to a provider that offers encryption
     assert config.data.get("provider") == "Google"
 
 
@@ -138,7 +141,7 @@ def test_dns_over_https_check_isp_dns_unencrypted():
     # Should warn about unencrypted DNS
     assert any(f.data.get("check") == "unencrypted_dns" for f in result.findings)
     warning = next(f for f in result.findings if f.data.get("check") == "unencrypted_dns")
-    assert warning.severity == Severity.WARNING
+    assert warning.severity == Severity.INFO
 
 
 def test_dns_over_https_check_no_encryption_no_profile():
@@ -269,7 +272,7 @@ def test_dns_over_https_check_quad9_dns():
 
     assert result.has_issues
     config = next(f for f in result.findings if f.data.get("check") == "dns_configuration")
-    assert config.data.get("is_encrypted") is True
+    assert config.data.get("is_encrypted") is False  # plain lookups, even to a provider that offers encryption
 
 
 def test_dns_over_https_check_subprocess_error():
@@ -429,7 +432,7 @@ def test_dns_over_https_check_all_findings():
                 "  nameserver[0]: 1.1.1.1\n"
             )
         elif "profiles" in cmd_str:
-            result.stdout = "DNS Profile installed"
+            result.stdout = "DNSSettings profile installed"
         elif "ps" in cmd_str:
             result.stdout = (
                 "/usr/local/bin/stubby -g\n"
@@ -484,7 +487,7 @@ def test_every_finding_carries_its_check_code():
     # Known provider + profile + local resolver
     findings += _run_check(
         "resolver #1\n  nameserver[0]: 1.1.1.1\n",
-        profiles_stdout="DNS Profile https installed",
+        profiles_stdout="DNSSettings https installed",
         profiles_rc=0,
         ps_stdout="/usr/local/bin/stubby -g\n",
     ).findings
@@ -505,3 +508,17 @@ def test_both_unencrypted_findings_coded():
         "network.dns_over_https_check.no_encryption_configured",
         "network.dns_over_https_check.unencrypted_dns",
     ]
+
+
+def test_real_mac_plain_dns_to_quad9_is_not_called_encrypted():
+    # Real macOS: scutil --dns lists plain nameservers; `profiles list` prints this when none exist.
+    result = _run_check(
+        "resolver #1\n  nameserver[0] : 9.9.9.9\n  if_index : 14 (en0)\n",
+        profiles_stdout="There are no configuration profiles installed for user 'someone'\n",
+        profiles_rc=0,
+    )
+    cfg = next(f for f in result.findings if f.data["check"] == "dns_configuration")
+    assert cfg.data["is_encrypted"] is False
+    assert "Known encrypted" not in cfg.description
+    assert not any(f.data["check"] == "encrypted_dns_profile" for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
