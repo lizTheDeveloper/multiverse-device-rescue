@@ -134,7 +134,7 @@ def test_output_without_controller_is_not_clean():
 def test_timeout_is_not_clean():
     import subprocess
     mod = _get_module()
-    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("system_profiler", 60)):
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("system_profiler", 35)):
         result = mod.check(_make_profile())
     assert result.supported is False
 

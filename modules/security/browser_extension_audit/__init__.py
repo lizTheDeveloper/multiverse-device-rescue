@@ -563,7 +563,7 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                     stdin=subprocess.DEVNULL,
-                    timeout=30,
+                    timeout=15,
                 )
             except (OSError, subprocess.SubprocessError):
                 self._note("Safari extensions (the pluginkit tool didn't run)")

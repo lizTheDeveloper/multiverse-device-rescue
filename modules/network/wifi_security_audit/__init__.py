@@ -51,7 +51,7 @@ class Module(ModuleBase):
                     "security was not checked."
                 ),
             )
-        current_network, nearby = report
+        current_network, nearby, names_hidden = report
 
         if current_network:
             findings.extend(self._check_current_connection(current_network))
@@ -59,14 +59,23 @@ class Module(ModuleBase):
         # Saved/preferred networks (names only; macOS doesn't store their security
         # type where it can be read, so only those also visible nearby are judged)
         saved_networks = self._get_saved_networks()
+        judged_count = 0
         if saved_networks is None:
             findings.append(self._couldnt_check_finding(
                 "the list of Wi-Fi networks your Mac has saved"))
             saved_networks = []
         elif saved_networks:
-            findings.extend(self._check_saved_networks(saved_networks, nearby))
+            if names_hidden or not nearby:
+                findings.append(self._couldnt_check_finding(
+                    f"the security type of your {len(saved_networks)} saved Wi-Fi networks "
+                    "(macOS hides nearby network names from this check unless it has "
+                    "Location access)"))
+                judged_count = 0
+            else:
+                findings.extend(self._check_saved_networks(saved_networks, nearby))
+                judged_count = sum(1 for n in saved_networks if n['name'] in nearby)
 
-        summary = self._get_summary(current_network, saved_networks)
+        summary = self._get_summary(current_network, saved_networks, judged_count)
         if summary:
             findings.append(summary)
 
@@ -174,7 +183,7 @@ class Module(ModuleBase):
     def _get_wifi_report(self):
         """Read `system_profiler -json SPAirPortDataType` once.
 
-        Returns (current_network_or_None, nearby) or None if it couldn't be read.
+        Returns (current_network_or_None, nearby, names_hidden) or None if it couldn't be read.
         current_network = {"name", "security"} (name is None when macOS hides the
         SSID, which it does for programs without Location access);
         nearby = {ssid: security} for networks currently in range with a visible name.
@@ -185,7 +194,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                timeout=60,
+                timeout=35,
             )
             if result.returncode != 0:
                 return None
@@ -198,12 +207,15 @@ class Module(ModuleBase):
 
         current = None
         nearby = {}
+        hidden = False
         for iface in interfaces:
             if not isinstance(iface, dict) or "spairport_status_information" not in iface:
                 continue  # not a Wi-Fi radio (e.g. awdl0)
             for net in iface.get("spairport_airport_other_local_wireless_networks") or []:
                 name = net.get("_name")
-                if name and name != "<redacted>":
+                if not name or name == "<redacted>":
+                    hidden = True
+                else:
                     nearby[name] = _security_label(net.get("spairport_security_mode"))
             if iface.get("spairport_status_information") == "spairport_status_connected":
                 info = iface.get("spairport_current_network_information") or {}
@@ -212,7 +224,7 @@ class Module(ModuleBase):
                     "name": None if (not name or name == "<redacted>") else name,
                     "security": _security_label(info.get("spairport_security_mode")),
                 }
-        return current, nearby
+        return current, nearby, hidden
 
     def _get_saved_networks(self):
         """Names of saved Wi-Fi networks; None if the list couldn't be read."""
@@ -240,7 +252,7 @@ class Module(ModuleBase):
         security = (current_network.get("security") or "unknown").lower()
         # macOS hides the network's name from programs without Location access
         network_name = current_network.get("name") or "your current network"
-        quoted = f"{quoted}" if current_network.get("name") else network_name
+        quoted = f"'{network_name}'" if current_network.get("name") else network_name
 
         # Check for WEP
         if "wep" in security:
@@ -407,7 +419,8 @@ class Module(ModuleBase):
         return findings
 
     def _get_summary(
-        self, current_network: Optional[dict], saved_networks: list[dict]
+        self, current_network: Optional[dict], saved_networks: list[dict],
+        judged: int = 0,
     ) -> Optional[Finding]:
         """Generate informational summary of Wi-Fi security configuration."""
         if not current_network and not saved_networks:
@@ -423,7 +436,8 @@ class Module(ModuleBase):
 
         saved_count = len(saved_networks)
         summary_parts.append(
-            f"Saved networks: {saved_count} (security type is only checked for saved networks in range right now)"
+            f"Saved networks: {saved_count}; the security type of {judged} of them could be checked "
+            "(only saved networks in range with a visible name can be)"
         )
 
         description = "\n".join(summary_parts)

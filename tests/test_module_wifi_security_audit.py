@@ -103,7 +103,8 @@ def test_wpa2_is_info_not_a_warning():
 
 def test_wpa3_has_no_security_finding():
     _, result, _ = _check()
-    assert [f.data["check"] for f in result.findings] == ["wifi_summary"]
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+    assert "wpa3" not in " ".join(f.title.lower() for f in result.findings if f.severity != Severity.INFO)
 
 
 def test_open_network_connected_warns():
@@ -165,3 +166,23 @@ def test_fix_actions_are_guidance_only():
     mod, result, _ = _check(profiler_output=_profiler("spairport_security_mode_wep"))
     fix = mod.fix(result, Mode.MANUAL)
     assert fix.actions and all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
+
+
+def test_readable_ssid_open_and_wep_do_not_crash():
+    for mode, check in (("spairport_security_mode_none", "open_network_connected"),
+                        ("spairport_security_mode_wep", "wep_connected"),
+                        ("spairport_security_mode_wpa2_personal", "wpa2_only")):
+        _, result, _ = _check(profiler_output=_profiler(mode, current_name="HomeNet"))
+        f = next(f for f in result.findings if f.data.get("check") == check)
+        assert "'HomeNet'" in f.description or "'HomeNet'" in f.title
+
+
+def test_hidden_names_mean_saved_networks_not_checked_and_summary_says_so():
+    _, result, _ = _check(
+        profiler_output=_profiler("spairport_security_mode_wpa3_personal", nearby=[
+            ("<redacted>", "spairport_security_mode_none")]),
+        saved_output=_saved("A", "B"))
+    c = [f for f in result.findings if f.code.endswith("couldnt_check")]
+    assert c and "2 saved" in c[0].description
+    summary = next(f for f in result.findings if f.data.get("check") == "wifi_summary")
+    assert "0 of them" in summary.description

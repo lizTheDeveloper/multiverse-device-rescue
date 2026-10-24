@@ -294,7 +294,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                timeout=60,
+                timeout=35,
             )
             if result.returncode != 0:
                 return None

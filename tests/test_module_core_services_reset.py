@@ -89,7 +89,7 @@ def test_lsregister_nonzero_exit_is_not_clean():
 
 def test_lsregister_timeout_is_not_clean():
     import subprocess
-    _, result = _check(side_effect=subprocess.TimeoutExpired("lsregister", 90))
+    _, result = _check(side_effect=subprocess.TimeoutExpired("lsregister", 40))
     assert result.supported is False
 
 

@@ -103,7 +103,7 @@ class Module(ModuleBase):
                 text=True,
                 errors="replace",
                 stdin=subprocess.DEVNULL,
-                timeout=90,
+                timeout=40,
             )
 
             if result.returncode != 0:
