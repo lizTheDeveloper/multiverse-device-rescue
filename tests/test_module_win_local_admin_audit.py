@@ -327,7 +327,7 @@ def test_win_local_admin_audit_blank_password():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert any(
-        f.severity == Severity.CRITICAL and f.data.get("check") == "blank_password"
+        f.severity == Severity.WARNING and f.data.get("check") == "blank_password"
         for f in result.findings
     )
 
@@ -359,3 +359,13 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_local_admin_audit.") for c in declared)
+
+
+def test_password_required_no_is_not_reported_as_having_no_password():
+    """Regression: 'Password required: No' only means an empty password is allowed."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_blank_password()):
+        result = mod.check(_make_profile())
+    text = " ".join(f.title + " " + f.description for f in result.findings).lower()
+    assert "has no password" not in text and "have no password" not in text
+    assert "not required to have a password" in text
