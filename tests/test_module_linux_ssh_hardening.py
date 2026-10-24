@@ -203,3 +203,27 @@ def test_defaults_apply_when_the_file_is_silent(tmp_path):
         f.code == "security.linux_ssh_hardening.root_login_permitted" and f.severity != Severity.INFO
         for f in result.findings
     )
+
+
+def test_unreadable_include_drop_in_gives_no_verdict(tmp_path):
+    """Regression: cloud-init's 0600 drop-in decides PasswordAuthentication; skipping it
+    silently reported the default as fact."""
+    import os
+    main = f"Include {tmp_path}/sshd_config.d/*.conf\nPort 22\n"
+    mod = _get_module()
+    (tmp_path / "sshd_config").write_text(main)
+    d = tmp_path / "sshd_config.d"
+    d.mkdir()
+    f = d / "50-cloud-init.conf"
+    f.write_text("PasswordAuthentication no\n")
+    os.chmod(f, 0)
+    mod.sshd_config_path = str(tmp_path / "sshd_config")
+    try:
+        if os.access(f, os.R_OK):
+            return  # root: nothing to prove
+        with _patched(mod):
+            result = mod.check(_profile())
+    finally:
+        os.chmod(f, 0o600)
+    assert _codes(result) == ["security.linux_ssh_hardening.config_unreadable"]
+    assert str(f) in result.findings[0].description

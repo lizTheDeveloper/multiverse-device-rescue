@@ -108,6 +108,30 @@ class Module(ModuleBase):
                 ],
             )
 
+        unreadable = getattr(self, "_unreadable_includes", [])
+        if unreadable and source != "sshd -T":
+            # The unreadable drop-ins are read first and can decide the very settings
+            # this check reports, so no verdict is given.
+            return CheckResult(
+                module_name=self.name,
+                findings=[
+                    Finding(
+                        title="Some SSH settings files could not be read",
+                        description=(
+                            "These SSH settings files are readable only by root, so the "
+                            "server's real settings are unknown and were not checked: "
+                            + ", ".join(unreadable)
+                            + ". Re-run with sudo for a definite answer. That is not "
+                            "the same as the settings being safe."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="security.linux_ssh_hardening.config_unreadable",
+                        confidence=0.5,
+                        data={"check": "config_unreadable", "paths": list(unreadable)},
+                    )
+                ],
+            )
         running = self._sshd_running()
         confidence = 0.95 if source == "sshd -T" else 0.7
         findings: list[Finding] = []
@@ -222,6 +246,7 @@ class Module(ModuleBase):
 
     def _effective_config(self) -> tuple[dict[str, str] | None, str]:
         """Return sshd's resolved settings, preferring `sshd -T` over the file."""
+        self._unreadable_includes = []
         for binary in ("sshd", "/usr/sbin/sshd"):
             result = run([binary, "-T"], timeout=_TIMEOUT)
             if result.error is None and result.returncode == 0 and result.stdout.strip():
@@ -261,7 +286,7 @@ class Module(ModuleBase):
                         try:
                             out.extend(self._file_lines(Path(inc), depth + 1))
                         except OSError:
-                            continue
+                            self._unreadable_includes.append(inc)
             else:
                 out.append(raw)
         return out
