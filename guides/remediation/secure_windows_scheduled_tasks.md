@@ -5,6 +5,7 @@ platforms: [windows]
 remediates:
   - security.win_scheduled_tasks_security.encoded_powershell
   - security.win_scheduled_tasks_security.temp_path_system
+  - security.win_scheduled_tasks_security.temp_path_user
   - security.win_scheduled_tasks_security.non_microsoft_system
   - security.win_scheduled_tasks_security.frequent_schedule
   - security.win_scheduled_tasks_security.recent_boot_logon
@@ -13,6 +14,7 @@ remediates:
 steps_for:
   security.win_scheduled_tasks_security.encoded_powershell: [2]
   security.win_scheduled_tasks_security.temp_path_system: [3]
+  security.win_scheduled_tasks_security.temp_path_user: [3]
   security.win_scheduled_tasks_security.non_microsoft_system: [4]
   security.win_scheduled_tasks_security.frequent_schedule: [5]
   security.win_scheduled_tasks_security.recent_boot_logon: [6]
