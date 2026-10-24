@@ -6,10 +6,12 @@ remediates:
   - security.user_account_audit.guest_enabled
   - security.user_account_audit.auto_login
   - security.user_account_audit.admin_accounts
+  - security.user_account_audit.couldnt_check
 steps_for:
   security.user_account_audit.guest_enabled: [1]
   security.user_account_audit.auto_login: [2]
   security.user_account_audit.admin_accounts: [3]
+  security.user_account_audit.couldnt_check: [3]
 automatable_steps: []
 human_only_steps: [1, 2, 3]
 monitoring_risk: true

@@ -10,6 +10,7 @@ remediates:
   - security.screen_time_audit.app_limits_configured
   - security.screen_time_audit.communication_limits_configured
   - security.screen_time_audit.screen_time_disabled
+  - security.screen_time_audit.couldnt_check
   - security.screen_time_parental.screen_time_enabled
   - security.screen_time_parental.screen_time_no_passcode
   - security.screen_time_parental.content_privacy_restrictions
@@ -30,6 +31,7 @@ steps_for:
   security.screen_time_audit.app_limits_configured: [3]
   security.screen_time_audit.communication_limits_configured: [3]
   security.screen_time_audit.screen_time_disabled: [4]
+  security.screen_time_audit.couldnt_check: [4]
   security.screen_time_parental.screen_time_enabled: [1, 2, 3]
   security.screen_time_parental.screen_time_no_passcode: [1]
   security.screen_time_parental.content_privacy_restrictions: [2]

@@ -8,12 +8,16 @@ remediates:
   - security.kernel_extensions_audit.third_party_kexts
   - security.kext_audit.loaded_third_party_kext
   - security.kext_audit.kext_file
+  - security.kext_audit.system_extensions
+  - security.kext_audit.couldnt_check
 steps_for:
   security.kernel_extensions_audit.kext_retrieval_failed: [4]
   security.kernel_extensions_audit.problematic_kexts: [1]
   security.kernel_extensions_audit.third_party_kexts: [2]
   security.kext_audit.loaded_third_party_kext: [2]
   security.kext_audit.kext_file: [3]
+  security.kext_audit.system_extensions: [2]
+  security.kext_audit.couldnt_check: [4]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4]
 ---
