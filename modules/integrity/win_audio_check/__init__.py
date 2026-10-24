@@ -123,7 +123,7 @@ class Module(ModuleBase):
                     title="Windows Audio service status",
                     description=(
                         f"Windows Audio service status: {status}. "
-                        f"Startup type: {startup_type}"
+                        f"Startup type: {startup_type if startup_type != 'unknown' else 'not reported'}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -148,7 +148,7 @@ class Module(ModuleBase):
                             "open 'Services' (search for it in the Start menu), find "
                             "'Windows Audio', right-click it, and select 'Start'."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={
                             "check": "audio_service_not_running",
@@ -168,7 +168,7 @@ class Module(ModuleBase):
                     title="Audio Endpoint Builder service status",
                     description=(
                         f"Audio Endpoint Builder service status: {status}. "
-                        f"Startup type: {startup_type}"
+                        f"Startup type: {startup_type if startup_type != 'unknown' else 'not reported'}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -362,12 +362,24 @@ class Module(ModuleBase):
                 ["sc", "query", service_name],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None
 
-            return _parse_service_status(result.stdout)
+            # `sc query` has no START_TYPE line; `sc qc` does.
+            text = result.stdout
+            config = subprocess.run(
+                ["sc", "qc", service_name],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
+            )
+            if config.returncode == 0:
+                text += "\n" + config.stdout
+            return _parse_service_status(text)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
 

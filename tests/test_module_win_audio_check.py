@@ -165,7 +165,7 @@ def test_win_audio_check_audio_service_stopped():
     assert result.has_issues
     assert any(f.data.get("check") == "audio_service_not_running" for f in result.findings)
     service_error = [f for f in result.findings if f.data.get("check") == "audio_service_not_running"]
-    assert service_error[0].severity == Severity.CRITICAL
+    assert service_error[0].severity == Severity.WARNING  # audio is broken, nothing is at risk
 
 
 def test_win_audio_check_audio_service_running():
@@ -337,3 +337,22 @@ def test_win_audio_check_handles_subprocess_error():
         result = mod.check(_make_profile())
     # Should handle error gracefully
     assert isinstance(result.findings, list)
+
+
+def test_startup_type_comes_from_sc_qc_not_unknown():
+    """`sc query` never prints START_TYPE, so it always read 'unknown'; `sc qc` has it."""
+    mod = _get_module()
+    base = _make_run_result()
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["sc", "qc"]:
+            r = MagicMock(); r.returncode = 0; r.stderr = ""
+            r.stdout = "[SC] QueryServiceConfig SUCCESS\n        START_TYPE         : 2   AUTO_START\n"
+            return r
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    svc = [f for f in result.findings if f.data.get("check") == "audio_service_status"]
+    assert svc and svc[0].data["startup_type"] == "automatic"
+    assert "unknown" not in svc[0].description
