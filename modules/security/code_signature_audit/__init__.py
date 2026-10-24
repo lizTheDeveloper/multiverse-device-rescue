@@ -26,6 +26,7 @@ and whether it was hit. A result that silently examined 40 of 300 applications
 while implying a full audit would be worse than no result at all.
 """
 
+import time
 from pathlib import Path
 
 from rescue.models import (
@@ -92,6 +93,10 @@ class Module(ModuleBase):
     # Scan roots and cap, overridable so tests are deterministic and bounded.
     app_dirs: list[str] | None = None
     max_binaries: int = _MAX_BINARIES
+    # Wall-clock budget for the whole scan (seconds). The run is stopped cleanly when
+    # it is used up, and the inventory says what was not checked.
+    time_budget: float = 45.0
+    _out_of_time = False
 
     def check(self, profile: SystemProfile) -> CheckResult:
         if profile.platform not in (Platform.DARWIN, Platform.WIN32):
@@ -105,6 +110,7 @@ class Module(ModuleBase):
                 ),
             )
 
+        self._out_of_time = False
         if profile.platform == Platform.DARWIN:
             results, examined, total = self._audit_darwin()
         else:
@@ -115,6 +121,7 @@ class Module(ModuleBase):
         tampered = [r for r in results if r["status"] == "tampered"]
         unsigned = [r for r in results if r["status"] == "unsigned"]
         rejected = [r for r in results if r["status"] == "gatekeeper_rejected"]
+        incomplete = [r for r in results if r["status"] == "incomplete"]
 
         for entry in tampered:
             findings.append(
@@ -210,22 +217,37 @@ class Module(ModuleBase):
             )
 
         capped = total > examined
+        valid = len(results) - len(tampered) - len(unsigned) - len(rejected) - len(incomplete)
         findings.append(
             Finding(
                 title=f"Checked {examined} of {total} app signatures",
                 description=(
                     f"Examined: {examined}\nPresent in the scanned locations: {total}\n"
-                    f"Valid signatures: {len(results) - len(tampered) - len(unsigned) - len(rejected)}\n"
+                    f"Valid signatures: {valid}\n"
                     f"Broken signatures: {len(tampered)}\n"
                     f"Unsigned: {len(unsigned)}\n"
-                    f"Gatekeeper-rejected: {len(rejected)}\n\n"
+                    f"Gatekeeper-rejected: {len(rejected)}\n"
+                    + (f"Could not be checked (timed out): {len(incomplete)}\n" if incomplete else "")
+                    + "\n"
                     + (
-                        f"COVERAGE LIMIT: the scan stopped at {self.max_binaries} "
-                        "applications because signature verification is slow. This is "
-                        "not a full-disk audit, and applications beyond the cap were not "
-                        "checked at all.\n\n"
+                        (
+                            "COVERAGE LIMIT: the scan ran out of its time allowance after "
+                            f"{examined} applications because signature verification is slow. "
+                            "The other applications were not checked at all, and a clean result "
+                            "does not cover them.\n\n"
+                            if self._out_of_time
+                            else
+                            f"COVERAGE LIMIT: the scan stopped at {self.max_binaries} "
+                            "applications because signature verification is slow. This is "
+                            "not a full-disk audit, and applications beyond the cap were not "
+                            "checked at all.\n\n"
+                        )
                         if capped
-                        else "All applications in the scanned locations were checked.\n\n"
+                        else (
+                            "All applications in the scanned locations were checked.\n\n"
+                            if not incomplete
+                            else "Applications that timed out were not verified either way.\n\n"
+                        )
                     )
                     + "Only signature status was read. No application was opened, "
                     "modified, quarantined, or sent anywhere."
@@ -238,6 +260,8 @@ class Module(ModuleBase):
                     "examined": examined,
                     "total_present": total,
                     "coverage_capped": capped,
+                    "out_of_time": self._out_of_time,
+                    "incomplete": len(incomplete),
                     "cap": self.max_binaries,
                     "tampered": len(tampered),
                     "unsigned": len(unsigned),
@@ -375,10 +399,15 @@ class Module(ModuleBase):
         total = len(apps)
         results: list[dict] = []
 
+        deadline = time.monotonic() + self.time_budget
         for app in apps[: self.max_binaries]:
+            remaining = deadline - time.monotonic()
+            if remaining < 2:
+                self._out_of_time = True
+                break
             verify = run(
                 ["codesign", "--verify", "--deep", "--strict", str(app)],
-                timeout=_PER_COMMAND_TIMEOUT,
+                timeout=min(_PER_COMMAND_TIMEOUT, remaining),
             )
             entry = {
                 "path": str(app),
@@ -399,6 +428,7 @@ class Module(ModuleBase):
                     else:
                         entry["detail"] = "unsigned, in a per-user location"
                 elif verify.timed_out or verify.error:
+                    entry["status"] = "incomplete"
                     entry["detail"] = "signature check did not complete"
                 else:
                     entry["status"] = "tampered"
@@ -409,7 +439,7 @@ class Module(ModuleBase):
             else:
                 assess = run(
                     ["spctl", "--assess", "--type", "execute", str(app)],
-                    timeout=_PER_COMMAND_TIMEOUT,
+                    timeout=max(1.0, min(_PER_COMMAND_TIMEOUT, deadline - time.monotonic())),
                 )
                 if not assess.ok and not assess.timed_out and not assess.error:
                     entry["status"] = "gatekeeper_rejected"
