@@ -56,7 +56,7 @@ class Module(ModuleBase):
         )
 
         # Flag warning if "Best Appearance" on low RAM
-        if visual_fx_setting == 3 and has_low_ram:
+        if visual_fx_setting == 1 and has_low_ram:
             findings.append(
                 Finding(
                     title=(
@@ -72,7 +72,7 @@ class Module(ModuleBase):
                         "You can then check the boxes for specific effects you like (like "
                         "smooth scrolling) to keep them while improving speed."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "issue": "best_appearance_low_ram",
@@ -112,7 +112,7 @@ class Module(ModuleBase):
         for finding in findings.findings:
             issue_type = finding.data.get("issue")
 
-            if finding.severity == Severity.INFO:
+            if issue_type is None:
                 # Configuration report
                 setting = finding.data.get("setting")
                 transparency = finding.data.get("transparency")
@@ -170,10 +170,11 @@ class Module(ModuleBase):
         """Get visual effects setting via registry.
 
         Values:
-        - 0: Best Performance
-        - 1: Custom
-        - 2: (unused)
-        - 3: Best Appearance
+        Windows' Performance Options radio buttons:
+        - 0: Let Windows choose what's best for my computer (default)
+        - 1: Adjust for best appearance
+        - 2: Adjust for best performance
+        - 3: Custom
         """
         try:
             result = subprocess.run(
@@ -271,20 +272,23 @@ class Module(ModuleBase):
     def _describe_visual_fx_setting(self, setting: int) -> str:
         """Convert visual effects setting to human-readable description."""
         setting_name = self._setting_name(setting)
-        if setting == 0:
+        if setting == 2:
             return f"Visual effects set to '{setting_name}' - fastest performance, minimal animations."
-        elif setting == 3:
-            return f"Visual effects set to '{setting_name}' - full visual enhancements, may impact performance."
         elif setting == 1:
+            return f"Visual effects set to '{setting_name}' - full visual enhancements, may impact performance."
+        elif setting == 3:
             return f"Visual effects set to '{setting_name}' - custom configuration."
+        elif setting == 0:
+            return f"Visual effects set to '{setting_name}' - Windows picks the effects for this computer."
         else:
-            return f"Visual effects setting: {setting_name}"
+            return f"Visual effects setting could not be read."
 
     def _setting_name(self, setting: int) -> str:
         """Get human-readable name for visual effects setting."""
         names = {
-            0: "Best Performance",
-            1: "Custom",
-            3: "Best Appearance",
+            0: "Let Windows choose",
+            1: "Best Appearance",
+            2: "Best Performance",
+            3: "Custom",
         }
-        return names.get(setting, f"Unknown ({setting})")
+        return names.get(setting, "not reported")

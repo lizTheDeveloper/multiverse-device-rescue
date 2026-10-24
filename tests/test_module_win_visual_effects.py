@@ -44,10 +44,10 @@ def _fake_run_best_appearance_high_ram():
             cmd_str = cmd
 
         if "VisualEffects" in cmd_str and "VisualFXSetting" in cmd_str:
-            # Best Appearance = 0x3
+            # Best Appearance = 0x1
             return _make_subprocess_result(
                 "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\n"
-                "    VisualFXSetting    REG_DWORD    0x3\n"
+                "    VisualFXSetting    REG_DWORD    0x1\n"
             )
         elif "Personalize" in cmd_str and "EnableTransparency" in cmd_str:
             # Transparency enabled = 0x1
@@ -74,10 +74,10 @@ def _fake_run_best_appearance_low_ram():
             cmd_str = cmd
 
         if "VisualEffects" in cmd_str and "VisualFXSetting" in cmd_str:
-            # Best Appearance = 0x3
+            # Best Appearance = 0x1
             return _make_subprocess_result(
                 "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\n"
-                "    VisualFXSetting    REG_DWORD    0x3\n"
+                "    VisualFXSetting    REG_DWORD    0x1\n"
             )
         elif "Personalize" in cmd_str and "EnableTransparency" in cmd_str:
             # Transparency disabled = 0x0
@@ -104,10 +104,10 @@ def _fake_run_best_performance():
             cmd_str = cmd
 
         if "VisualEffects" in cmd_str and "VisualFXSetting" in cmd_str:
-            # Best Performance = 0x0
+            # Best Performance = 0x2
             return _make_subprocess_result(
                 "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\n"
-                "    VisualFXSetting    REG_DWORD    0x0\n"
+                "    VisualFXSetting    REG_DWORD    0x2\n"
             )
         elif "Personalize" in cmd_str and "EnableTransparency" in cmd_str:
             # Transparency disabled = 0x0
@@ -134,10 +134,10 @@ def _fake_run_transparency_low_ram():
             cmd_str = cmd
 
         if "VisualEffects" in cmd_str and "VisualFXSetting" in cmd_str:
-            # Custom = 0x1
+            # Custom = 0x3
             return _make_subprocess_result(
                 "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects\n"
-                "    VisualFXSetting    REG_DWORD    0x1\n"
+                "    VisualFXSetting    REG_DWORD    0x3\n"
             )
         elif "Personalize" in cmd_str and "EnableTransparency" in cmd_str:
             # Transparency enabled = 0x1
@@ -271,3 +271,11 @@ def test_win_visual_effects_check_data_structure():
     assert "transparency" in data
     assert "animations" in data
     assert "ram_gb" in data
+
+
+def test_visualfxsetting_meanings_are_the_real_ones():
+    """0 = Let Windows choose, 1 = Best appearance, 2 = Best performance, 3 = Custom."""
+    from modules.performance.win_visual_effects import Module
+    m = Module()
+    assert [m._setting_name(i) for i in range(4)] == [
+        "Let Windows choose", "Best Appearance", "Best Performance", "Custom"]
