@@ -111,6 +111,7 @@ class Module(ModuleBase):
         # Check which users are FileVault-enabled
         enabled_users = self._run_fdesetup_list()
         all_users = self._get_all_system_users()
+        enabled_set = set(enabled_users or [])
 
         if enabled_users and all_users:
             # Filter to real accounts (remove system accounts and root)
@@ -160,7 +161,13 @@ class Module(ModuleBase):
                     f"FileVault is enabled. "
                     f"Personal recovery key: {_key_word(has_personal_key)}. "
                     f"Institutional recovery key: {_key_word(has_institutional_key)}. "
-                    f"Enabled users: {', '.join(sorted(enabled_set)) if enabled_users else 'none detected'}."
+                    + (
+                        f"Users who can unlock the disk: {', '.join(sorted(enabled_set))}."
+                        if enabled_users
+                        else "Which users can unlock the disk could not be listed "
+                        "(macOS only shows that to an administrator, and this checkup "
+                        "does not ask for your password)."
+                    )
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -170,7 +177,7 @@ class Module(ModuleBase):
                     "fv_enabled": True,
                     "personal_recovery_key": has_personal_key,
                     "institutional_recovery_key": has_institutional_key,
-                    "enabled_users": sorted(enabled_set) if enabled_users else [],
+                    "enabled_users": sorted(enabled_set) if enabled_users else None,
                 },
             )
         )
