@@ -24,6 +24,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_network_diag.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -117,11 +119,18 @@ class Module(ModuleBase):
     def _check_dns_resolution(self) -> Optional[Finding]:
         """Check if DNS resolution works for a known domain."""
         try:
+            # nslookup exits 0 even when the lookup fails, so it cannot be used to
+            # tell success from failure. Ask Windows' resolver directly instead.
             result = subprocess.run(
-                ["nslookup", "google.com"],
+                [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    "try { [void][System.Net.Dns]::GetHostAddresses('www.microsoft.com'); exit 0 } "
+                    "catch { exit 1 }",
+                ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return None  # DNS works
@@ -129,7 +138,7 @@ class Module(ModuleBase):
                 return Finding(
                     title="Your computer can't look up website addresses",
                     description=(
-                        "We tried to translate a website name (google.com) into a computer "
+                        "We tried to translate a website name (www.microsoft.com) into a computer "
                         "address, but it failed. This usually means your internet connection "
                         "is having trouble. It prevents "
                         "you from opening websites by name.\n\n"
@@ -151,9 +160,10 @@ class Module(ModuleBase):
                     "What to do: Nothing specific right now. If you are having internet "
                     "issues, try restarting your router."
                 ),
-                severity=Severity.WARNING,
+                severity=Severity.INFO,
                 category=self.category,
-                data={"check_type": "dns_resolution"},
+                code="integrity.win_network_diag.couldnt_check",
+                data={"check_type": "dns_resolution_unchecked"},
             )
 
     def _check_ip_configuration(self) -> list[Finding]:
@@ -164,12 +174,17 @@ class Module(ModuleBase):
                 ["ipconfig", "/all"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
-                return findings
+                return [self._ip_unchecked()]
 
             output = result.stdout
+            # The labels are English. On another language they never match, which
+            # would wrongly read as "no address / no DNS".
+            if "Windows IP Configuration" not in output:
+                return [self._ip_unchecked()]
             # Parse IP configuration from ipconfig output
             has_ipv4 = False
             has_dns_servers = False
@@ -233,9 +248,23 @@ class Module(ModuleBase):
                 )
 
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            return [self._ip_unchecked()]
 
         return findings
+
+    def _ip_unchecked(self) -> Finding:
+        return Finding(
+            title="We couldn't check your network address settings",
+            description=(
+                "The network address settings could not be read (or are shown in a "
+                "language this check does not read), so they were not checked. That "
+                "is not the same as them being fine."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="integrity.win_network_diag.couldnt_check",
+            data={"check_type": "ip_configuration_unchecked"},
+        )
 
     def _check_network_connectivity(self) -> Optional[Finding]:
         """Check network connectivity via ping to 8.8.8.8."""
@@ -244,9 +273,11 @@ class Module(ModuleBase):
                 ["ping", "-n", "1", "8.8.8.8"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
+            # ping can exit 0 on "Destination host unreachable"; a real reply has TTL=
+            if result.returncode == 0 and "TTL=" in result.stdout.upper():
                 return None  # Network is reachable
             else:
                 return Finding(
@@ -272,9 +303,10 @@ class Module(ModuleBase):
                     "What to do: Nothing specific right now. If you are having internet "
                     "issues, try restarting your router."
                 ),
-                severity=Severity.WARNING,
+                severity=Severity.INFO,
                 category=self.category,
-                data={"check_type": "network_connectivity"},
+                code="integrity.win_network_diag.couldnt_check",
+                data={"check_type": "network_connectivity_unchecked"},
             )
 
     def _check_proxy_settings(self) -> list[Finding]:
@@ -285,7 +317,8 @@ class Module(ModuleBase):
                 ["netsh", "winhttp", "show", "proxy"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 output = result.stdout

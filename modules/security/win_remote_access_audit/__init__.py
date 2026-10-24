@@ -240,7 +240,8 @@ class Module(ModuleBase):
                     title="No remote access tools found",
                     description=(
                         "No common remote access tools (TeamViewer, AnyDesk, VNC, LogMeIn, "
-                        "Chrome Remote Desktop) were found on this system."
+                        "Chrome Remote Desktop) were found on this system. Other tools, such as "
+                        "ScreenConnect, RustDesk or Quick Assist, are not looked for."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -372,6 +373,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\WOW6432Node\\TeamViewer"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -384,6 +387,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "teamviewer" in result.stdout.lower():
                 return True
@@ -400,6 +405,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\AnyDesk"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -412,6 +419,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "anydesk" in result.stdout.lower():
                 return True
@@ -430,6 +439,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             output_lower = result.stdout.lower()
             for vnc_name in vnc_names:
@@ -448,6 +459,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\LogMeIn"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -460,6 +473,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SOFTWARE\\WOW6432Node\\LogMeIn"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return True
@@ -472,6 +487,8 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if "logmein" in result.stdout.lower():
                 return True
@@ -487,9 +504,16 @@ class Module(ModuleBase):
                 ["tasklist"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if "remoting_locating_chromoting" in result.stdout.lower() or \
-               "chrome_remote_desktop" in result.stdout.lower():
+            # Real Chrome Remote Desktop host processes: remoting_host.exe,
+            # remote_assistance_host.exe, remoting_desktop.exe
+            out = result.stdout.lower()
+            if any(name in out for name in (
+                "remoting_host", "remote_assistance_host", "remoting_desktop",
+                "chrome_remote_desktop",
+            )):
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
@@ -503,6 +527,8 @@ class Module(ModuleBase):
                 ["reg", "query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server", "/v", "fDenyTSConnections"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 # Parse the output to get the value

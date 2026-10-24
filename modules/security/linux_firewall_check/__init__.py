@@ -149,8 +149,25 @@ class Module(ModuleBase):
 
         return CheckResult(module_name=self.name, findings=findings)
 
+    @staticmethod
+    def _tool(name: str, *args: str):
+        """Run a firewall tool, also looking in the sbin folders.
+
+        ufw, nft, iptables and firewall-cmd live in /usr/sbin or /sbin, which are
+        not on a normal user's PATH on Debian/Ubuntu. Treating "not on PATH" as
+        "not installed" wrongly told people they had no firewall.
+        """
+        result = run([name, *args], timeout=_TIMEOUT)
+        if result.error is None:
+            return result
+        for folder in ("/usr/sbin", "/sbin", "/usr/bin"):
+            attempt = run([f"{folder}/{name}", *args], timeout=_TIMEOUT)
+            if attempt.error is None:
+                return attempt
+        return result
+
     def _ufw(self) -> dict:
-        result = run(["ufw", "status", "verbose"], timeout=_TIMEOUT)
+        result = self._tool("ufw", "status", "verbose")
         if result.error is not None:
             return {"tool": "ufw", "installed": False, "active": None}
         text = result.stdout.lower()
@@ -166,17 +183,24 @@ class Module(ModuleBase):
         }
 
     def _firewalld(self) -> dict:
-        result = run(["firewall-cmd", "--state"], timeout=_TIMEOUT)
+        result = self._tool("firewall-cmd", "--state")
         if result.error is not None:
             return {"tool": "firewalld", "installed": False, "active": None}
-        return {
-            "tool": "firewalld",
-            "installed": True,
-            "active": "running" in result.stdout.lower(),
-        }
+        # `firewall-cmd --state` prints "running" on stdout (exit 0). When the daemon is
+        # stopped it exits 252 and the message "not running" goes to STDERR. Anything
+        # else (permission denied, no D-Bus) is "could not tell".
+        out = result.stdout.strip().lower()
+        err = result.stderr.strip().lower()
+        if result.returncode == 0 and out == "running":
+            active = True
+        elif result.returncode == 252 or "not running" in out or "not running" in err:
+            active = False
+        else:
+            active = None
+        return {"tool": "firewalld", "installed": True, "active": active}
 
     def _nftables(self) -> dict:
-        result = run(["nft", "list", "ruleset"], timeout=_TIMEOUT)
+        result = self._tool("nft", "list", "ruleset")
         if result.error is not None:
             return {"tool": "nftables", "installed": False, "active": None}
         if result.returncode != 0:
@@ -192,7 +216,7 @@ class Module(ModuleBase):
         }
 
     def _iptables(self) -> dict:
-        result = run(["iptables", "-S", "INPUT"], timeout=_TIMEOUT)
+        result = self._tool("iptables", "-S", "INPUT")
         if result.error is not None:
             return {"tool": "iptables", "installed": False, "active": None}
         if result.returncode != 0:

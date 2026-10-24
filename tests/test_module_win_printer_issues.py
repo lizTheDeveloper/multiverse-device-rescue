@@ -330,3 +330,29 @@ Count
         fix_result = module.fix(empty_result, Mode.MANUAL)
         assert hasattr(fix_result, "module_name")
         assert hasattr(fix_result, "actions")
+
+
+def test_print_job_query_names_the_printer_and_failure_is_not_empty():
+    """Regression: bare Get-PrintJob fails (it needs -PrinterName), which read as 'no jobs'."""
+    from unittest.mock import MagicMock, patch
+    from modules.integrity.win_printer_issues import Module
+    from rescue.models import Platform, Severity, SystemProfile
+
+    mod = Module()
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        r = MagicMock()
+        r.returncode = 1 if "Get-PrintJob" in " ".join(cmd) else 0
+        r.stdout = ""
+        return r
+
+    prof = SystemProfile(platform=Platform.WIN32, os_name="Windows", os_version="11",
+                         architecture="x86_64", cpu_model="x", cpu_cores=2, ram_bytes=8 * 1024**3)
+    finding = None
+    with patch("subprocess.run", side_effect=run):
+        finding = mod._check_stuck_print_jobs()
+    assert "-PrinterName" in seen[0]
+    assert finding.code == "integrity.win_printer_issues.couldnt_check"
+    assert finding.severity == Severity.INFO

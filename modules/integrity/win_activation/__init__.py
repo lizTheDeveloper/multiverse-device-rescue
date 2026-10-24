@@ -25,6 +25,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "5s"
 
+    emits_codes = ["integrity.win_activation.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -36,15 +38,15 @@ class Module(ModuleBase):
                 Finding(
                     title="We could not check your Windows activation status",
                     description=(
-                        "The check could not read your Windows license information. This "
-                        "usually happens because the app needs higher permissions to see "
-                        "that data. \n\n"
-                        "What to do: Close the app and open it again by right-clicking "
-                        "the icon and selecting 'Run as administrator'. Then run the checkup "
-                        "again."
+                        "The check could not read your Windows license information, so "
+                        "activation was not checked. That is not the same as Windows "
+                        "being activated.\n\n"
+                        "What to do: Look in Settings > System > Activation to see the "
+                        "status yourself."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_activation.couldnt_check",
                     data={"check": "unable_to_check"},
                 )
             )
@@ -74,7 +76,7 @@ class Module(ModuleBase):
                     },
                 )
             )
-        elif license_status in (2, 3, 4):
+        elif license_status in (2, 3, 4, 6):
             # In grace period (OOBGrace, OOTGrace, NonGenuineGrace)
             findings.append(
                 Finding(
@@ -103,13 +105,13 @@ class Module(ModuleBase):
                 Finding(
                     title=f"{product_name} is not activated",
                     description=(
-                        f"Your copy of {product_name} is not activated. This means you "
-                        "do not have a valid license for this version of Windows. However, "
-                        "some features may be limited until you activate it.\n\n"
+                        f"Your copy of {product_name} is not activated. Some features, such as "
+                        "personalization, are limited until you activate it. It does not "
+                        "make the computer less safe by itself.\n\n"
                         "What to do: Go to Settings > System > Activation to enter "
                         "your product key or purchase a license."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "not_activated",
@@ -203,7 +205,7 @@ class Module(ModuleBase):
                     Action(
                         title=f"Activate {product_name} immediately",
                         description=(
-                            "Windows is not activated. This is critical. "
+                            "Windows is not activated. "
                             "Go to Settings > System > Activation and activate using a valid product key or your Microsoft account. "
                             "Contact your system administrator or Microsoft support if you need assistance."
                         ),
@@ -257,27 +259,32 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_activation_info(self) -> Optional[dict]:
-        """Get Windows activation information from WMI."""
+        """Windows activation information from WMI (the Windows product only).
+
+        ``SoftwareLicensingProduct`` also lists Office and other Microsoft products,
+        so the query is limited to the Windows application ID. No administrator
+        rights are needed.
+        """
+        ps_cmd = (
+            "Get-CimInstance SoftwareLicensingProduct "
+            "-Filter \"ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' "
+            "AND PartialProductKey IS NOT NULL\" | "
+            "Select-Object Name, LicenseStatus | "
+            "ConvertTo-Json"
+        )
         try:
-            # PowerShell command to get activation info
-            ps_cmd = (
-                "Get-CimInstance SoftwareLicensingProduct | "
-                "Where-Object {$_.PartialProductKey} | "
-                "Select-Object Name, LicenseStatus | "
-                "ConvertTo-Json"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_activation_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        return _parse_activation_info(result.stdout)
 
 
 def _parse_activation_info(json_output: str) -> Optional[dict]:
@@ -288,18 +295,18 @@ def _parse_activation_info(json_output: str) -> Optional[dict]:
     try:
         data = json.loads(json_output)
         # Handle both single object and array
-        if isinstance(data, list):
-            if not data:
-                return None
-            data = data[0]
+        if isinstance(data, dict):
+            data = [data]
+        rows = [r for r in data if isinstance(r, dict) and r.get("LicenseStatus") is not None]
+        if not rows:
+            return None
+        # If Windows has several keys, the licensed one is the one in effect.
+        data = next((r for r in rows if r.get("LicenseStatus") == 1), rows[0])
 
-        # Extract activation info
-        info = {
-            "product_name": data.get("Name", "Windows"),
+        return {
+            "product_name": data.get("Name") or "Windows",
             "license_status": data.get("LicenseStatus"),
         }
-
-        return info if info.get("license_status") is not None else None
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         return None
 
@@ -313,5 +320,6 @@ def _get_license_status_text(status_code: int) -> str:
         3: "Out of Tolerance Grace Period",
         4: "Non-Genuine Grace Period",
         5: "Notification",
+        6: "Extended Grace Period",
     }
-    return status_map.get(status_code, f"Unknown ({status_code})")
+    return status_map.get(status_code, f"status code {status_code}")

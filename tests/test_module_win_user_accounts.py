@@ -394,3 +394,91 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_user_accounts.") for c in declared)
+
+
+WINLOGON = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\n"
+
+
+def _run_with(**overrides):
+    """Healthy fake with some commands replaced: key is a substring of the command."""
+    base = _fake_run_healthy()
+
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        for key, result in overrides.items():
+            if key in cmd_str:
+                return result
+        return base(cmd, **kwargs)
+
+    return fake_run
+
+
+def _check_with(**overrides):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(**overrides)):
+        return mod.check(_make_profile())
+
+
+def test_auto_login_reg_sz_one_is_detected_with_spaced_username():
+    """AutoAdminLogon is a REG_SZ string "1" (`reg query` prints `REG_SZ    1`), not 0x1."""
+    result = _check_with(**{
+        "AutoAdminLogon": _make_subprocess_result(WINLOGON + "    AutoAdminLogon    REG_SZ    1\n"),
+        "DefaultUserName": _make_subprocess_result(WINLOGON + "    DefaultUserName    REG_SZ    Mary Smith\n"),
+    })
+    f = [x for x in result.findings if x.data.get("check") == "auto_login"]
+    assert f and "Mary Smith" in f[0].title
+
+
+def test_auto_login_value_absent_is_not_a_finding_or_a_gap():
+    result = _check_with(**{
+        "AutoAdminLogon": _make_subprocess_result(
+            "", "ERROR: The system was unable to find the specified registry key or value.\n", 1),
+    })
+    assert not any(f.data.get("check") == "auto_login" for f in result.findings)
+    assert not any(f.code and f.code.endswith("couldnt_check") for f in result.findings)
+
+
+def test_admin_members_are_read_after_the_dashed_line():
+    """Regression: the 'Comment' line was taken as a member and the list ended there."""
+    result = _check_with(**{
+        "net localgroup": _make_subprocess_result(
+            "Alias name     Administrators\n"
+            "Comment        Administrators have complete and unrestricted access to the computer/domain\n"
+            "\n"
+            "Members\n"
+            "\n"
+            "-------------------------------------------------------------------------------\n"
+            "Administrator\nmary\nThe command completed successfully.\n"),
+    })
+    f = [x for x in result.findings if x.data.get("check") == "admin_accounts"]
+    assert f and f[0].data["users"] == ["Administrator", "mary"]
+
+
+def test_guest_active_is_read_from_the_account_active_line_only():
+    """'Yes' elsewhere in the output (e.g. Password required) must not read as enabled."""
+    result = _check_with(**{
+        "net user Guest": _make_subprocess_result(
+            "User name                    Guest\nAccount active               No\n"
+            "Password required            Yes\nUser may change password     Yes\n"),
+    })
+    assert not any(f.data.get("check") == "guest_enabled" for f in result.findings)
+
+
+def test_unreadable_checks_are_reported_not_clean():
+    result = _check_with(**{
+        "net user Guest": _make_subprocess_result("", "", 2),
+        "net localgroup": _make_subprocess_result("", "", 2),
+        "net accounts": _make_subprocess_result("Der Befehl wurde erfolgreich ausgeführt.\n"),
+    })
+    cc = [f for f in result.findings if f.code == "security.win_user_accounts.couldnt_check"]
+    assert cc
+    for what in ("Guest account", "administrator rights", "minimum password length"):
+        assert what in cc[0].description
+
+
+def test_no_minimum_password_length_is_information_not_a_warning():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_weak_password_policy()):
+        result = mod.check(_make_profile())
+    f = [x for x in result.findings if x.data.get("check") == "password_policy"]
+    assert f and f[0].severity == Severity.INFO

@@ -1,3 +1,4 @@
+import json
 import subprocess
 from typing import Optional
 
@@ -24,6 +25,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_activation_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -34,34 +37,33 @@ class Module(ModuleBase):
                 Finding(
                     title="We couldn't check whether Windows is activated",
                     description=(
-                        "The activation check didn't run, usually because the app wasn't "
-                        "running as an administrator. That isn't the same as everything "
+                        "The check could not read Windows' license information, so "
+                        "activation was not checked. That isn't the same as everything "
                         "being fine.\n\n"
                         "What to do: Look in Settings > System > Activation to see the "
                         "status yourself."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_activation_check.couldnt_check",
                     data={"check": "activation_check_failed"},
                 )
             )
             return CheckResult(module_name=self.name, findings=findings)
 
-        # Check activation status
         is_activated = activation_info.get("is_activated", False)
         in_grace_period = activation_info.get("in_grace_period", False)
-        license_type = activation_info.get("license_type", "Unknown")
-        license_status = activation_info.get("license_status", "Unknown")
-        is_digital = activation_info.get("is_digital", False)
+        license_type = activation_info.get("license_type") or "not reported"
+        license_status = activation_info.get("license_status") or "not reported"
 
-        # Warning: In grace period (check this first since it takes precedence)
+        # Grace period (Windows works, activation is due)
         if in_grace_period:
             findings.append(
                 Finding(
                     title="Windows is in its activation grace period",
                     description=(
                         "Windows works fully for now, but it needs to be activated before "
-                        f"the grace period ends. License type: {license_type}.\n\n"
+                        f"the grace period ends. Windows reports: {license_status}.\n\n"
                         "What to do: Open Settings > System > Activation and enter your "
                         "product key or sign in with the Microsoft account the license "
                         "belongs to."
@@ -74,7 +76,6 @@ class Module(ModuleBase):
                     },
                 )
             )
-        # Critical: Not activated
         elif not is_activated:
             findings.append(
                 Finding(
@@ -88,7 +89,7 @@ class Module(ModuleBase):
                         "product key or sign in with the Microsoft account the license "
                         "belongs to."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "not_activated",
@@ -98,22 +99,12 @@ class Module(ModuleBase):
                 )
             )
         else:
-            # Info: Activated
-            license_info = (
-                f"License type: {license_type}. "
-                f"License status: {license_status}. "
-            )
-            if is_digital:
-                license_info += "Digital license."
-            else:
-                license_info += "Product key based."
-
             findings.append(
                 Finding(
                     title="Windows is activated",
                     description=(
-                        f"Windows activation is valid. {license_info} "
-                        "Your system is properly licensed and activated."
+                        f"Windows reports its license as {license_status}. "
+                        f"License type: {license_type}."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -121,7 +112,6 @@ class Module(ModuleBase):
                         "check": "activated",
                         "license_type": license_type,
                         "license_status": license_status,
-                        "is_digital": is_digital,
                     },
                 )
             )
@@ -179,10 +169,8 @@ class Module(ModuleBase):
                     Action(
                         title="Unable to check Windows activation status",
                         description=(
-                            "The slmgr.vbs command failed. "
-                            "Ensure you have Administrator privileges and try running the diagnostic again. "
-                            "To manually check activation status, run the following in Command Prompt (as Administrator): "
-                            "cscript C:\\Windows\\System32\\slmgr.vbs /xpr"
+                            "Windows' license information could not be read. "
+                            "Check Settings > System > Activation yourself."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -206,91 +194,73 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_activation_status(self) -> Optional[dict]:
-        """Get Windows activation status via slmgr.vbs commands."""
+        """Windows activation from WMI ``SoftwareLicensingProduct``.
+
+        ``LicenseStatus`` is a number, so this works on every Windows language
+        and for volume (KMS) licensing, which ``slmgr``'s English text did not:
+        0 unlicensed, 1 licensed, 2 out-of-box grace, 3 out-of-tolerance grace,
+        4 non-genuine grace, 5 notification, 6 extended grace.
+        """
+        ps_cmd = (
+            "Get-CimInstance SoftwareLicensingProduct "
+            "-Filter \"ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' "
+            "AND PartialProductKey IS NOT NULL\" | "
+            "Select-Object Name, Description, LicenseStatus | ConvertTo-Json"
+        )
         try:
-            # Get expiration status
-            xpr_output = self._run_slmgr_command("/xpr")
-            if not xpr_output:
-                return None
-
-            # Get detailed license info
-            dli_output = self._run_slmgr_command("/dli")
-            if not dli_output:
-                return None
-
-            return _parse_activation_info(xpr_output, dli_output)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
-
-    def _run_slmgr_command(self, flag: str) -> Optional[str]:
-        """Run a slmgr.vbs command and return output."""
-        try:
-            cmd = ["cscript", "//Nologo", "C:\\Windows\\System32\\slmgr.vbs", flag]
             result = subprocess.run(
-                cmd,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-            return result.stdout
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        return _parse_activation_info(result.stdout)
 
 
-def _parse_activation_info(xpr_output: str, dli_output: str) -> dict:
-    """Parse slmgr.vbs output to determine activation status."""
-    info = {
-        "is_activated": False,
-        "in_grace_period": False,
-        "license_type": "Unknown",
-        "license_status": "Unknown",
-        "is_digital": False,
+_STATUS_TEXT = {
+    0: "unlicensed",
+    1: "licensed",
+    2: "in the out-of-box grace period",
+    3: "in the out-of-tolerance grace period",
+    4: "in the non-genuine grace period",
+    5: "in notification mode",
+    6: "in an extended grace period",
+}
+
+
+def _license_channel(description: str) -> str:
+    """OEM / Volume / Retail from the product description, e.g. '... OEM_DM channel'."""
+    d = (description or "").upper()
+    for key, label in (("OEM", "OEM"), ("VOLUME", "Volume"), ("RETAIL", "Retail")):
+        if key in d:
+            return label
+    return ""
+
+
+def _parse_activation_info(json_output: str) -> Optional[dict]:
+    """Parse the JSON from ``Get-CimInstance SoftwareLicensingProduct``; None if unusable."""
+    if not (json_output or "").strip():
+        return None
+    try:
+        data = json.loads(json_output)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict):
+        data = [data]
+    rows = [r for r in data if isinstance(r, dict) and isinstance(r.get("LicenseStatus"), int)]
+    if not rows:
+        return None
+    # With several Windows keys, the licensed one is in effect.
+    row = next((r for r in rows if r["LicenseStatus"] == 1), rows[0])
+    status = row["LicenseStatus"]
+    return {
+        "is_activated": status == 1,
+        "in_grace_period": status in (2, 3, 4, 6),
+        "license_status": _STATUS_TEXT.get(status, f"status code {status}"),
+        "license_type": _license_channel(row.get("Description") or ""),
     }
-
-    xpr_lower = xpr_output.lower()
-
-    # Determine activation status from /xpr output (this is the source of truth)
-    if "permanently activated" in xpr_lower:
-        info["is_activated"] = True
-        info["in_grace_period"] = False
-    elif "initial grace period" in xpr_lower:
-        info["is_activated"] = False
-        info["in_grace_period"] = True
-    elif "notification" in xpr_lower or "notice" in xpr_lower:
-        info["is_activated"] = False
-        info["in_grace_period"] = False
-    else:
-        # Default: assume not activated if we can't determine
-        info["is_activated"] = False
-        info["in_grace_period"] = False
-
-    # Parse license details from /dli output
-    for line in dli_output.split("\n"):
-        line_lower = line.lower()
-        if "license status" in line_lower:
-            # Extract status (e.g., "License Status: Initial grace period")
-            if ":" in line:
-                status_part = line.split(":", 1)[1].strip()
-                info["license_status"] = status_part
-
-        elif "license edition" in line_lower or "edition" in line_lower:
-            # Extract edition (OEM, Retail, Volume)
-            if ":" in line:
-                edition_part = line.split(":", 1)[1].strip()
-                if "oem" in edition_part.lower():
-                    info["license_type"] = "OEM"
-                elif "volume" in edition_part.lower():
-                    info["license_type"] = "Volume"
-                elif "retail" in edition_part.lower():
-                    info["license_type"] = "Retail"
-                else:
-                    info["license_type"] = edition_part
-
-        elif "digital license" in line_lower:
-            info["is_digital"] = True
-        elif "product key" in line_lower:
-            info["is_digital"] = False
-
-    return info

@@ -25,6 +25,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_bluetooth_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -35,22 +37,38 @@ class Module(ModuleBase):
                 Finding(
                     title="Could not check your Bluetooth adapter",
                     description=(
-                        "We couldn't get information about your Bluetooth hardware. This "
-                        "usually happens if the Bluetooth drivers are missing or if the "
-                        "check didn't have enough permission to look.\n\n"
-                        "It just means this specific check couldn't finish.\n\n"
-                        "What to do: Run the checkup again as an administrator. If it "
-                        "still fails, check if Bluetooth is turned on in Windows Settings."
+                        "We couldn't get information about your Bluetooth hardware, so "
+                        "it was not checked. That is not the same as Bluetooth working.\n\n"
+                        "What to do: Check if Bluetooth is turned on in Windows Settings "
+                        "> Bluetooth & devices."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_bluetooth_check.couldnt_check",
                     data={"check": "adapter_query_failed"},
+                )
+            )
+            return CheckResult(module_name=self.name, findings=findings)
+
+        # No Bluetooth hardware (for example a desktop without it): nothing to check
+        if not adapter_info.get("adapters"):
+            findings.append(
+                Finding(
+                    title="No Bluetooth adapter found",
+                    description=(
+                        "Windows does not list a Bluetooth adapter on this computer, so "
+                        "there is nothing to check. That is normal for many desktops."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "no_adapter"},
                 )
             )
             return CheckResult(module_name=self.name, findings=findings)
 
         # Get service status
         service_status = self._get_service_status()
+
 
         # Check for adapter errors
         adapters = adapter_info.get("adapters", [])
@@ -74,7 +92,7 @@ class Module(ModuleBase):
                 )
 
                 # Flag warning if adapter has error status
-                if adapter["status"].lower() not in ["ok", "working", "unknown"]:
+                if adapter["status"].lower() not in ["ok", "working", "unknown", "not reported"]:
                     findings.append(
                         Finding(
                             title=f"Bluetooth adapter error: {adapter['name']}",
@@ -119,7 +137,7 @@ class Module(ModuleBase):
                 )
 
                 # Flag warning if paired device has error status
-                if device["status"].lower() not in ["ok", "working", "unknown"]:
+                if device["status"].lower() not in ["ok", "working", "unknown", "not reported"]:
                     findings.append(
                         Finding(
                             title=f"Paired device error: {device['name']}",
@@ -153,7 +171,7 @@ class Module(ModuleBase):
                     title="Bluetooth Support Service status",
                     description=(
                         f"Bluetooth Support Service (bthserv) status: {status}. "
-                        f"Startup type: {startup_type}"
+                        f"Startup type: {startup_type if startup_type != 'unknown' else 'not reported'}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -165,18 +183,18 @@ class Module(ModuleBase):
                 )
             )
 
-            # Flag warning if service is stopped or disabled
-            if status not in ["running", "ok"]:
+            # Windows starts this service on demand, so "stopped" is normal.
+            # Only a disabled service stops Bluetooth from working.
+            if startup_type == "disabled":
                 findings.append(
                     Finding(
-                        title="Bluetooth Support Service is not running",
+                        title="Bluetooth Support Service is disabled",
                         description=(
                             "The background service that helps Bluetooth work (bthserv) "
-                            f"is currently {status}. This usually means Bluetooth features "
-                            "won't work until it starts.\n\n"
-                            "What to do: Restart your computer. If that doesn't fix it, "
-                            "search for 'Services' in the Start menu, find 'Bluetooth "
-                            "Support Service', right-click it, and choose 'Start'."
+                            "is turned off (disabled), so Bluetooth features won't work.\n\n"
+                            "What to do: Search for 'Services' in the Start menu, find "
+                            "'Bluetooth Support Service', double-click it, set 'Startup "
+                            "type' to 'Manual', and click 'Start'."
                         ),
                         severity=Severity.WARNING,
                         category=self.category,
@@ -301,69 +319,54 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_bluetooth_adapters(self) -> Optional[dict]:
-        """Get Bluetooth adapter information from PowerShell."""
+    @staticmethod
+    def _run(cmd: list[str]):
         try:
-            # PowerShell command to get Bluetooth adapters
-            ps_cmd = (
-                "Get-PnpDevice -Class Bluetooth | "
-                "Select-Object FriendlyName, Status, InstanceId | "
-                "ConvertTo-Json"
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_adapter_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+
+    def _get_bluetooth_adapters(self) -> Optional[dict]:
+        """Bluetooth adapters that are present now (not paired devices); None if unreadable."""
+        ps_cmd = (
+            "@(Get-PnpDevice -Class Bluetooth -PresentOnly | "
+            "Where-Object { $_.InstanceId -notmatch '^BTH' } | "
+            "Select-Object FriendlyName, Status, InstanceId) | ConvertTo-Json"
+        )
+        result = self._run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        if result is None or result.returncode != 0:
+            return None
+        return _parse_adapter_info(result.stdout)
 
     def _get_paired_devices(self) -> Optional[dict]:
-        """Get paired Bluetooth devices from PowerShell."""
-        try:
-            # PowerShell command to get paired devices
-            ps_cmd = (
-                "Get-PnpDevice -PresentOnly | Where-Object {$_.Class -eq 'Bluetooth'} | "
-                "Select-Object FriendlyName, Status | "
-                "ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_device_info(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Paired Bluetooth devices that are present now; None if unreadable."""
+        ps_cmd = (
+            "@(Get-PnpDevice -Class Bluetooth -PresentOnly | "
+            "Where-Object { $_.InstanceId -match '^BTH(ENUM|LE)\\\\' } | "
+            "Select-Object FriendlyName, Status) | ConvertTo-Json"
+        )
+        result = self._run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        if result is None or result.returncode != 0:
             return None
+        return _parse_device_info(result.stdout)
 
     def _get_service_status(self) -> Optional[dict]:
-        """Get Bluetooth Support Service status."""
-        try:
-            # Use sc query to get service status
-            result = subprocess.run(
-                ["sc", "query", "bthserv"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_service_status(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Bluetooth Support Service state (``sc query``) and start type (``sc qc``)."""
+        query = self._run(["sc", "query", "bthserv"])
+        if query is None or query.returncode != 0:
             return None
+        config = self._run(["sc", "qc", "bthserv"])
+        text = query.stdout
+        if config is not None and config.returncode == 0:
+            text += "\n" + config.stdout
+        parsed = _parse_service_status(text)
+        return None if parsed["status"] == "unknown" else parsed
 
 
-def _parse_adapter_info(json_output: str) -> dict:
+def _parse_adapter_info(json_output: str) -> dict | None:
     """Parse PowerShell JSON output from Get-PnpDevice -Class Bluetooth."""
     info = {"adapters": []}
 
@@ -377,9 +380,9 @@ def _parse_adapter_info(json_output: str) -> dict:
             data = [data]
 
         for adapter in data:
-            friendly_name = adapter.get("FriendlyName", "Unknown")
-            status = adapter.get("Status", "Unknown")
-            instance_id = adapter.get("InstanceId", "Unknown")
+            friendly_name = adapter.get("FriendlyName") or "an unnamed Bluetooth device"
+            status = adapter.get("Status") or "not reported"
+            instance_id = adapter.get("InstanceId") or "not reported"
 
             info["adapters"].append(
                 {
@@ -390,11 +393,11 @@ def _parse_adapter_info(json_output: str) -> dict:
             )
 
         return info
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return info
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
-def _parse_device_info(json_output: str) -> dict:
+def _parse_device_info(json_output: str) -> dict | None:
     """Parse PowerShell JSON output for paired devices."""
     info = {"devices": []}
 
@@ -408,8 +411,8 @@ def _parse_device_info(json_output: str) -> dict:
             data = [data]
 
         for device in data:
-            friendly_name = device.get("FriendlyName", "Unknown")
-            status = device.get("Status", "Unknown")
+            friendly_name = device.get("FriendlyName") or "an unnamed device"
+            status = device.get("Status") or "not reported"
 
             info["devices"].append(
                 {
@@ -419,8 +422,8 @@ def _parse_device_info(json_output: str) -> dict:
             )
 
         return info
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return info
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def _parse_service_status(output: str) -> dict:

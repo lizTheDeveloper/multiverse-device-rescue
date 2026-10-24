@@ -180,14 +180,31 @@ def test_win_rdp_check_custom_port():
     assert result.findings[0].data["rdp_port"] == 6249
 
 
-def test_win_rdp_check_reg_error_defaults_to_disabled():
+def test_win_rdp_check_reg_error_is_not_reported_as_off():
+    """Regression: a failed registry read said 'Remote desktop is off. This is the secure default.'"""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_reg_error()):
         result = mod.check(_make_profile())
-    # When reg queries fail, we assume RDP is disabled (safe default)
-    assert result.has_issues
-    assert result.findings[0].severity == Severity.INFO
-    assert result.findings[0].data["rdp_enabled"] is False
+    assert result.supported is False
+    assert "not the same as it being off" in result.unsupported_reason
+    assert not result.findings
+
+
+def test_win_rdp_check_unreadable_nla_is_not_assumed_off_or_on():
+    mod = _get_module()
+    base = _fake_run_rdp_enabled_with_nla()
+
+    def run(cmd, **kw):
+        if _check_reg_query(cmd, "UserAuthentication"):
+            return _make_subprocess_result(stdout="", returncode=1)
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    f = result.findings[0]
+    assert f.severity == Severity.WARNING  # on, but not shown to be unprotected
+    assert f.data["nla_enabled"] is None
+    assert "not checked" in f.description
 
 
 def test_win_rdp_check_fix_is_informational():

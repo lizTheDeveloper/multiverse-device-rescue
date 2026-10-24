@@ -1,10 +1,10 @@
 import sys
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
+from rescue.models import Mode, Platform, RiskLevel, Severity, SystemProfile
 from rescue.registry import discover_modules
 
 
@@ -26,199 +26,63 @@ def _get_module():
     return next(m for m in modules if m.name == "win_driver_check")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+def _res(stdout="", returncode=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = ""
+    r.returncode = returncode
+    return r
 
 
-def _pnp_device_ok():
-    """No problem devices."""
-    return ""
+# Real `driverquery /v /fo CSV` heading (Microsoft docs: driverquery).
+DRIVERQUERY_HEALTHY = (
+    '"Module Name","Display Name","Description","Driver Type","Start Mode","State","Status",'
+    '"Accept Stop","Accept Pause","Paged Pool(bytes)","Code(bytes)","BSS(bytes)","Link Date","Path","Init(bytes)"\n'
+    '"ACPI","Microsoft ACPI Driver","Microsoft ACPI Driver","Kernel","Boot","Running","OK","TRUE","FALSE","0","94,208","0","9/26/2020 5:16:39 AM","C:\\Windows\\system32\\drivers\\ACPI.sys","8,192"\n'
+    '"nvlddmkm","nvlddmkm","nvlddmkm","Kernel","Manual","Running","OK","TRUE","FALSE","0","1,000","0","10/1/2026 1:00:00 AM","C:\\Windows\\system32\\DriverStore\\nvlddmkm.sys","0"\n'
+    '"usbhub","USB Hub","USB Hub","Kernel","Manual","Stopped","OK","FALSE","FALSE","0","1,000","0","9/26/2020 5:16:39 AM","C:\\Windows\\system32\\drivers\\usbhub.sys","0"\n'
+)
+DRIVERQUERY_AUTO_STOPPED = DRIVERQUERY_HEALTHY + (
+    '"CustomAuto","Custom Auto","Custom","Kernel","Auto","Stopped","OK","FALSE","FALSE","0","1","0","1/1/2025 1:00:00 AM","C:\\Windows\\system32\\drivers\\c.sys","0"\n'
+    '"OtherAuto","Other Auto","Other","Kernel","System","Stopped","OK","FALSE","FALSE","0","1","0","1/1/2025 1:00:00 AM","C:\\Windows\\system32\\drivers\\o.sys","0"\n'
+)
 
+PNP_PROBLEM_ONE = """{
+  "Status": "Error",
+  "Class": "USB",
+  "FriendlyName": "USB Unknown Device",
+  "InstanceId": "USB\\\\VID_1234"
+}"""
 
-def _pnp_device_problem():
-    """One device with problem status."""
-    return """[
-  {
-    "Status": "Error",
-    "Class": "USB",
-    "FriendlyName": "USB Unknown Device",
-    "InstanceId": "USB\\\\VID_1234"
-  }
+PNP_PROBLEM_TWO = """[
+  {"Status": "Error", "Class": "USB", "FriendlyName": "USB Unknown Device", "InstanceId": "USB\\\\VID_1234"},
+  {"Status": "Degraded", "Class": "Net", "FriendlyName": "Network Adapter", "InstanceId": "PCI\\\\VEN_8086"}
 ]"""
 
-
-def _pnp_device_multiple_problems():
-    """Multiple devices with problem status."""
-    return """[
-  {
-    "Status": "Error",
-    "Class": "USB",
-    "FriendlyName": "USB Unknown Device",
-    "InstanceId": "USB\\\\VID_1234"
-  },
-  {
-    "Status": "Degraded",
-    "Class": "Net",
-    "FriendlyName": "Network Adapter",
-    "InstanceId": "PCI\\\\VEN_8086"
-  }
-]"""
+UNSIGNED = '["Odd Filter Driver", "Other Unsigned Thing"]'
+RECENT = '["oem1.inf", "oem2.inf", "oem3.inf"]'
 
 
-def _unsigned_drivers_json():
-    """JSON array of unsigned drivers."""
-    return '["unsigned_driver1.sys", "unsigned_driver2.sys"]'
+def _fake(pnp="", unsigned="", driverquery=DRIVERQUERY_HEALTHY, recent="", fail=()):
+    """A fake subprocess.run; ``fail`` names sources that exit non-zero."""
+    def run(cmd, **kw):
+        c = " ".join(cmd)
+        if cmd[0] == "driverquery":
+            return _res("" if "driverquery" in fail else driverquery, 1 if "driverquery" in fail else 0)
+        if "Get-PnpDevice" in c:
+            return _res("" if "pnp" in fail else pnp, 1 if "pnp" in fail else 0)
+        if "Win32_PnPSignedDriver" in c:
+            return _res("" if "unsigned" in fail else unsigned, 1 if "unsigned" in fail else 0)
+        if "Get-WindowsDriver" in c:
+            return _res("" if "recent" in fail else recent, 1 if "recent" in fail else 0)
+        return _res()
+    return run
 
 
-def _stopped_drivers_csv():
-    """CSV output with stopped drivers."""
-    return """"Driver Name","Module Name","Signed","State"
-"Nvidia Driver","nvlddmkm.sys","Yes","Running"
-"Custom Device","custom.sys","No","Stopped"
-"Audio Driver","audio.sys","Yes","Stopped"
-"""
-
-
-def _recent_drivers_json():
-    """JSON array of recent drivers."""
-    return '["driver1.inf", "driver2.inf", "driver3.inf"]'
-
-
-def _driverquery_output():
-    """Basic driverquery output (with header and data lines)."""
-    return """Driver Name                 Associated Module
-=============               =================
-Nvidia Driver              nvlddmkm.sys
-Intel Chipset              iasti.sys
-Realtek Audio              Rtaudio.sys
-USB Driver                 usbhub.sys
-Network Driver             e1g60x64.sys
-"""
-
-
-def _fake_run_all_healthy():
-    """All drivers healthy."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            # Check for driverquery first with specific patterns
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                # Stopped drivers check - CSV format
-                return _make_subprocess_result('""Driver Name"",""Status""\n"driver.sys","Running"')
-            elif "driverquery" in cmd_str:
-                # Total driver count
-                return _make_subprocess_result(_driverquery_output())
-            # Check Get-PnpDevice before other Get-WmiObject commands
-            elif "Get-PnpDevice" in cmd_str:
-                # No problem devices
-                return _make_subprocess_result(_pnp_device_ok())
-            elif "Get-WindowsDriver" in cmd_str:
-                # No recent drivers
-                return _make_subprocess_result("")
-            elif "Win32_SystemDriver" in cmd_str:
-                # No unsigned drivers
-                return _make_subprocess_result("")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_problem_devices():
-    """Problem devices detected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                return _make_subprocess_result('""Driver Name"",""Status""\n"driver.sys","Running"')
-            elif "driverquery" in cmd_str:
-                return _make_subprocess_result(_driverquery_output())
-            elif "Get-PnpDevice" in cmd_str:
-                return _make_subprocess_result(_pnp_device_problem())
-            elif "Get-WindowsDriver" in cmd_str:
-                return _make_subprocess_result("")
-            elif "Win32_SystemDriver" in cmd_str:
-                return _make_subprocess_result("")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_multiple_problem_devices():
-    """Multiple problem devices detected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                return _make_subprocess_result('""Driver Name"",""Status""\n"driver.sys","Running"')
-            elif "driverquery" in cmd_str:
-                return _make_subprocess_result(_driverquery_output())
-            elif "Get-PnpDevice" in cmd_str:
-                return _make_subprocess_result(_pnp_device_multiple_problems())
-            elif "Get-WindowsDriver" in cmd_str:
-                return _make_subprocess_result("")
-            elif "Win32_SystemDriver" in cmd_str:
-                return _make_subprocess_result("")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_unsigned_drivers():
-    """Unsigned drivers detected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                return _make_subprocess_result('""Driver Name"",""Status""\n"driver.sys","Running"')
-            elif "driverquery" in cmd_str:
-                return _make_subprocess_result(_driverquery_output())
-            elif "Get-PnpDevice" in cmd_str:
-                return _make_subprocess_result(_pnp_device_ok())
-            elif "Get-WindowsDriver" in cmd_str:
-                return _make_subprocess_result("")
-            elif "Win32_SystemDriver" in cmd_str:
-                return _make_subprocess_result(_unsigned_drivers_json())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_stopped_drivers():
-    """Stopped drivers detected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                return _make_subprocess_result(_stopped_drivers_csv())
-            elif "driverquery" in cmd_str:
-                return _make_subprocess_result(_driverquery_output())
-            elif "Get-PnpDevice" in cmd_str:
-                return _make_subprocess_result(_pnp_device_ok())
-            elif "Get-WindowsDriver" in cmd_str:
-                return _make_subprocess_result("")
-            elif "Win32_SystemDriver" in cmd_str:
-                return _make_subprocess_result("")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_recent_drivers():
-    """Recent drivers detected."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "driverquery" in cmd_str and "CSV" in cmd_str:
-                return _make_subprocess_result('""Driver Name"",""Status""\n"driver.sys","Running"')
-            elif "driverquery" in cmd_str:
-                return _make_subprocess_result(_driverquery_output())
-            elif "Get-PnpDevice" in cmd_str:
-                return _make_subprocess_result(_pnp_device_ok())
-            elif "Get-WindowsDriver" in cmd_str:
-                return _make_subprocess_result(_recent_drivers_json())
-            elif "Win32_SystemDriver" in cmd_str:
-                return _make_subprocess_result("")
-        return _make_subprocess_result()
-    return fake_run
+def _check(**kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake(**kw)):
+        return mod, mod.check(_make_profile())
 
 
 def test_win_driver_check_discovered():
@@ -229,132 +93,105 @@ def test_win_driver_check_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_driver_check_all_healthy():
-    """All drivers healthy - no issues."""
+def test_all_clear_says_only_what_was_checked():
+    _, result = _check()
+    assert all(f.severity == Severity.INFO for f in result.findings)
+    summary = [f for f in result.findings if f.data.get("check") == "driver_summary"][0]
+    assert summary.data["total"] == 3
+    assert "no problems found" in summary.title
+    assert "healthy" not in summary.description.lower()
+
+
+def test_problem_device_is_a_warning_not_critical():
+    _, result = _check(pnp=PNP_PROBLEM_ONE)
+    f = [f for f in result.findings if f.data.get("check") == "problem_device"]
+    assert len(f) == 1 and f[0].severity == Severity.WARNING
+    assert "USB Unknown Device" in f[0].description
+
+
+def test_only_present_devices_in_error_or_degraded_are_queried():
+    """Regression: every non-OK device (including 'Unknown' ghosts of unplugged hardware) was CRITICAL."""
+    seen = []
+    base = _fake()
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_all_healthy()):
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    pnp = [c for c in seen if "Get-PnpDevice" in c][0]
+    assert "-PresentOnly" in pnp and "'Error'" in pnp and "'Degraded'" in pnp
+    assert "-ne 'OK'" not in pnp
+
+
+def test_multiple_problem_devices():
+    _, result = _check(pnp=PNP_PROBLEM_TWO)
+    assert len([f for f in result.findings if f.data.get("check") == "problem_device"]) == 2
+
+
+def test_unsigned_drivers_use_a_property_that_exists():
+    seen = []
+    base = _fake(unsigned=UNSIGNED)
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=run):
         result = mod.check(_make_profile())
-    # Should have INFO finding
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    # Should mention healthy in description
-    assert any("healthy" in f.description.lower() for f in result.findings)
+    # Win32_SystemDriver has no IsSigned; Win32_PnPSignedDriver does.
+    assert not any("Win32_SystemDriver" in c for c in seen)
+    f = [f for f in result.findings if f.data.get("check") == "unsigned_drivers"]
+    assert len(f) == 1 and f[0].data["count"] == 2 and f[0].severity == Severity.WARNING
 
 
-def test_win_driver_check_problem_device():
-    """One problem device detected."""
+def test_automatic_stopped_drivers_are_information_and_manual_ones_ignored():
+    _, result = _check(driverquery=DRIVERQUERY_AUTO_STOPPED)
+    f = [f for f in result.findings if f.data.get("check") == "stopped_drivers"]
+    assert len(f) == 1
+    assert f[0].data["drivers"] == ["CustomAuto", "OtherAuto"]  # not the Manual 'usbhub'
+    assert f[0].severity == Severity.INFO
+
+
+def test_recent_drivers():
+    _, result = _check(recent=RECENT)
+    f = [f for f in result.findings if f.data.get("check") == "recent_drivers"]
+    assert len(f) == 1 and f[0].data["count"] == 3
+
+
+def test_failed_sources_are_listed_and_never_called_healthy():
+    _, result = _check(fail=("pnp", "unsigned", "driverquery", "recent"))
+    cc = [f for f in result.findings if f.code == "integrity.win_driver_check.couldnt_check"]
+    assert cc
+    for what in ("devices reporting a problem", "unsigned drivers", "list of installed drivers", "recently updated"):
+        assert what in cc[0].description
+    assert not any("healthy" in f.description.lower() for f in result.findings)
+
+
+def test_garbled_output_is_not_clean():
+    _, result = _check(pnp="Get-PnpDevice : something broke")
+    assert any(f.code == "integrity.win_driver_check.couldnt_check" for f in result.findings)
+
+
+def test_no_command_available_is_not_clean():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_problem_devices()):
+    with patch("subprocess.run", side_effect=FileNotFoundError("powershell")):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have CRITICAL for problem device
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) >= 1
-    # Should mention the device
-    assert any("USB Unknown Device" in f.description for f in critical_findings)
+    assert any(f.code == "integrity.win_driver_check.couldnt_check" for f in result.findings)
+    assert not any(f.data.get("check") == "driver_summary" for f in result.findings)
 
 
-def test_win_driver_check_multiple_problem_devices():
-    """Multiple problem devices detected."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_multiple_problem_devices()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have CRITICAL for each problem device
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) >= 2
-    # Check data consistency
-    problem_data = [f for f in result.findings if f.data.get("check") == "problem_device"]
-    assert len(problem_data) >= 2
-
-
-def test_win_driver_check_unsigned_drivers():
-    """Unsigned drivers detected."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_unsigned_drivers()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for unsigned drivers
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    # Check data
-    unsigned_data = [f for f in result.findings if f.data.get("check") == "unsigned_drivers"]
-    assert len(unsigned_data) == 1
-    assert unsigned_data[0].data["count"] == 2
-
-
-def test_win_driver_check_stopped_drivers():
-    """Stopped drivers detected."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_stopped_drivers()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for stopped drivers
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    # Check data
-    stopped_data = [f for f in result.findings if f.data.get("check") == "stopped_drivers"]
-    assert len(stopped_data) == 1
-    assert stopped_data[0].data["count"] == 2
-
-
-def test_win_driver_check_recent_drivers():
-    """Recently updated drivers detected."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_recent_drivers()):
-        result = mod.check(_make_profile())
-    # Should have INFO for recent drivers
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) > 0
-    # Check data
-    recent_data = [f for f in result.findings if f.data.get("check") == "recent_drivers"]
-    assert len(recent_data) == 1
-    assert recent_data[0].data["count"] == 3
-
-
-def test_win_driver_check_fix_problem_device():
-    """Fix action for problem device."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_problem_devices()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE risk level
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_driver_check_fix_unsigned_drivers():
-    """Fix action for unsigned drivers."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_unsigned_drivers()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # Should have action for unsigned drivers
-    unsigned_actions = [a for a in fix_result.actions if "unsigned" in a.title.lower()]
-    assert len(unsigned_actions) > 0
-
-
-def test_win_driver_check_fix_stopped_drivers():
-    """Fix action for stopped drivers."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_stopped_drivers()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # Should have action for stopped drivers
-    stopped_actions = [a for a in fix_result.actions if "stopped" in a.title.lower()]
-    assert len(stopped_actions) > 0
-
-
-def test_win_driver_check_fix_recent_drivers():
-    """Fix action for recently updated drivers."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_recent_drivers()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # Should have action for recent drivers
-    recent_actions = [a for a in fix_result.actions if "recent" in a.title.lower()]
-    assert len(recent_actions) > 0
+def test_fix_actions_for_each_kind_are_safe_guidance():
+    for kw, word in (
+        ({"pnp": PNP_PROBLEM_ONE}, "device"),
+        ({"unsigned": UNSIGNED}, "unsigned"),
+        ({"driverquery": DRIVERQUERY_AUTO_STOPPED}, "stopped"),
+        ({"recent": RECENT}, "recent"),
+    ):
+        mod, check = _check(**kw)
+        fix = mod.fix(check, Mode.AUTO)
+        assert any(word in a.title.lower() for a in fix.actions), word
+        assert all(a.risk_level == RiskLevel.SAFE and a.success for a in fix.actions)

@@ -175,3 +175,21 @@ def test_fix_is_guidance_only(tmp_path):
     fix = mod.fix(check, Mode.CLI)
     assert fix.actions
     assert fix.executed_mutations == []
+
+
+def test_unreadable_sudoers_reports_not_checked(tmp_path):
+    """Regression: a non-root run silently skipped sudoers, so a NOPASSWD backdoor gave no finding
+    and no 'not checked' notice."""
+    import os
+    mod = _configure(_get_module(), tmp_path, sudoers="mallory ALL=(ALL) NOPASSWD: ALL\n")
+    path = tmp_path / "sudoers"
+    os.chmod(path, 0)
+    try:
+        if os.access(path, os.R_OK):
+            return  # running as root: the file is readable, nothing to prove
+        result = mod.check(_profile())
+    finally:
+        os.chmod(path, 0o600)
+    cc = [f for f in result.findings if f.code == "security.linux_account_audit.couldnt_check"]
+    assert cc and cc[0].data["check"] == "sudoers_unreadable"
+    assert not any(f.code == "security.linux_account_audit.passwordless_sudo" for f in result.findings)

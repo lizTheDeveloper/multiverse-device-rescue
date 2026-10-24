@@ -4,12 +4,10 @@ estimated_time: "20 minutes"
 platforms: [windows]
 remediates:
   - security.win_credential_guard.credential_guard_disabled
-  - security.win_credential_guard.windows_hello_configured
   - security.win_credential_guard.password_min_length_below_threshold
   - security.win_credential_guard.passwords_never_expire
 steps_for:
   security.win_credential_guard.credential_guard_disabled: [1]
-  security.win_credential_guard.windows_hello_configured: [2]
   security.win_credential_guard.password_min_length_below_threshold: [3]
   security.win_credential_guard.passwords_never_expire: [4]
 automatable_steps: []

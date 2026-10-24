@@ -363,3 +363,24 @@ def test_win_power_plan_check_fix_balanced_optimal():
 
     # All actions should succeed
     assert all(a.success for a in fix.actions)
+
+
+REAL_QUERY = (
+    "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n"
+    "  Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00  (Processor power management)\r\n"
+    "    Power Setting GUID: bc5038f7-23e0-4960-96da-33abaf5935ec  (Maximum processor state)\r\n"
+    "      Minimum Possible Setting: 0x00000000\r\n"
+    "      Maximum Possible Setting: 0x00000064\r\n"
+    "      Possible Settings increment: 0x00000001\r\n"
+    "      Possible Settings units: %\r\n"
+    "    Current AC Power Setting Index: 0x00000064\r\n"
+    "    Current DC Power Setting Index: 0x00000032\r\n"
+)
+
+
+def test_real_powercfg_query_output_is_parsed():
+    """Regression: the regex wanted '0x64 (100)'; real powercfg prints only the hex index."""
+    from modules.performance.win_power_plan_check import _ac_setting_index
+    assert _ac_setting_index(REAL_QUERY) == 100
+    assert _ac_setting_index("") is None
+    assert _ac_setting_index("Current AC Power Setting Index: 0x00000708\r\nCurrent DC Power Setting Index: 0x0000003c\r\n") == 1800

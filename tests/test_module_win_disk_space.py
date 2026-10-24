@@ -27,10 +27,10 @@ def _get_module():
 
 
 def _wmic_output(caption: str, free: int, size: int) -> str:
-    return (
-        "Caption  FreeSpace     Size\r\n"
-        f"{caption}       {free}  {size}\r\n"
-    )
+    """`Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ConvertTo-Json` output
+    (wmic is gone from current Windows 11)."""
+    import json
+    return json.dumps([{"DeviceID": caption, "Size": size, "FreeSpace": free}])
 
 
 def test_win_disk_space_discovered():
@@ -46,6 +46,7 @@ def test_win_disk_space_healthy():
     size = 256060514304
     free = int(size * 0.5)  # 50% used
     fake_result = MagicMock()
+    fake_result.returncode = 0
     fake_result.stdout = _wmic_output("C:", free, size)
     with patch("subprocess.run", return_value=fake_result):
         result = mod.check(_make_profile())
@@ -57,6 +58,7 @@ def test_win_disk_space_warning():
     size = 256060514304
     free = int(size * 0.15)  # 85% used
     fake_result = MagicMock()
+    fake_result.returncode = 0
     fake_result.stdout = _wmic_output("C:", free, size)
     with patch("subprocess.run", return_value=fake_result):
         result = mod.check(_make_profile())
@@ -70,6 +72,7 @@ def test_win_disk_space_critical():
     size = 256060514304
     free = int(size * 0.02)  # 98% used
     fake_result = MagicMock()
+    fake_result.returncode = 0
     fake_result.stdout = _wmic_output("D:", free, size)
     with patch("subprocess.run", return_value=fake_result):
         result = mod.check(_make_profile())
@@ -82,6 +85,7 @@ def test_win_disk_space_fix_is_informational():
     size = 256060514304
     free = int(size * 0.15)
     fake_result = MagicMock()
+    fake_result.returncode = 0
     fake_result.stdout = _wmic_output("C:", free, size)
     with patch("subprocess.run", return_value=fake_result):
         check = mod.check(_make_profile())
@@ -89,8 +93,25 @@ def test_win_disk_space_fix_is_informational():
     assert fix.all_succeeded
 
 
-def test_win_disk_space_handles_missing_wmic():
+def test_win_disk_space_failure_is_not_plenty_of_room():
+    """Regression: wmic missing on Windows 11 produced no findings and no notice."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=OSError("wmic not found")):
+    for kw in ({"side_effect": OSError("powershell not found")},
+               {"return_value": MagicMock(returncode=1, stdout="")}):
+        with patch("subprocess.run", **kw):
+            result = mod.check(_make_profile())
+        assert result.supported is False
+
+
+def test_win_disk_space_does_not_use_wmic():
+    mod = _get_module()
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(cmd[0])
+        return MagicMock(returncode=0, stdout=_wmic_output("C:", 5, 100))
+
+    with patch("subprocess.run", side_effect=run):
         result = mod.check(_make_profile())
-    assert not result.has_issues
+    assert "wmic" not in seen
+    assert result.findings[0].severity == Severity.CRITICAL

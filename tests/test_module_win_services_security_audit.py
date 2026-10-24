@@ -46,7 +46,7 @@ def _make_run_result(services_json=None, expect_error=False):
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
         # PowerShell Get-WmiObject for services
-        if "powershell" in cmd_str.lower() and "Get-WmiObject Win32_Service" in cmd_str:
+        if "powershell" in cmd_str.lower() and "Win32_Service" in cmd_str:
             if expect_error:
                 result.returncode = 1
                 result.stderr = "Error getting services"
@@ -85,12 +85,13 @@ def test_win_services_subprocess_error():
     fake_run = _make_run_result(expect_error=True)
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
+    # Could not list services: the check did not run, which is not "clean"
+    assert result.supported is False
+    assert not result.findings
 
 
 def test_win_services_unquoted_path_critical():
-    """Test detection of unquoted paths with spaces (CRITICAL)."""
+    """Unquoted program path with spaces: a real (privilege-escalation) gap, but only a warning."""
     mod = _get_module()
     services = [
         {
@@ -108,8 +109,8 @@ def test_win_services_unquoted_path_critical():
     assert result.has_issues
     unquoted = [f for f in result.findings if f.data.get("check_type") == "unquoted_path"]
     assert len(unquoted) > 0
-    assert unquoted[0].severity == Severity.CRITICAL
-    assert "unquoted" in unquoted[0].title.lower()
+    assert unquoted[0].severity == Severity.WARNING
+    assert "not protected" in unquoted[0].title.lower()
 
 
 def test_win_services_user_writable_directory():
@@ -156,8 +157,16 @@ def test_win_services_overprivileged_localsystem():
         },
         {
             "Name": "ThirdPartyService",  # Not in expected list
-            "DisplayName": "Third Party Service",
-            "PathName": '"C:\\Program Files\\ThirdParty\\service.exe"',
+            "DisplayName": "Odd Third Party Service",
+            "PathName": '"C:\\ProgramData\\ThirdParty\\service.exe"',
+            "StartMode": "Automatic",
+            "State": "Running",
+            "StartName": "LocalSystem",
+        },
+        {
+            "Name": "Vendor",  # installed under Program Files: normal, not listed
+            "DisplayName": "Vendor Service",
+            "PathName": '"C:\\Program Files\\Vendor\\service.exe"',
             "StartMode": "Automatic",
             "State": "Running",
             "StartName": "LocalSystem",
@@ -170,9 +179,9 @@ def test_win_services_overprivileged_localsystem():
     overprivileged = [
         f for f in result.findings if f.data.get("check_type") == "overprivileged"
     ]
-    assert len(overprivileged) == 1  # Only ThirdPartyService
-    assert overprivileged[0].severity == Severity.WARNING
-    assert "Third" in overprivileged[0].description
+    assert len(overprivileged) == 1  # Only the one outside Windows/Program Files
+    assert overprivileged[0].severity == Severity.INFO
+    assert "Odd" in overprivileged[0].description
 
 
 def test_win_services_stopped_auto_start():
@@ -212,7 +221,8 @@ def test_win_services_stopped_auto_start():
         f for f in result.findings if f.data.get("check_type") == "stopped_auto_start"
     ]
     assert len(stopped_auto) == 2  # StoppedAutoService and StoppedDelayedService
-    assert all(f.severity == Severity.WARNING for f in stopped_auto)
+    # Many automatic services stop themselves normally: information only
+    assert all(f.severity == Severity.INFO for f in stopped_auto)
 
 
 def test_win_services_summary_info():
@@ -379,7 +389,7 @@ def test_win_services_fix_overprivileged():
         {
             "Name": "ThirdPartyService",
             "DisplayName": "Third Party Service",
-            "PathName": '"C:\\Program Files\\ThirdParty\\service.exe"',
+            "PathName": '"C:\\ProgramData\\ThirdParty\\service.exe"',
             "StartMode": "Automatic",
             "State": "Running",
             "StartName": "LocalSystem",
@@ -470,8 +480,7 @@ def test_win_services_malformed_json():
 
     with patch("subprocess.run", side_effect=bad_json_run):
         result = mod.check(_make_profile())
-    # Should not crash, just return empty findings
-    assert isinstance(result.findings, list)
+    assert result.supported is False
 
 
 def test_emitted_codes_are_declared():
@@ -479,3 +488,54 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_services_security_audit.") for c in declared)
+
+
+def _services(*rows):
+    return _make_run_result(services_json=json.dumps(list(rows)))
+
+
+def _svc(name, path, start="Auto", state="Running", account="LocalSystem"):
+    return {"Name": name, "DisplayName": name, "PathName": path,
+            "StartMode": start, "State": state, "StartName": account}
+
+
+def test_spaces_only_in_arguments_are_not_an_unquoted_path():
+    """Regression: 'C:\\Windows\\system32\\svchost.exe -k netsvcs -p' was flagged CRITICAL
+    because the arguments contain spaces. Real Win32_Service PathName values."""
+    mod = _get_module()
+    run = _services(
+        _svc("Dnscache", r"C:\Windows\system32\svchost.exe -k NetworkService -p"),
+        _svc("Spooler", r"C:\Windows\System32\spoolsv.exe"),
+        _svc("WinDefend", r'"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.2\MsMpEng.exe"'),
+    )
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.data.get("check_type") == "unquoted_path"]
+
+
+def test_unquoted_program_path_with_spaces_and_arguments_is_found():
+    mod = _get_module()
+    run = _services(_svc("Odd", r"C:\Program Files\Odd App\odd.exe /service"))
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    f = [f for f in result.findings if f.data.get("check_type") == "unquoted_path"]
+    assert len(f) == 1
+
+
+def test_auto_start_mode_is_win32_service_value_auto():
+    """Win32_Service.StartMode is 'Auto', never 'Automatic'."""
+    mod = _get_module()
+    run = _services(_svc("Thing", r'"C:\Program Files\T\t.exe"', start="Auto", state="Stopped",
+                         account=r"NT AUTHORITY\LocalService"))
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check_type") == "stopped_auto_start" for f in result.findings)
+
+
+def test_quoted_path_with_spaces_in_user_dir_is_still_located():
+    mod = _get_module()
+    run = _services(_svc("Sneaky", r'"C:\Users\Mary Smith\AppData\Roaming\x\svc.exe" -run'))
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    f = [f for f in result.findings if f.data.get("check_type") == "user_writable_dir"]
+    assert f and f[0].data["path"] == r"C:\Users\Mary Smith\AppData\Roaming\x\svc.exe"

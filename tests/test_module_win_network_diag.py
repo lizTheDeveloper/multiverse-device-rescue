@@ -69,9 +69,23 @@ class TestDNSResolution:
             mock_run.side_effect = subprocess.TimeoutExpired("nslookup", 5)
             result = mod.check(_make_profile())
 
-        dns_findings = [f for f in result.findings if f.data.get("check_type") == "dns_resolution"]
-        assert len(dns_findings) == 1
-        assert dns_findings[0].severity == Severity.WARNING
+        assert not [f for f in result.findings if f.data.get("check_type") == "dns_resolution"]
+        unchecked = [f for f in result.findings if f.data.get("check_type") == "dns_resolution_unchecked"]
+        assert len(unchecked) == 1 and unchecked[0].severity == Severity.INFO
+        assert unchecked[0].code == "integrity.win_network_diag.couldnt_check"
+
+    def test_dns_uses_resolver_not_nslookup_exit_code(self):
+        """Regression: nslookup exits 0 even when the lookup fails, so DNS failure was never seen."""
+        mod = _get_module()
+        seen = []
+        with patch("subprocess.run") as mock_run:
+            def side_effect(cmd, **kw):
+                seen.append(cmd[0])
+                r = MagicMock(); r.returncode = 0; r.stdout = "Reply TTL=50"
+                return r
+            mock_run.side_effect = side_effect
+            mod.check(_make_profile())
+        assert "nslookup" not in seen
 
 
 class TestIPConfiguration:
@@ -186,6 +200,7 @@ class TestNetworkConnectivity:
                 result_mock = MagicMock()
                 if cmd[0] == "ping":
                     result_mock.returncode = 0
+                    result_mock.stdout = "Reply from 8.8.8.8: bytes=32 time=12ms TTL=117"
                 else:
                     result_mock.returncode = 1
                     result_mock.stdout = ""
@@ -196,6 +211,18 @@ class TestNetworkConnectivity:
 
         connectivity_findings = [f for f in result.findings if f.data.get("check_type") == "network_connectivity"]
         assert len(connectivity_findings) == 0
+
+    def test_ping_exit_zero_without_a_reply_is_not_reachable(self):
+        """ping exits 0 on 'Destination host unreachable' from the local gateway."""
+        mod = _get_module()
+        with patch("subprocess.run") as mock_run:
+            def side_effect(cmd, *args, **kwargs):
+                r = MagicMock(); r.returncode = 0 if cmd[0] == "ping" else 1
+                r.stdout = "Reply from 192.168.1.1: Destination host unreachable." if cmd[0] == "ping" else ""
+                return r
+            mock_run.side_effect = side_effect
+            result = mod.check(_make_profile())
+        assert any(f.data.get("check_type") == "network_connectivity" for f in result.findings)
 
     def test_network_connectivity_fails(self):
         mod = _get_module()
@@ -217,9 +244,9 @@ class TestNetworkConnectivity:
             mock_run.side_effect = subprocess.TimeoutExpired("ping", 5)
             result = mod.check(_make_profile())
 
-        connectivity_findings = [f for f in result.findings if f.data.get("check_type") == "network_connectivity"]
-        assert len(connectivity_findings) == 1
-        assert connectivity_findings[0].severity == Severity.WARNING
+        assert not [f for f in result.findings if f.data.get("check_type") == "network_connectivity"]
+        unchecked = [f for f in result.findings if f.data.get("check_type") == "network_connectivity_unchecked"]
+        assert len(unchecked) == 1 and unchecked[0].severity == Severity.INFO
 
 
 class TestProxySettings:

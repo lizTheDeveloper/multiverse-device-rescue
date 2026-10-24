@@ -8,38 +8,79 @@ from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
 from rescue.registry import discover_modules
 
 
-# Sample gpresult output with GPOs applied
+# Real `gpresult /r /scope:computer` layout: names indented under
+# "Applied Group Policy Objects", after a dashed line (Microsoft docs: gpresult).
 GPRESULT_COMPUTER_OUTPUT = r"""
-Applied Group Policy Objects
-========================================
+COMPUTER SETTINGS
+------------------
+    CN=WS01,OU=Workstations,DC=contoso,DC=com
+    Last time Group Policy was applied: 10/20/2026 at 8:14:02 AM
 
-DC=contoso,DC=com\Microsoft\Windows\System
-Domain Admins Policy
-Default Domain Policy
+    Applied Group Policy Objects
+    -----------------------------
+        Domain Admins Policy
+        Default Domain Policy
 
-The following GPOs were not applied because they were filtered out:
-N/A
+    The following GPOs were not applied because they were filtered out
+    -------------------------------------------------------------------
+        N/A
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
 """
 
+# A home PC: only the local policy, which every Windows PC has.
 GPRESULT_COMPUTER_NO_GPOS = """
-Applied Group Policy Objects
-========================================
+COMPUTER SETTINGS
+------------------
+    Applied Group Policy Objects
+    -----------------------------
+        Local Group Policy
 
-Local Group Policy
+    The following GPOs were not applied because they were filtered out
+    -------------------------------------------------------------------
+        N/A
 
-The following GPOs were not applied because they were filtered out:
-N/A
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
 """
 
 GPRESULT_USER_OUTPUT = """
-Applied Group Policy Objects
-========================================
+USER SETTINGS
+--------------
+    Applied Group Policy Objects
+    -----------------------------
+        Default User Group Policy
+        Desktop Management Policy
 
-Default User Group Policy
-Desktop Management Policy
+    The following GPOs were not applied because they were filtered out
+    -------------------------------------------------------------------
+        N/A
 
-The following GPOs were not applied because they were filtered out:
-N/A
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
+"""
+
+GPRESULT_USER_LOCAL_ONLY = """
+USER SETTINGS
+--------------
+    Applied Group Policy Objects
+    -----------------------------
+        N/A
+
+    The following GPOs were not applied because they were filtered out
+    -------------------------------------------------------------------
+        Local Group Policy
+            Filtering:  Not Applied (Empty)
 """
 
 # Sample net accounts output with weak password policy
@@ -122,12 +163,12 @@ def _fake_subprocess_run(
                         GPRESULT_COMPUTER_OUTPUT if has_gpos else GPRESULT_COMPUTER_NO_GPOS
                     )
                 elif "/scope:user" in cmd_str:
-                    result.stdout = GPRESULT_USER_OUTPUT if has_gpos else ""
+                    result.stdout = GPRESULT_USER_OUTPUT if has_gpos else GPRESULT_USER_LOCAL_ONLY
                 else:
                     result.stdout = ""
 
             # Handle WMI domain check
-            elif "Get-WmiObject" in cmd_str and "PartOfDomain" in cmd_str:
+            elif "PartOfDomain" in cmd_str:
                 result.stdout = "true" if is_domain_joined else "false"
 
             # Handle registry policy checks
@@ -278,3 +319,94 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_group_policy_audit.") for c in declared)
+
+
+def test_local_group_policy_alone_is_not_a_stale_domain_policy():
+    """Regression: 'Local Group Policy' applies on every PC; it is not leftover work rules."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_subprocess_run(is_domain_joined=False, has_gpos=False)):
+        result = mod.check(_make_profile())
+    assert not any(f.code == "security.win_group_policy_audit.stale_domain_policies" for f in result.findings)
+    assert not [f for f in result.findings if f.severity == Severity.WARNING]
+
+
+def test_hkcu_policy_switches_are_read():
+    """Malware sets DisableTaskMgr etc. under HKCU; both hives must be queried."""
+    mod = _get_module()
+    seen = []
+    base = _fake_subprocess_run(is_domain_joined=True)
+
+    def run(cmd, **kw):
+        c = " ".join(str(x) for x in cmd)
+        if "Get-ItemProperty" in c:
+            seen.append(c)
+            r = base(cmd, **kw)
+            r.stdout = "1" if "HKCU:" in c and "DisableTaskMgr" in c else ""
+            return r
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert any("HKCU:" in c for c in seen)
+    assert any("Task Manager" in f.title for f in result.findings)
+
+
+def test_gpresult_access_denied_is_not_clean():
+    mod = _get_module()
+    base = _fake_subprocess_run(is_domain_joined=False)
+
+    def run(cmd, **kw):
+        r = base(cmd, **kw)
+        if "gpresult" in " ".join(str(x) for x in cmd):
+            r.returncode = 1
+            r.stdout = "INFO: The user does not have access to the requested information."
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.code == "security.win_group_policy_audit.couldnt_check"]
+    assert cc and "not the same as a clean result" in cc[0].description
+
+
+def test_unreadable_net_accounts_is_not_clean():
+    mod = _get_module()
+    base = _fake_subprocess_run(is_domain_joined=True)
+
+    def run(cmd, **kw):
+        r = base(cmd, **kw)
+        if cmd[:1] == ["net"]:
+            r.stdout = "Der Befehl wurde erfolgreich ausgeführt."
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.code == "security.win_group_policy_audit.couldnt_check"]
+    assert cc and "minimum password length" in cc[0].description
+
+
+GPRESULT_NOTHING_FILTERED = """
+COMPUTER SETTINGS
+------------------
+    Applied Group Policy Objects
+    -----------------------------
+        Local Group Policy
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
+"""
+
+
+def test_security_groups_are_not_counted_as_policies():
+    """Regression: with nothing filtered, the security-groups block followed the GPO list and its
+    names became 'GPOs' -> false 'old work rules' WARNING on a home PC."""
+    mod = _get_module()
+    fake = MagicMock(returncode=0, stdout=GPRESULT_NOTHING_FILTERED, stderr="")
+    with patch("subprocess.run", return_value=fake):
+        assert mod._get_applied_gpos("computer") == []
+    with_gpos = GPRESULT_NOTHING_FILTERED.replace(
+        "        Local Group Policy\n", "        Local Group Policy\n        Corp Policy\n")
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=with_gpos, stderr="")):
+        assert mod._get_applied_gpos("computer") == ["Corp Policy"]

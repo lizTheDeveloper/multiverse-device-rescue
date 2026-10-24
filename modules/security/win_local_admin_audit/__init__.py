@@ -127,7 +127,7 @@ class Module(ModuleBase):
                 admin_status[user] = user_info
 
                 # Check for blank password
-                if user_info.get("password_required") is False:
+                if user_info.get("password_required") is False and user_info.get("enabled", True):
                     blank_password_users.append(user)
 
                 # Check for password never expires
@@ -140,15 +140,17 @@ class Module(ModuleBase):
         if blank_password_users:
             findings.append(
                 Finding(
-                    title="An admin account has no password",
+                    title="An admin account is not required to have a password",
                     description=(
                         f"The account {', '.join(blank_password_users)} is an administrator "
-                        "but does not require a password. This means anyone who can sit "
-                        "at your computer can take full control of it.\n\n"
-                        "What to do: Open Settings > Accounts > Other users, select that "
-                        "account, and set a strong password."
+                        "and Windows does not require it to have a password. That means "
+                        "it is allowed to have an empty one (this check cannot tell "
+                        "whether it actually does). An administrator account with no "
+                        "password lets anyone at your computer take full control of it.\n\n"
+                        "What to do: Open Settings > Accounts > Sign-in options and make "
+                        "sure a password or PIN is set for that account."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     code="security.win_local_admin_audit.admin_blank_password",
                     data={"check": "blank_password", "users": blank_password_users},
@@ -263,7 +265,7 @@ class Module(ModuleBase):
                     Action(
                         title="Set strong password for admin accounts without password",
                         description=(
-                            f"The following admin account(s) have no password: {user_list}. "
+                            f"The following admin account(s) are not required to have a password: {user_list}. "
                             "You must set strong passwords immediately.\n\n"
                             "To set a password for a user:\n"
                             "1. Press Win + R\n"
@@ -332,6 +334,8 @@ class Module(ModuleBase):
                 ["net", "localgroup", "Administrators"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return []
@@ -366,6 +370,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -385,6 +391,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return False
@@ -407,6 +415,8 @@ class Module(ModuleBase):
                 ["net", "user", username],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
 
             if result.returncode != 0:

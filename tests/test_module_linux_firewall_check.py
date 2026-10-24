@@ -162,3 +162,53 @@ def test_fix_only_ever_offers_guidance():
     assert fix.actions
     assert fix.executed_mutations == []
     assert len(fix.guidance_actions) == len(fix.actions)
+
+
+def test_stopped_firewalld_is_not_running():
+    """Regression: 'running' in 'not running' made a stopped firewalld count as active."""
+    mod = _get_module()
+    with _patched(mod, {
+        # Real firewall-cmd: "not running" goes to stderr, exit 252, stdout empty
+        "firewall-cmd": lambda a: CommandResult(
+            args=list(a), returncode=252, stdout="", stderr="not running\n",
+            timed_out=False, error=None, duration_s=0.01, truncated=False),
+    }):
+        result = mod.check(_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.linux_firewall_check.firewall_inactive" in codes
+
+
+def test_running_firewalld_is_active():
+    mod = _get_module()
+    with _patched(mod, {
+        "firewall-cmd": lambda a: _result(a, stdout="running\n"),
+    }):
+        result = mod.check(_profile())
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+
+
+def test_tools_in_usr_sbin_are_found_when_not_on_path():
+    """Regression: on Debian a normal user's PATH lacks /usr/sbin, so ufw looked 'not installed'."""
+    mod = _get_module()
+
+    def fake(args, **kwargs):
+        if args[0] == "/usr/sbin/ufw":
+            return _result(args, stdout="Status: active\nDefault: deny (incoming), allow (outgoing)\n")
+        return _result(args, error="No such file or directory")
+
+    with patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake):
+        result = mod.check(_profile())
+    assert not any(f.code == "security.linux_firewall_check.no_firewall" for f in result.findings)
+
+
+def test_firewalld_permission_failure_is_undetermined_not_off():
+    mod = _get_module()
+    with _patched(mod, {
+        "firewall-cmd": lambda a: CommandResult(
+            args=list(a), returncode=1, stdout="", stderr="Authorization failed.\n",
+            timed_out=False, error=None, duration_s=0.01, truncated=False),
+    }):
+        result = mod.check(_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.linux_firewall_check.firewall_inactive" not in codes
+    assert "security.linux_firewall_check.undetermined" in codes

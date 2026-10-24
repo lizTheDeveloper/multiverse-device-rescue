@@ -50,7 +50,7 @@ def _fake_run_clean():
             return _make_subprocess_result("20971520")  # 20 MB
         elif "Prefetch" in cmd_str:
             return _make_subprocess_result("31457280")  # 30 MB
-        elif "Local\\Temp" in cmd_str:
+        elif "%LOCALAPPDATA%\\Temp" in cmd_str:
             return _make_subprocess_result("41943040")  # 40 MB
         elif "Shell.Application" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB (Recycle Bin)
@@ -73,7 +73,7 @@ def _fake_run_large_wu_cache():
             return _make_subprocess_result("20971520")  # 20 MB
         elif "Prefetch" in cmd_str:
             return _make_subprocess_result("31457280")  # 30 MB
-        elif "Local\\Temp" in cmd_str:
+        elif "%LOCALAPPDATA%\\Temp" in cmd_str:
             return _make_subprocess_result("41943040")  # 40 MB
         elif "Shell.Application" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
@@ -95,7 +95,7 @@ def _fake_run_large_installer_cache():
             return _make_subprocess_result("1610612736")  # 1.5 GB
         elif "Prefetch" in cmd_str:
             return _make_subprocess_result("31457280")  # 30 MB
-        elif "Local\\Temp" in cmd_str:
+        elif "%LOCALAPPDATA%\\Temp" in cmd_str:
             return _make_subprocess_result("41943040")  # 40 MB
         elif "Shell.Application" in cmd_str:
             return _make_subprocess_result("10485760")  # 10 MB
@@ -111,16 +111,17 @@ def _fake_run_high_total():
         else:
             cmd_str = cmd
 
+        # Installer and Prefetch are not counted as space you can free up
         if "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
+            return _make_subprocess_result("2147483648")  # 2 GB
         elif "Installer" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
+            return _make_subprocess_result("10737418240")  # 10 GB, not counted
         elif "Prefetch" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
-        elif "Local\\Temp" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
+            return _make_subprocess_result("1073741824")  # 1 GB, not counted
+        elif "%LOCALAPPDATA%\\Temp" in cmd_str:
+            return _make_subprocess_result("2147483648")  # 2 GB
         elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("1610612736")  # 1.5 GB (total = 5.5 GB)
+            return _make_subprocess_result("1610612736")  # 1.5 GB (counted total = 5.5 GB)
         return _make_subprocess_result()
     return fake_run
 
@@ -181,8 +182,8 @@ def test_win_temp_files_powershell_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
         result = mod.check(_make_profile())
-    # Should not crash, just return empty findings
-    assert not result.has_issues
+    # Nothing could be measured: not "clean"
+    assert result.supported is False
 
 
 def test_win_temp_files_fix_is_informational():
@@ -204,3 +205,50 @@ def test_win_temp_files_all_locations_reported():
     location_types = {f.data.get("type") for f in result.findings}
     expected = {"total_reclaimable", "windows_update", "installer_cache", "prefetch", "user_temp", "recycle_bin"}
     assert expected == location_types
+
+
+def test_installer_folder_is_not_offered_as_something_to_delete():
+    """C:\\Windows\\Installer is needed to repair/uninstall programs; it was called safe to remove."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_large_installer_cache()):
+        result = mod.check(_make_profile())
+        fix = mod.fix(result, Mode.MANUAL)
+    f = [x for x in result.findings if x.data.get("type") == "installer_cache"][0]
+    assert "do not delete" in f.description.lower()
+    assert "safely removed" not in f.description
+    inst = [a for a in fix.actions if "Installer" in a.title][0]
+    assert "Do not delete" in inst.description
+    # Not part of the reclaimable total (50 MB WU + 40 MB temp + 10 MB bin)
+    total = [x for x in result.findings if x.data.get("type") == "total_reclaimable"][0]
+    assert total.data["size_bytes"] == (50 + 40 + 10) * 1024 * 1024
+
+
+def test_environment_variables_are_expanded_by_powershell_not_left_literal():
+    mod = _get_module()
+    seen = []
+    base = _fake_run_clean()
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        mod.check(_make_profile())
+    sized = [c for c in seen if "Get-ChildItem" in c]
+    assert sized and all("ExpandEnvironmentVariables" in c for c in sized)
+    assert not any("'$env:" in c for c in sized)
+
+
+def test_one_unreadable_folder_is_reported_not_zeroed():
+    mod = _get_module()
+    base = _fake_run_clean()
+
+    def run(cmd, **kw):
+        if "Prefetch" in " ".join(cmd):
+            return _make_subprocess_result("", "Access denied", 3)
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    cc = [f for f in result.findings if f.code == "performance.win_temp_files.couldnt_check"]
+    assert cc and "Prefetch" in cc[0].description

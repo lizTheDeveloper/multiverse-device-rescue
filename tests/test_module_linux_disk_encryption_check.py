@@ -137,3 +137,35 @@ def test_guidance_never_asks_for_a_passphrase(tmp_path):
     assert fix.executed_mutations == []
     text = " ".join(a.description for a in fix.actions)
     assert "never ask you for it" in text
+
+
+# Real `lsblk -P` of an Ubuntu "LVM + LUKS" install: root is /dev/mapper/ubuntu--vg-ubuntu--lv,
+# a logical volume on top of the crypt device. The name alone does not show encryption.
+LSBLK_LVM_ON_LUKS = (
+    'NAME="nvme0n1" KNAME="nvme0n1" PKNAME="" TYPE="disk" FSTYPE="" MOUNTPOINT=""\n'
+    'NAME="nvme0n1p3" KNAME="nvme0n1p3" PKNAME="nvme0n1" TYPE="part" FSTYPE="crypto_LUKS" MOUNTPOINT=""\n'
+    'NAME="dm_crypt-0" KNAME="dm-0" PKNAME="nvme0n1p3" TYPE="crypt" FSTYPE="LVM2_member" MOUNTPOINT=""\n'
+    'NAME="ubuntu--vg-ubuntu--lv" KNAME="dm-1" PKNAME="dm-0" TYPE="lvm" FSTYPE="ext4" MOUNTPOINT="/"\n'
+)
+LSBLK_PLAIN_LVM = (
+    'NAME="sda" KNAME="sda" PKNAME="" TYPE="disk" FSTYPE="" MOUNTPOINT=""\n'
+    'NAME="sda3" KNAME="sda3" PKNAME="sda" TYPE="part" FSTYPE="LVM2_member" MOUNTPOINT=""\n'
+    'NAME="ubuntu--vg-ubuntu--lv" KNAME="dm-0" PKNAME="sda3" TYPE="lvm" FSTYPE="ext4" MOUNTPOINT="/"\n'
+)
+LVM_MOUNTS = "/dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw 0 0\n"
+
+
+def test_lvm_on_luks_root_is_encrypted_not_reinstall_advice(tmp_path):
+    mod = _configure(_get_module(), tmp_path, LVM_MOUNTS)
+    with _patched(mod, lsblk=LSBLK_LVM_ON_LUKS):
+        result = mod.check(_profile())
+    codes = _codes(result)
+    assert "security.linux_disk_encryption_check.root_not_encrypted" not in codes
+    assert "security.linux_disk_encryption_check.encrypted" in codes
+
+
+def test_plain_lvm_root_is_still_unencrypted(tmp_path):
+    mod = _configure(_get_module(), tmp_path, LVM_MOUNTS)
+    with _patched(mod, lsblk=LSBLK_PLAIN_LVM):
+        result = mod.check(_profile())
+    assert "security.linux_disk_encryption_check.root_not_encrypted" in _codes(result)

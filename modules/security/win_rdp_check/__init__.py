@@ -34,12 +34,39 @@ class Module(ModuleBase):
 
         # Check if RDP is enabled
         rdp_enabled = self._is_rdp_enabled()
+        if rdp_enabled is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not say whether Remote Desktop is on, so it was "
+                    "not checked. That is not the same as it being off."
+                ),
+            )
         rdp_port = self._get_rdp_port()
         nla_enabled = self._is_nla_enabled()
 
         if rdp_enabled:
             # RDP is enabled - check NLA status
-            if not nla_enabled:
+            if nla_enabled is None:
+                findings.append(
+                    Finding(
+                        title="Remote Desktop is turned on",
+                        description=(
+                            "Your computer is set up to allow Remote Desktop connections, "
+                            "which lets someone control it from another device. This check "
+                            "could not read whether a login check is required first, so "
+                            "that part was not checked.\n\n"
+                            "What to do: If you don't use Remote Desktop, open Settings "
+                            "> System > Remote Desktop and turn it off."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.win_rdp_check.rdp_enabled_with_nla",
+                        data={"rdp_enabled": True, "nla_enabled": None, "rdp_port": rdp_port},
+                    )
+                )
+            elif not nla_enabled:
                 # RDP enabled without NLA is a critical security risk (brute force vulnerable)
                 findings.append(
                     Finding(
@@ -120,7 +147,7 @@ class Module(ModuleBase):
             rdp_enabled = finding.data.get("rdp_enabled", False)
             nla_enabled = finding.data.get("nla_enabled", False)
 
-            if rdp_enabled and not nla_enabled:
+            if rdp_enabled and nla_enabled is False:
                 # Suggest enabling NLA
                 actions.append(
                     Action(
@@ -137,7 +164,7 @@ class Module(ModuleBase):
                         error=None,
                     )
                 )
-            elif rdp_enabled and nla_enabled:
+            elif rdp_enabled:
                 # Suggest disabling RDP
                 actions.append(
                     Action(
@@ -167,103 +194,50 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _is_rdp_enabled(self) -> bool:
-        """Check if RDP is enabled via fDenyTSConnections registry value.
+    @staticmethod
+    def _reg_dword(key: str, name: str) -> int | None:
+        """A REG_DWORD from ``reg query``, or None if it could not be read.
 
-        fDenyTSConnections = 0 means RDP is ENABLED
-        fDenyTSConnections = 1 means RDP is DISABLED
+        ``reg query`` prints ``    fDenyTSConnections    REG_DWORD    0x0``.
         """
         try:
             result = subprocess.run(
-                [
-                    "reg", "query",
-                    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
-                    "/v", "fDenyTSConnections"
-                ],
+                ["reg", "query", key, "/v", name],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return False
-
-            # Parse output to find the REG_DWORD value
-            for line in result.stdout.splitlines():
-                if "fDenyTSConnections" in line and "REG_DWORD" in line:
-                    # Format: "    fDenyTSConnections    REG_DWORD    0x0"
-                    parts = line.split()
-                    if len(parts) >= 3:
-                        value_str = parts[-1]
-                        try:
-                            value = int(value_str, 16)
-                            return value == 0  # 0 means enabled
-                        except (ValueError, IndexError):
-                            pass
-            return False
         except (OSError, subprocess.SubprocessError):
-            return False
+            return None
+        if result.returncode != 0:
+            return None
+        for line in result.stdout.splitlines():
+            if name in line and "REG_DWORD" in line:
+                try:
+                    return int(line.split()[-1], 16)
+                except (ValueError, IndexError):
+                    return None
+        return None
 
-    def _is_nla_enabled(self) -> bool:
-        """Check if Network Level Authentication (NLA) is required.
+    def _is_rdp_enabled(self) -> bool | None:
+        """True if RDP is on (fDenyTSConnections = 0), False if off (1), None if unreadable."""
+        value = self._reg_dword(
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server", "fDenyTSConnections"
+        )
+        return None if value is None else value == 0
 
-        UserAuthentication = 1 means NLA is ENABLED
-        UserAuthentication = 0 means NLA is DISABLED
-        """
-        try:
-            result = subprocess.run(
-                [
-                    "reg", "query",
-                    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
-                    "/v", "UserAuthentication"
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return False
+    def _is_nla_enabled(self) -> bool | None:
+        """True if NLA is required (UserAuthentication = 1), None if unreadable."""
+        value = self._reg_dword(
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+            "UserAuthentication",
+        )
+        return None if value is None else value == 1
 
-            # Parse output to find the REG_DWORD value
-            for line in result.stdout.splitlines():
-                if "UserAuthentication" in line and "REG_DWORD" in line:
-                    # Format: "    UserAuthentication    REG_DWORD    0x1"
-                    parts = line.split()
-                    if len(parts) >= 3:
-                        value_str = parts[-1]
-                        try:
-                            value = int(value_str, 16)
-                            return value == 1  # 1 means enabled
-                        except (ValueError, IndexError):
-                            pass
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
-
-    def _get_rdp_port(self) -> int:
-        """Get the RDP port number (default is 3389)."""
-        try:
-            result = subprocess.run(
-                [
-                    "reg", "query",
-                    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
-                    "/v", "PortNumber"
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return 3389
-
-            # Parse output to find the REG_DWORD value
-            for line in result.stdout.splitlines():
-                if "PortNumber" in line and "REG_DWORD" in line:
-                    # Format: "    PortNumber    REG_DWORD    0xd3d" (which is 3389 in decimal)
-                    parts = line.split()
-                    if len(parts) >= 3:
-                        value_str = parts[-1]
-                        try:
-                            value = int(value_str, 16)
-                            return value
-                        except (ValueError, IndexError):
-                            pass
-            return 3389
-        except (OSError, subprocess.SubprocessError):
-            return 3389
+    def _get_rdp_port(self) -> int | None:
+        """The configured RDP port (3389 by default); None if it could not be read."""
+        return self._reg_dword(
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+            "PortNumber",
+        )

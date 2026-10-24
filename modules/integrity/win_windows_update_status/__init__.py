@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from datetime import datetime, timedelta
 from typing import Optional
@@ -26,11 +27,16 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "20s"
 
+    emits_codes = ["integrity.win_windows_update_status.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked: list[str] = []
 
         # Check Windows Update service status
         service_status = self._get_service_status()
+        if service_status is None:
+            not_checked.append("the Windows Update service setting")
         if service_status:
             if service_status.get("is_disabled"):
                 findings.append(
@@ -50,33 +56,18 @@ class Module(ModuleBase):
                         data={"check": "service_disabled"},
                     )
                 )
-            elif not service_status.get("is_running"):
-                findings.append(
-                    Finding(
-                        title="Windows Update service is stopped",
-                        description=(
-                            "The background service that handles updates is not currently "
-                            "running. "
-                            "This is often temporary and may resolve itself, but it means "
-                            "updates aren't being installed right now.\n\n"
-                            "What to do: Restart your computer. If updates still don't "
-                            "install, go to Settings > Windows Update and check for updates "
-                            "manually."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check": "service_not_running"},
-                    )
-                )
+            # A stopped service is normal: Windows starts it on demand.
 
         # Check if updates are paused
         pause_status = self._get_pause_status()
+        if pause_status is None:
+            not_checked.append("whether updates are paused")
         if pause_status and pause_status.get("is_paused"):
             findings.append(
                 Finding(
                     title="Windows Update is paused",
                     description=(
-                        f"Windows Update is currently paused until {pause_status.get('pause_expiry', 'unknown date')}. "
+                        f"Windows Update is currently paused until {pause_status.get('pause_expiry')}. "
                         "While paused, your computer will not download or install security fixes. "
                         "This is a common setting, but it leaves you vulnerable if left "
                         "on for a long time.\n\n"
@@ -91,22 +82,24 @@ class Module(ModuleBase):
 
         # Check last update install date
         last_update = self._get_last_update_date()
+        if last_update is None:
+            not_checked.append("when the last update was installed")
         if last_update:
             days_since_update = (datetime.now() - last_update).days
             if days_since_update > 90:
                 findings.append(
                     Finding(
-                        title=f"No security updates in {days_since_update} days",
+                        title=f"No update records in {days_since_update} days",
                         description=(
-                            f"Your last security update was installed {days_since_update} "
+                            f"The newest update Windows lists was installed {days_since_update} "
                             f"days ago ({last_update.date()}). "
-                            "This is a long time without protection against new threats. "
-                            "Your computer may be missing important fixes that protect "
-                            "your data.\n\n"
+                            "That is a long gap, so your computer may be missing "
+                            "fixes. (Windows does not list every kind of update here, "
+                            "so check Settings to be sure.)\n\n"
                             "What to do: Go to Settings > Windows Update and click 'Check "
                             "for updates' to install the missing patches."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         data={
                             "check": "no_recent_updates",
@@ -115,20 +108,20 @@ class Module(ModuleBase):
                         },
                     )
                 )
-            elif days_since_update > 30:
+            elif days_since_update > 45:
                 findings.append(
                     Finding(
-                        title=f"No security updates in {days_since_update} days",
+                        title=f"Last update was {days_since_update} days ago",
                         description=(
                             f"Your last security update was installed {days_since_update} "
                             f"days ago ({last_update.date()}). "
-                            "While not as urgent as a longer gap, it is a good idea to "
-                            "update soon to stay protected. "
+                            "Windows normally installs updates monthly, so it is "
+                            "worth checking for new ones. "
                             "This is a routine maintenance reminder.\n\n"
                             "What to do: Go to Settings > Windows Update and click 'Check "
                             "for updates' to get your computer up to date."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "stale_updates",
@@ -142,8 +135,7 @@ class Module(ModuleBase):
                     Finding(
                         title=f"Last update installed {days_since_update} days ago",
                         description=(
-                            f"Windows Update is current. Last update installed on {last_update.date()}. "
-                            "System is up to date with security patches."
+                            f"The newest update Windows lists was installed on {last_update.date()}."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -157,7 +149,9 @@ class Module(ModuleBase):
 
         # Check for pending updates
         pending_updates = self._get_pending_updates()
-        if pending_updates:
+        if pending_updates is None:
+            not_checked.append("whether updates are waiting to install")
+        if pending_updates and pending_updates.get("total_count", 0) > 0:
             mandatory_count = pending_updates.get("mandatory_count", 0)
             total_count = pending_updates.get("total_count", 0)
             if mandatory_count > 0:
@@ -203,13 +197,15 @@ class Module(ModuleBase):
 
         # Check for failed updates
         failed_updates = self._get_failed_updates()
+        if failed_updates is None:
+            not_checked.append("failed update attempts")
         if failed_updates and failed_updates.get("failure_count", 0) > 0:
             findings.append(
                 Finding(
-                    title=f"{failed_updates['failure_count']} recent update attempts failed",
+                    title=f"{failed_updates['failure_count']} update attempts failed in the last 30 days",
                     description=(
-                        f"Windows Update tried to install updates {failed_updates['failure_count']} "
-                        "time(s) recently but failed. "
+                        f"Windows Update logged {failed_updates['failure_count']} "
+                        "failed installs in the last 30 days. "
                         "This is usually a temporary glitch. "
                         "However, failed updates can sometimes block newer, important "
                         "security fixes.\n\n"
@@ -225,15 +221,29 @@ class Module(ModuleBase):
                 )
             )
 
-        # If no critical findings, add a summary info finding
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Some Windows Update checks could not run",
+                    description=(
+                        "These could not be read, so they were not checked: "
+                        + ", ".join(not_checked)
+                        + ". That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_windows_update_status.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
+                )
+            )
+
         if not findings:
             findings.append(
                 Finding(
-                    title="Windows Update status: Healthy",
+                    title="Windows Update status: no problems found",
                     description=(
-                        "Windows Update service is enabled and running. "
-                        "System is current with updates and no updates are pending. "
-                        "Security patch status is good."
+                        "Windows Update is not turned off or paused, nothing is waiting to "
+                        "install, and no failed installs were logged recently."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -404,129 +414,141 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_service_status(self) -> Optional[dict]:
-        """Check Windows Update service status via sc query wuauserv."""
-        try:
-            result = subprocess.run(
-                ["sc", "query", "wuauserv"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
+        """Windows Update service state and whether its startup type is Disabled.
 
-            output = result.stdout.lower()
-            # Check if service is disabled
-            if "disabled" in output:
-                return {"is_disabled": True, "is_running": False}
-            # Check if service is running
-            is_running = "running" in output
-            return {"is_disabled": False, "is_running": is_running}
+        ``sc query`` prints ``STATE : 4  RUNNING``; ``sc qc`` prints
+        ``START_TYPE : 4  DISABLED`` (2 automatic, 3 manual, 4 disabled).
+        """
+        try:
+            q = subprocess.run(
+                ["sc", "query", "wuauserv"],
+                capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+            c = subprocess.run(
+                ["sc", "qc", "wuauserv"],
+                capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if q.returncode != 0 or c.returncode != 0:
+            return None
+        state = re.search(r"STATE\s*:\s*(\d+)", q.stdout or "")
+        start = re.search(r"START_TYPE\s*:\s*(\d+)", (c.stdout or "") + (q.stdout or ""))
+        if not state or not start:
+            return None
+        return {
+            "is_disabled": start.group(1) == "4",
+            "is_running": state.group(1) == "4",
+        }
 
     def _get_pause_status(self) -> Optional[dict]:
-        """Check if Windows Update is paused via registry."""
+        """Whether updates are paused right now.
+
+        ``reg query`` prints ``PauseUpdatesExpiryTime    REG_SZ    2026-11-05T10:00:00Z``.
+        A missing value (exit 1) means not paused. A leftover value whose date has
+        passed is not a pause.
+        """
         try:
-            ps_cmd = (
-                'reg query "HKLM\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings" /v PauseUpdatesExpiryTime'
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
+                ["reg", "query",
+                 "HKLM\\SOFTWARE\\Microsoft\\WindowsUpdate\\UX\\Settings",
+                 "/v", "PauseUpdatesExpiryTime"],
+                capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and "PauseUpdatesExpiryTime" in result.stdout:
-                # Parse the timestamp
-                # Format: REG_DWORD 0x637a8d00
-                # This needs conversion from Windows FILETIME to datetime
-                # For now, just indicate it's paused
-                return {
-                    "is_paused": True,
-                    "pause_expiry": "configured date (check Settings for exact date)",
-                }
-            return {"is_paused": False}
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        out = result.stdout or ""
+        if result.returncode != 0:
+            err = ((result.stderr or "") + out).lower()
+            if "unable to find" in err or "was unable" in err:
+                return {"is_paused": False}
+            return None
+        m = re.search(r"PauseUpdatesExpiryTime\s+REG_SZ\s+(\S+)", out)
+        if not m:
+            return {"is_paused": False}
+        try:
+            expiry = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        now = datetime.now(expiry.tzinfo) if expiry.tzinfo else datetime.now()
+        if expiry <= now:
+            return {"is_paused": False}
+        return {"is_paused": True, "pause_expiry": expiry.date().isoformat()}
 
     def _get_last_update_date(self) -> Optional[datetime]:
-        """Get last update install date via PowerShell Get-HotFix."""
+        """Newest ``Get-HotFix`` install date, printed as yyyy-MM-dd."""
+        ps_cmd = (
+            "$h = Get-HotFix | Where-Object { $_.InstalledOn } | "
+            "Sort-Object InstalledOn -Descending | Select-Object -First 1; "
+            "if ($h) { $h.InstalledOn.ToString('yyyy-MM-dd') }"
+        )
         try:
-            ps_cmd = (
-                "(Get-HotFix | Sort-Object InstalledOn -Descending | "
-                "Select-Object -First 1).InstalledOn"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0 or not result.stdout.strip():
-                return None
-
-            # Parse the date from PowerShell output
-            date_str = result.stdout.strip()
-            try:
-                # PowerShell returns various formats, try common ones
-                for fmt in ["%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y", "%Y-%m-%d"]:
-                    try:
-                        return datetime.strptime(date_str, fmt)
-                    except ValueError:
-                        continue
-                # If no format matched, try parsing with datetime.fromisoformat
-                return datetime.fromisoformat(date_str)
-            except (ValueError, AttributeError):
-                return None
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        for line in (result.stdout or "").splitlines():
+            try:
+                return datetime.strptime(line.strip(), "%Y-%m-%d")
+            except ValueError:
+                continue
+        return None
 
     def _get_pending_updates(self) -> Optional[dict]:
-        """List pending updates via PowerShell."""
+        """List pending updates via PowerShell. An empty list is ``{total_count: 0}``."""
+        ps_cmd = (
+            "$u = @((New-Object -ComObject Microsoft.Update.Session)."
+            "CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0').Updates | "
+            "Select-Object Title, IsMandatory, MsrcSeverity, "
+            "@{N='Categories';E={(@($_.Categories | ForEach-Object { $_.Name })) -join ','}}); "
+            "if ($u.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $u }"
+        )
         try:
-            ps_cmd = (
-                "(New-Object -ComObject Microsoft.Update.Session)."
-                "CreateUpdateSearcher().Search('IsInstalled=0').Updates | "
-                "Select-Object Title, IsMandatory | ConvertTo-Json"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=15,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0 or not result.stdout.strip():
-                return None
-
-            return _parse_pending_updates(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not (result.stdout or "").strip():
+            return None
+        parsed = _parse_pending_updates(result.stdout)
+        if parsed is not None and parsed["total_count"] == 0:
+            return {"mandatory_count": 0, "total_count": 0, "updates": []}
+        return parsed
 
     def _get_failed_updates(self) -> Optional[dict]:
-        """Check for failed update installations in event log."""
+        """Failed installs (Windows Update client events 20 and 25) in the last 30 days."""
+        ps_cmd = (
+            "try { @(Get-WinEvent -FilterHashtable @{LogName='System'; "
+            "ProviderName='Microsoft-Windows-WindowsUpdateClient'; Id=20,25; "
+            "StartTime=(Get-Date).AddDays(-30)} -ErrorAction Stop).Count } "
+            "catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } "
+            "else { exit 1 } }"
+        )
         try:
-            ps_cmd = (
-                "Get-WinEvent -LogName System -FilterXPath "
-                '"*[System[Provider[@Name=\'Microsoft-Windows-WindowsUpdateClient\'] and (EventID=20 or EventID=25)]]" '
-                "-MaxEvents 10 -ErrorAction SilentlyContinue | Measure-Object | Select-Object Count"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            # Parse count from output
-            failure_count = _parse_event_count(result.stdout)
-            if failure_count and failure_count > 0:
-                return {"failure_count": failure_count}
-            return None
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0:
+            return None
+        count = _parse_event_count(result.stdout)
+        if count is None:
+            return None
+        return {"failure_count": count}
 
 
 def _parse_pending_updates(json_output: str) -> Optional[dict]:
@@ -545,7 +567,15 @@ def _parse_pending_updates(json_output: str) -> Optional[dict]:
 
         for update in data:
             title = update.get("Title", "Unknown")
-            is_mandatory = update.get("IsMandatory", False)
+            # IsMandatory is almost never set on security/cumulative updates, so classify
+            # by category or MSRC severity as well.
+            cats = str(update.get("Categories") or "").lower()
+            is_mandatory = bool(
+                update.get("IsMandatory", False)
+                or "security updates" in cats
+                or "critical updates" in cats
+                or update.get("MsrcSeverity")
+            )
             if is_mandatory:
                 mandatory_count += 1
             updates.append({"title": title, "is_mandatory": is_mandatory})
@@ -559,16 +589,12 @@ def _parse_pending_updates(json_output: str) -> Optional[dict]:
         return None
 
 
-def _parse_event_count(output: str) -> int:
-    """Extract count from PowerShell Measure-Object output."""
-    try:
-        for line in output.split("\n"):
-            if "count" in line.lower():
-                # Extract the number
-                parts = line.split()
-                for part in parts:
-                    if part.isdigit():
-                        return int(part)
-        return 0
-    except (ValueError, IndexError):
-        return 0
+def _parse_event_count(output: str) -> Optional[int]:
+    """Read a count: a bare integer line, or the ``Count / ----- / N`` table.
+
+    Returns None when no number is present (not 0).
+    """
+    for line in (output or "").splitlines():
+        if line.strip().isdigit():
+            return int(line.strip())
+    return None

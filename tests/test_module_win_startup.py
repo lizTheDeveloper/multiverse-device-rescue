@@ -26,18 +26,13 @@ def _get_module():
     return next(m for m in modules if m.name == "win_startup")
 
 
-def _startup_block(name: str) -> str:
-    return (
-        f"Caption={name}\r\n"
-        f"Command=C:\\Program Files\\{name}\\{name}.exe /background\r\n"
-        f"Location=HKU\\S-1-5-21-000\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n"
-        f"Name={name}\r\n"
-        f"User=DESKTOP\\annhoward\r\n"
-    )
-
-
 def _make_wmic_output(names: list[str]) -> str:
-    return "\r\n".join(_startup_block(n) for n in names)
+    """`Get-CimInstance Win32_StartupCommand | Select Name, Command | ConvertTo-Json`
+    (wmic is gone from current Windows 11)."""
+    import json
+    return json.dumps([
+        {"Name": n, "Command": f"C:\\Program Files\\{n}\\{n}.exe /background"} for n in names
+    ])
 
 
 def test_win_startup_discovered():
@@ -51,38 +46,49 @@ def test_win_startup_discovered():
 def test_win_startup_healthy_few_items():
     mod = _get_module()
     fake_result = MagicMock()
+    fake_result.returncode = 0
     fake_result.stdout = _make_wmic_output(["OneDrive", "Dropbox"])
     with patch("subprocess.run", return_value=fake_result):
         result = mod.check(_make_profile())
     assert not result.has_issues
 
 
-def test_win_startup_warning_threshold():
+def test_win_startup_ten_items_is_information_not_a_warning():
     mod = _get_module()
     fake_result = MagicMock()
-    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(5)])
+    fake_result.returncode = 0
+    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(10)])
     with patch("subprocess.run", return_value=fake_result):
         result = mod.check(_make_profile())
-    assert result.has_issues
+    assert result.findings[0].severity == Severity.INFO
+    assert result.findings[0].data["count"] == 10
+
+
+def test_win_startup_long_list_is_a_warning_never_critical():
+    mod = _get_module()
+    fake_result = MagicMock()
+    fake_result.returncode = 0
+    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(30)])
+    with patch("subprocess.run", return_value=fake_result):
+        result = mod.check(_make_profile())
     assert result.findings[0].severity == Severity.WARNING
-    assert result.findings[0].data["count"] == 5
+    assert result.findings[0].data["count"] == 30
 
 
-def test_win_startup_critical_threshold():
+def test_win_startup_listing_failure_is_not_few_items():
+    """Regression: missing wmic gave an empty list, i.e. 'nothing to report'."""
     mod = _get_module()
-    fake_result = MagicMock()
-    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(12)])
-    with patch("subprocess.run", return_value=fake_result):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert result.findings[0].severity == Severity.CRITICAL
-    assert result.findings[0].data["count"] == 12
+    with patch("subprocess.run", side_effect=OSError("no wmic")):
+        assert mod.check(_make_profile()).supported is False
+    with patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")):
+        assert mod.check(_make_profile()).supported is False
 
 
 def test_win_startup_fix_is_informational():
     mod = _get_module()
     fake_result = MagicMock()
-    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(6)])
+    fake_result.returncode = 0
+    fake_result.stdout = _make_wmic_output([f"App{i}" for i in range(12)])
     with patch("subprocess.run", return_value=fake_result):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.AUTO)

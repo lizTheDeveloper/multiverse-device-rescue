@@ -92,17 +92,20 @@ def test_check_with_orphaned_profiles(module, system_profile):
             "Special": False,
         },
     ]
-    user_accounts = set()  # No user accounts
+    # The machine's local accounts (same SID prefix, different account)
+    user_accounts = {"S-1-5-21-1234567890-1234567890-1234567890-1001"}
 
     with patch.object(module, "_get_user_profiles", return_value=profiles):
         with patch.object(module, "_get_user_accounts", return_value=user_accounts):
             with patch.object(module, "_get_directory_size_powershell", return_value=1 * 1024**3):
                 result = module.check(system_profile)
-                # Should have 2 findings: profiles list + orphaned profiles warning
+                # profiles list + orphaned profiles note (information, not a warning:
+                # it is a suggestion to review, never urgent)
                 assert len(result.findings) == 2
-                warning_finding = [f for f in result.findings if f.severity == Severity.WARNING][0]
-                assert "leftover" in warning_finding.title.lower()
-                assert warning_finding.data["type"] == "orphaned_profiles"
+                note = [f for f in result.findings if f.data.get("type") == "orphaned_profiles"][0]
+                assert note.severity == Severity.INFO
+                assert "leftover" in note.title.lower()
+                assert "nothing you need" in note.description
 
 
 def test_check_with_temp_profiles(module, system_profile):
@@ -111,7 +114,7 @@ def test_check_with_temp_profiles(module, system_profile):
 
     profiles = [
         {
-            "LocalPath": "C:\\Users\\TEMP123456",
+            "LocalPath": "C:\\Users\\TEMP.PC01",
             "SID": "S-1-5-21-1234567890-1234567890-1234567890-5000",
             "LastUseTime": recent_date.isoformat().replace("+00:00", "Z"),
             "Special": False,
@@ -176,11 +179,10 @@ def test_check_with_unused_profiles(module, system_profile):
         with patch.object(module, "_get_user_accounts", return_value=user_accounts):
             with patch.object(module, "_get_directory_size_powershell", return_value=3 * 1024**3):
                 result = module.check(system_profile)
-                # Should have 2 findings: profiles list + unused profiles warning
                 assert len(result.findings) == 2
-                warning_finding = [f for f in result.findings if f.severity == Severity.WARNING][0]
-                assert "unused" in warning_finding.title.lower()
-                assert warning_finding.data["type"] == "unused_profiles"
+                note = [f for f in result.findings if f.data.get("type") == "unused_profiles"][0]
+                assert note.severity == Severity.INFO
+                assert "unused" in note.title.lower()
 
 
 def test_check_skips_special_profiles(module, system_profile):
@@ -360,7 +362,71 @@ def test_user_accounts_handles_a_single_user(module):
 
 
 def test_user_accounts_survives_unexpected_json(module):
-    """A check must degrade to "no accounts known", never raise."""
+    """A check must degrade to "accounts not readable" (None), never raise."""
     completed = MagicMock(returncode=0, stdout='"just a string"')
     with patch("subprocess.run", return_value=completed):
-        assert module._get_user_accounts() == set()
+        assert module._get_user_accounts() is None
+
+
+LOCAL = "S-1-5-21-1234567890-1234567890-1234567890"
+
+
+def _run_check(module, system_profile, profiles, accounts):
+    with patch.object(module, "_get_user_profiles", return_value=profiles):
+        with patch.object(module, "_get_user_accounts", return_value=accounts):
+            with patch.object(module, "_get_directory_size_powershell", return_value=1024**3):
+                return module.check(system_profile)
+
+
+def _prof(path, sid, **kw):
+    d = {"LocalPath": path, "SID": sid, "LastUseTime": "", "Special": False}
+    d.update(kw)
+    return d
+
+
+def test_unreadable_account_list_does_not_mark_every_profile_leftover(module, system_profile):
+    """Regression: when Get-LocalUser failed, every profile (even the signed-in one) was 'leftover'."""
+    result = _run_check(module, system_profile, [_prof("C:\\Users\\me", LOCAL + "-1001")], None)
+    assert not any(f.data.get("type") == "orphaned_profiles" for f in result.findings)
+    assert any(f.code == "performance.win_user_profiles.couldnt_check" for f in result.findings)
+
+
+def test_work_and_school_profiles_are_not_leftovers(module, system_profile):
+    profiles = [
+        _prof("C:\\Users\\me", LOCAL + "-1001"),
+        _prof("C:\\Users\\corp.user", "S-1-5-21-555-666-777-4242"),  # domain account
+        _prof("C:\\Users\\aad.user", "S-1-12-1-1111-2222-3333-4444"),  # Entra ID account
+    ]
+    result = _run_check(module, system_profile, profiles, {LOCAL + "-1001"})
+    assert not any(f.data.get("type") == "orphaned_profiles" for f in result.findings)
+
+
+def test_loaded_profile_is_never_a_leftover(module, system_profile):
+    profiles = [_prof("C:\\Users\\me", LOCAL + "-1009", Loaded=True)]
+    result = _run_check(module, system_profile, profiles, {LOCAL + "-1001"})
+    assert not any(f.data.get("type") == "orphaned_profiles" for f in result.findings)
+
+
+def test_folder_with_temp_in_its_name_is_not_a_temporary_profile(module, system_profile):
+    profiles = [_prof("C:\\Users\\Temple", LOCAL + "-1001")]
+    result = _run_check(module, system_profile, profiles, {LOCAL + "-1001"})
+    assert not any(f.data.get("type") == "temp_profiles" for f in result.findings)
+
+
+def test_ps51_date_format_for_last_use_is_read(module, system_profile):
+    ms = int((datetime.now(timezone.utc) - timedelta(days=400)).timestamp() * 1000)
+    profiles = [_prof("C:\\Users\\old", LOCAL + "-1001", LastUseTime=f"/Date({ms})/")]
+    result = _run_check(module, system_profile, profiles, {LOCAL + "-1001"})
+    assert any(f.data.get("type") == "unused_profiles" for f in result.findings)
+
+
+def test_profile_listing_failure_is_not_clean(module, system_profile):
+    with patch.object(module, "_get_user_profiles", return_value=None):
+        result = module.check(system_profile)
+    assert result.supported is False
+
+
+def test_size_that_could_not_be_measured_is_not_zero(module):
+    import subprocess
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("powershell", 120)):
+        assert module._get_directory_size_powershell("C:\\Users\\x") is None

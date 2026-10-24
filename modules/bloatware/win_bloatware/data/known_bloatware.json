@@ -23,14 +23,14 @@
   {
     "name": "Disney Magic Kingdoms",
     "publisher_pattern": "Disney",
-    "app_pattern": "disney",
+    "app_pattern": "disneymagickingdoms",
     "description": "Disney game often pre-installed on Windows systems.",
     "estimated_resource_savings": "600 MB disk space"
   },
   {
     "name": "March of Empires",
     "publisher_pattern": "Playa Games",
-    "app_pattern": "march",
+    "app_pattern": "marchofempires",
     "description": "Strategy game that may be pre-installed as bloatware.",
     "estimated_resource_savings": "500 MB disk space"
   },
@@ -58,14 +58,14 @@
   {
     "name": "People",
     "publisher_pattern": "Microsoft",
-    "app_pattern": "people",
+    "app_pattern": "microsoft.people",
     "description": "Contacts management app; functionality is available in Outlook.",
     "estimated_resource_savings": "150 MB disk space"
   },
   {
     "name": "Xbox App",
     "publisher_pattern": "Microsoft",
-    "app_pattern": "xbox",
+    "app_pattern": "xboxapp",
     "description": "Xbox gaming platform; unnecessary on non-gaming PCs.",
     "estimated_resource_savings": "1.5 GB disk space"
   },

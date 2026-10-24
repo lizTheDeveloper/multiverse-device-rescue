@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 from rescue.models import (
@@ -28,8 +29,17 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
-        output = self._run_wmic()
-        for caption, size, free in _parse_logicaldisk_output(output):
+        drives = self._get_drives()
+        if drives is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not report the drives' free space, so disk space "
+                    "was not checked. That is not the same as plenty of room."
+                ),
+            )
+        for caption, size, free in drives:
             if size == 0:
                 continue
             used = size - free
@@ -42,6 +52,7 @@ class Module(ModuleBase):
                 findings.append(
                     self._make_finding(caption, size, used, free, used_pct, Severity.WARNING)
                 )
+
         return CheckResult(module_name=self.name, findings=findings)
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
@@ -53,8 +64,7 @@ class Module(ModuleBase):
                     description=(
                         f"Drive is {finding.data.get('used_pct_str', '?')} full. "
                         f"Free: {_fmt_bytes(finding.data.get('free_bytes', 0))}. "
-                        "Consider running Disk Cleanup (cleanmgr.exe) or the "
-                        "win_startup module to free space."
+                        "Consider running Disk Cleanup (cleanmgr.exe) to free space."
                     ),
                     risk_level=RiskLevel.SAFE,
                     success=True,
@@ -62,16 +72,41 @@ class Module(ModuleBase):
             )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _run_wmic(self) -> str:
+    def _get_drives(self) -> list[tuple[str, int, int]] | None:
+        """Fixed drives as (letter, size, free), or None if Windows would not say.
+
+        ``wmic`` was removed from current Windows 11, so this asks CIM for local
+        fixed disks (DriveType 3). An empty list is a real "no fixed drives".
+        """
+        ps = (
+            "ConvertTo-Json -InputObject @(Get-CimInstance Win32_LogicalDisk "
+            "-Filter 'DriveType=3' | Select-Object DeviceID, Size, FreeSpace)"
+        )
         try:
             result = subprocess.run(
-                ["wmic", "logicaldisk", "get", "size,freespace,caption"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
         except (OSError, subprocess.SubprocessError):
-            return ""
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        drives = []
+        for row in data if isinstance(data, list) else []:
+            try:
+                drives.append((str(row["DeviceID"]), int(row["Size"] or 0), int(row["FreeSpace"] or 0)))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return drives
 
     def _make_finding(
         self, caption: str, size: int, used: int, free: int, used_pct: float, severity: Severity

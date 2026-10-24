@@ -8,6 +8,20 @@ from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
 from rescue.registry import discover_modules
 
 
+# Real shapes: `netsh winsock show catalog` blocks and `reg query` subkeys
+BLOCK = (
+    "Winsock Catalog Provider Entry\n"
+    "------------------------------------------------------\n"
+    "Entry Type:                         Base Service Provider\n"
+    "Description:                        MSAFD Provider {i} [TCP/IP]\n"
+    "Catalog Entry ID:                   {i}\n\n"
+)
+ENTRY = (
+    "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Winsock2\\Parameters\\"
+    "Protocol_Catalog9\\Catalog_Entries\\0000000000{i:02d}\n"
+)
+
+
 def _make_profile():
     return SystemProfile(
         platform=Platform.WIN32,
@@ -46,8 +60,7 @@ def _fake_run_healthy_stack():
             # Return output with normal provider count (15)
             output = ""
             for i in range(15):
-                output += f"Item : {i}\n"
-                output += f"Entry Name : Protocol_{i}\n"
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             # Return healthy TCP/IP parameters (no unusual mods)
@@ -58,7 +71,7 @@ def _fake_run_healthy_stack():
             # Return normal entry count (8)
             output = ""
             for i in range(8):
-                output += f"Entry_{i}\n"
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Running\n")
@@ -80,9 +93,8 @@ def _fake_run_winsock_contaminated():
         if "netsh" in cmd_str and "winsock" in cmd_str and "catalog" in cmd_str:
             # Return output with excessive provider count (35 - suggests LSP contamination)
             output = ""
-            for i in range(35):
-                output += f"Item : {i}\n"
-                output += f"Entry Name : Protocol_{i}\n"
+            for i in range(60):
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             return _make_subprocess_result(
@@ -91,7 +103,7 @@ def _fake_run_winsock_contaminated():
         elif "reg" in cmd_str and "Protocol_Catalog9" in cmd_str:
             output = ""
             for i in range(8):
-                output += f"Entry_{i}\n"
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Running\n")
@@ -113,7 +125,7 @@ def _fake_run_dns_stopped():
         if "netsh" in cmd_str and "winsock" in cmd_str and "catalog" in cmd_str:
             output = ""
             for i in range(15):
-                output += f"Item : {i}\n"
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             return _make_subprocess_result(
@@ -122,7 +134,7 @@ def _fake_run_dns_stopped():
         elif "reg" in cmd_str and "Protocol_Catalog9" in cmd_str:
             output = ""
             for i in range(8):
-                output += f"Entry_{i}\n"
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Stopped\n")
@@ -144,7 +156,7 @@ def _fake_run_dhcp_stopped():
         if "netsh" in cmd_str and "winsock" in cmd_str and "catalog" in cmd_str:
             output = ""
             for i in range(15):
-                output += f"Item : {i}\n"
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             return _make_subprocess_result(
@@ -153,7 +165,7 @@ def _fake_run_dhcp_stopped():
         elif "reg" in cmd_str and "Protocol_Catalog9" in cmd_str:
             output = ""
             for i in range(8):
-                output += f"Entry_{i}\n"
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Running\n")
@@ -175,7 +187,7 @@ def _fake_run_tcp_params_modified():
         if "netsh" in cmd_str and "winsock" in cmd_str and "catalog" in cmd_str:
             output = ""
             for i in range(15):
-                output += f"Item : {i}\n"
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             # Return output with unusual TCP/IP parameters
@@ -187,7 +199,7 @@ def _fake_run_tcp_params_modified():
         elif "reg" in cmd_str and "Protocol_Catalog9" in cmd_str:
             output = ""
             for i in range(8):
-                output += f"Entry_{i}\n"
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Running\n")
@@ -258,10 +270,10 @@ def test_win_network_reset_winsock_contaminated():
         f
         for f in result.findings
         if f.data.get("check_type") == "winsock_catalog"
-        and f.severity == Severity.WARNING
+        and f.severity == Severity.INFO
     ]
     assert len(winsock_warnings) > 0
-    assert "changed manually" in winsock_warnings[0].title.lower() or "35" in winsock_warnings[0].title
+    assert "60" in winsock_warnings[0].title
 
 
 def test_win_network_reset_dns_stopped():
@@ -366,8 +378,8 @@ def test_win_network_reset_fix_multiple_warnings():
 
         if "netsh" in cmd_str and "winsock" in cmd_str and "catalog" in cmd_str:
             output = ""
-            for i in range(35):
-                output += f"Item : {i}\n"
+            for i in range(60):
+                output += BLOCK.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "reg" in cmd_str and "Tcpip" in cmd_str:
             return _make_subprocess_result(
@@ -376,8 +388,8 @@ def test_win_network_reset_fix_multiple_warnings():
             )
         elif "reg" in cmd_str and "Protocol_Catalog9" in cmd_str:
             output = ""
-            for i in range(25):
-                output += f"Entry_{i}\n"
+            for i in range(60):
+                output += ENTRY.format(i=i)
             return _make_subprocess_result(stdout=output)
         elif "powershell" in cmd_str and "Dnscache" in cmd_str:
             return _make_subprocess_result(stdout="Stopped\n")
@@ -398,3 +410,27 @@ def test_win_network_reset_fix_multiple_warnings():
 
     # All actions should succeed
     assert fix.all_succeeded
+
+
+def test_normal_catalog_is_counted_from_real_blocks_not_zero():
+    """Regression: 'Item : ' never appears in real output, so the count was always 0."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_healthy_stack()):
+        result = mod.check(_make_profile())
+    info = [f for f in result.findings if f.data.get("check_type") == "winsock_catalog_info"]
+    assert info and info[0].data["provider_count"] == 15
+
+
+def test_registry_subkeys_are_counted_for_leftover_entries():
+    mod = _get_module()
+    base = _fake_run_healthy_stack()
+
+    def run(cmd, **kw):
+        if "Protocol_Catalog9" in " ".join(cmd):
+            return _make_subprocess_result(stdout="".join(ENTRY.format(i=i) for i in range(60)))
+        return base(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    f = [f for f in result.findings if f.data.get("check_type") == "lsp_entries"]
+    assert f and f[0].data["entry_count"] == 60 and f[0].severity == Severity.INFO

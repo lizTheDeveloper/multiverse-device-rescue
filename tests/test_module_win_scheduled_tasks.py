@@ -210,7 +210,9 @@ def test_win_scheduled_tasks_no_output():
 
     with patch("subprocess.run", side_effect=failed_run):
         result = mod.check(_make_profile())
-    assert not result.has_issues
+    # The listing failed: that is "couldn't check", not "clean"
+    assert result.supported is False
+    assert "not the same as a clean result" in result.unsupported_reason
 
 
 def test_win_scheduled_tasks_lists_tasks():
@@ -366,3 +368,51 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_scheduled_tasks.") for c in declared)
+
+
+def test_command_works_on_windows_powershell_5_1():
+    """`ConvertTo-Json -AsArray` is PowerShell 7 only and fails on the PowerShell 5.1
+    every Windows PC ships with; the command must not use it."""
+    mod = _get_module()
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(" ".join(cmd))
+        r = MagicMock(); r.returncode = 0; r.stderr = ""; r.stdout = EMPTY_TASKS
+        return r
+
+    with patch("subprocess.run", side_effect=run):
+        result = mod.check(_make_profile())
+    assert seen and "-AsArray" not in seen[0]
+    assert result.supported is not False
+
+
+def test_unparseable_output_is_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("Get-ScheduledTask : something broke")):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_abbreviated_encoded_flag_is_detected():
+    mod = _get_module()
+    task = json.dumps([{
+        "TaskName": "Sneaky", "TaskPath": "\\X\\", "State": "Ready",
+        "Actions": [{"Execute": "powershell.exe",
+                     "Arguments": "-NoP -W Hidden -ec SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQA"}],
+    }])
+    with patch("subprocess.run", side_effect=_fake_run(task)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "encoded_command" for f in result.findings)
+
+
+def test_google_updater_in_appdata_is_not_flagged():
+    mod = _get_module()
+    task = json.dumps([{
+        "TaskName": "GoogleUpdateTaskUserS-1-5-21-1-2-3-1001Core", "TaskPath": "\\", "State": "Ready",
+        "Actions": [{"Execute": "C:\\Users\\u\\AppData\\Local\\Google\\Update\\GoogleUpdate.exe",
+                     "Arguments": "/c"}],
+    }])
+    with patch("subprocess.run", side_effect=_fake_run(task)):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)

@@ -5,12 +5,10 @@ platforms: [windows]
 remediates:
   - security.win_autorun.autorun_enabled
   - security.win_autorun.autorun_disabled_full
-  - security.win_autorun.autorun_partial
   - security.win_autorun.autoplay_enabled
   - security.win_autorun.autoplay_disabled
 steps_for:
   security.win_autorun.autorun_enabled: [1]
-  security.win_autorun.autorun_partial: [1]
   security.win_autorun.autoplay_enabled: [2]
 automatable_steps: []
 human_only_steps: [1, 2]
@@ -27,7 +25,7 @@ delete here since no files are touched, just policy values.
 ## Step 1: Turn off automatic program execution from USB drives
 
 If the finding reports AutoRun is enabled, or only partially disabled
-(a `NoDriveTypeAutoRun` value other than `0x91`), removable USB drives can
+(a `NoDriveTypeAutoRun` value other than `0x91` or `0xFF`; Windows's own default is already safe for USB sticks, so this matters mainly for CD/DVD discs), removable USB drives can
 trigger automatic code execution when connected — a technique historically
 used by worms like Conficker and Stuxnet, and still relevant for targeted
 USB-drop attacks.
@@ -38,13 +36,13 @@ USB-drop attacks.
 2. Set the policy to fully disable AutoRun for all drive types via an
    elevated prompt: `reg add
    "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" /v
-   NoDriveTypeAutoRun /t REG_DWORD /d 0x91 /f`.
+   NoDriveTypeAutoRun /t REG_DWORD /d 0xFF /f`.
 3. Alternatively via Group Policy Editor (`gpedit.msc`, Windows Pro/
    Enterprise only): Computer Configuration → Administrative Templates →
    Windows Components → AutoPlay Policies → "Turn off AutoPlay" → Enabled,
    "All drives".
 4. Re-run the scan to confirm the policy now reports as fully disabled
-   (`0x91`).
+   (`0xFF`).
 
 ## Step 2: Stop Windows from automatically opening new devices
 
@@ -64,6 +62,6 @@ malware execution (e.g. a disguised "Open folder to view files" prompt).
 
 ## Already secure
 
-If the scan reports AutoRun fully disabled (`0x91`) and/or AutoPlay
+If the scan reports AutoRun fully disabled (`0x91` or `0xFF`) and/or AutoPlay
 disabled, no action is needed for those settings — that's the secure
 baseline this walkthrough aims for.

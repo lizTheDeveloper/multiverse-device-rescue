@@ -1,5 +1,4 @@
-import csv
-import io
+import json
 import re
 import subprocess
 from datetime import datetime, timedelta
@@ -28,9 +27,9 @@ class Module(ModuleBase):
     estimated_duration = "10s"
 
     emits_codes = [
-        "security.win_scheduled_tasks_security.enumeration_failed",
         "security.win_scheduled_tasks_security.encoded_powershell",
         "security.win_scheduled_tasks_security.temp_path_system",
+        "security.win_scheduled_tasks_security.temp_path_user",
         "security.win_scheduled_tasks_security.non_microsoft_system",
         "security.win_scheduled_tasks_security.frequent_schedule",
         "security.win_scheduled_tasks_security.recent_boot_logon",
@@ -42,18 +41,15 @@ class Module(ModuleBase):
         findings = []
         tasks = self._get_scheduled_tasks()
 
-        if not tasks:
-            findings.append(
-                Finding(
-                    title="Could not list your scheduled tasks",
-                    description="Could not retrieve scheduled tasks. This may be a permission issue.",
-                    severity=Severity.INFO,
-                    category=self.category,
-                    code="security.win_scheduled_tasks_security.enumeration_failed",
-                    data={},
-                )
+        if tasks is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the scheduled tasks, so they were not "
+                    "checked. That is not the same as a clean result."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         total_count = len(tasks)
         recent_tasks = []
@@ -61,17 +57,28 @@ class Module(ModuleBase):
 
         # Analyze each task
         for task in tasks:
-            task_name = task.get("TaskName", "Unknown")
+            task_name = task.get("TaskName", "") or "(unnamed task)"
             task_path = task.get("TaskPath", "")
-            command = task.get("Task To Run", "").strip('"')  # Remove quotes from CSV
+            command = task.get("Task To Run", "").strip('"')
             run_as_user = task.get("RunAsUser", "").strip('"')
             created_date_str = task.get("Created", "").strip('"')
-            status = task.get("Status", "Unknown")
             schedule = task.get("ScheduleType", "").strip('"')
             attributes = task.get("Attributes", "").strip('"')
 
-            # Skip Microsoft-owned tasks
-            if self._is_microsoft_task(task_name, task_path, run_as_user, command):
+            # A disabled task does not run, so it is not a present risk.
+            if task.get("Status", "").lower() == "disabled":
+                continue
+
+            # Skip Microsoft-owned tasks and well-known updaters, unless they run
+            # something from a temp/download folder or use an encoded command.
+            # Only a task whose program is a Windows/Program Files binary is skipped;
+            # a task registered under \\Microsoft\\ that runs something else is examined.
+            if self._is_microsoft_task(task_name, task_path, run_as_user, command) and \
+                    self._is_installed_program_path(command) and not (
+                self._is_temp_path(command) or self._has_encoded_powershell(command)
+            ):
+                continue
+            if self._is_known_vendor_task(task_name, command):
                 continue
 
             # Check for encoded PowerShell (CRITICAL)
@@ -104,7 +111,7 @@ class Module(ModuleBase):
                 )
 
             # Check for temp directory execution as SYSTEM (CRITICAL)
-            elif self._is_temp_path(command) and run_as_user == "SYSTEM":
+            elif self._is_temp_path(command) and self._runs_as_system(run_as_user):
                 suspicious_tasks.append(task)
                 findings.append(
                     Finding(
@@ -131,16 +138,43 @@ class Module(ModuleBase):
                 )
 
             # Check for non-Microsoft SYSTEM tasks (WARNING)
-            elif run_as_user == "SYSTEM":
+            # Any other account running a program from Temp/Downloads/AppData/Public
+            elif self._is_temp_path(command):
+                suspicious_tasks.append(task)
+                findings.append(
+                    Finding(
+                        title=f"A task runs a file from a temp or download folder: {task_name}",
+                        description=(
+                            f"The task '{task_name}' runs a file from a temporary, "
+                            "download or user-profile folder. Installed programs normally "
+                            "live in Program Files, so this is a pattern often used by "
+                            f"unwanted software to keep running. Command: {command[:200]}\n\n"
+                            "What to do: Open Task Scheduler, find this task, and check "
+                            "whether you recognize the program. If you do not, right-click "
+                            "it and choose Disable."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.win_scheduled_tasks_security.temp_path_user",
+                        data={
+                            "task_name": task_name,
+                            "task_path": task_path,
+                            "command": command,
+                            "run_as_user": run_as_user,
+                        },
+                    )
+                )
+
+            elif self._runs_as_system(run_as_user) and not self._is_installed_program_path(command):
                 suspicious_tasks.append(task)
                 findings.append(
                     Finding(
                         title=f"A non-Microsoft task runs with full SYSTEM access: {task_name}",
                         description=(
                             f"The task '{task_name}' is running with the highest level "
-                            "of computer access (SYSTEM), but it is not a standard Microsoft "
-                            "task. While some third-party software does this, it is unusual "
-                            "and can be a sign of unwanted software trying to gain control. "
+                            "of computer access (SYSTEM), and the program it runs is not in "
+                            "Program Files or Windows. While some software does this, it is "
+                            "unusual and can be a sign of unwanted software trying to gain control. "
                             f"Command: {command[:100]}...\n\n"
                             "What to do: Open Task Scheduler, find this task, and check "
                             "if you recognize the software. If you do not, right-click it "
@@ -199,7 +233,7 @@ class Module(ModuleBase):
                             "if you installed the software recently. If you do not recognize "
                             "it, right-click the task and choose Disable."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="security.win_scheduled_tasks_security.recent_boot_logon",
                         data={
@@ -300,75 +334,136 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_scheduled_tasks(self) -> list[dict[str, str]]:
-        """Get all scheduled tasks via schtasks command.
+    # Language-independent: Get-ScheduledTask returns the same property names on
+    # every Windows language, unlike `schtasks /fo CSV`, whose column titles are
+    # translated and which has no creation date or hidden flag.
+    _PS_LIST_TASKS = (
+        "$t = @(Get-ScheduledTask | ForEach-Object { "
+        "$trg = @($_.Triggers | ForEach-Object { [pscustomobject]@{ "
+        "Type = $_.CimClass.CimClassName; Interval = [string]$_.Repetition.Interval } }); "
+        "$act = @($_.Actions | ForEach-Object { "
+        "(([string]$_.Execute) + ' ' + ([string]$_.Arguments)).Trim() }); "
+        "[pscustomobject]@{ TaskName = $_.TaskName; TaskPath = $_.TaskPath; "
+        "State = [string]$_.State; RunAs = [string]$_.Principal.UserId; "
+        "Created = [string]$_.Date; Hidden = [bool]$_.Settings.Hidden; "
+        "Actions = $act; Triggers = $trg } }); "
+        "ConvertTo-Json -InputObject $t -Depth 4 -Compress"
+    )
 
-        Returns a list of task dicts with keys from CSV output.
-        """
+    def _get_scheduled_tasks(self) -> list[dict[str, str]] | None:
+        """List scheduled tasks, or None if Windows would not list them."""
         try:
             result = subprocess.run(
-                ["schtasks", "/query", "/fo", "CSV", "/v"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", self._PS_LIST_TASKS],
                 capture_output=True,
                 text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return []
-            return self._parse_schtasks_csv(result.stdout)
         except (OSError, subprocess.SubprocessError):
-            return []
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return self._parse_tasks_json(result.stdout)
 
-    def _parse_schtasks_csv(self, csv_output: str) -> list[dict[str, str]]:
-        """Parse schtasks CSV output into list of dicts.
+    @staticmethod
+    def _interval_minutes(iso: str) -> int | None:
+        """Minutes in an ISO 8601 duration such as PT5M, PT1H or P0DT0H5M."""
+        m = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", (iso or "").strip())
+        if not m or not any(m.groups()):
+            return None
+        d, h, mi, sec = (int(g) if g else 0 for g in m.groups())
+        return d * 1440 + h * 60 + mi + (1 if sec and not (d or h or mi) else 0)
 
-        The CSV has headers like: HostName, TaskName, Next Run Time, Status, etc.
-        """
-        tasks = []
+    def _parse_tasks_json(self, output: str) -> list[dict[str, str]] | None:
+        """Turn Get-ScheduledTask JSON into task dicts; None if unparseable."""
         try:
-            # Use StringIO to treat the output as a file-like object
-            csv_file = io.StringIO(csv_output)
-            reader = csv.DictReader(csv_file)
-            if reader.fieldnames is None:
-                return []
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None
+        tasks = []
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            actions = row.get("Actions") or []
+            if isinstance(actions, str):
+                actions = [actions]
+            triggers = row.get("Triggers") or []
+            if isinstance(triggers, dict):
+                triggers = [triggers]
+            parts = []
+            for trg in triggers:
+                kind = str(trg.get("Type", ""))
+                if "Logon" in kind:
+                    parts.append("At logon")
+                elif "Boot" in kind:
+                    parts.append("At startup")
+                minutes = self._interval_minutes(str(trg.get("Interval", "")))
+                if minutes:
+                    parts.append(f"Repeat every {minutes} min")
+            tasks.append(
+                {
+                    "TaskName": row.get("TaskName", ""),
+                    "TaskPath": row.get("TaskPath", ""),
+                    "Task To Run": " | ".join(a for a in actions if a),
+                    "RunAsUser": row.get("RunAs", "") or "",
+                    "Created": row.get("Created", "") or "",
+                    "Status": row.get("State", "") or "",
+                    "ScheduleType": ", ".join(parts),
+                    "Attributes": "Hidden" if row.get("Hidden") else "",
+                }
+            )
+        return tasks
 
-            for row in reader:
-                if row:  # Skip empty rows
-                    tasks.append(row)
-            return tasks
-        except (csv.Error, ValueError):
-            return []
+    @staticmethod
+    def _runs_as_system(run_as_user: str) -> bool:
+        return run_as_user.strip().upper() in ("SYSTEM", "NT AUTHORITY\\SYSTEM", "S-1-5-18")
+
+    def _is_installed_program_path(self, command: str) -> bool:
+        """True if the program lives in Program Files or Windows (where an installer puts it)."""
+        c = command.strip().strip('"').lower().replace("/", "\\")
+        return c.startswith((
+            "c:\\program files\\", "c:\\program files (x86)\\", "c:\\windows\\",
+            "%windir%\\", "%systemroot%\\", "%programfiles%\\", "%programfiles(x86)%\\",
+            "cmd.exe", "powershell.exe", "wscript.exe", "rundll32.exe", "schtasks.exe",
+        )) and not self._has_encoded_powershell(command)
+
+    @staticmethod
+    def _is_known_vendor_task(task_name: str, command: str) -> bool:
+        """A few mainstream per-user updaters run from AppData by design.
+
+        Both the task name and the program location must match, so a task that
+        merely borrows the name is still examined.
+        """
+        n = task_name.lower()
+        c = command.lower()
+        pairs = (
+            ("googleupdate", "\\google\\update\\"),
+            ("microsoftedgeupdate", "\\microsoft\\edgeupdate\\"),
+            ("onedrive", "\\microsoft\\onedrive\\"),
+            ("dropbox", "\\dropbox\\update\\"),
+        )
+        return any(n.startswith(name) and path in c for name, path in pairs)
 
     def _is_microsoft_task(self, task_name: str, task_path: str, run_as_user: str, command: str) -> bool:
-        """Check if a task is owned by Microsoft and safe to ignore."""
-        # Microsoft-owned tasks
-        microsoft_prefixes = [
-            "Microsoft\\",
-            "\\Microsoft",
-            "Windows",
-            "UpdateOrchestrator",
-            "OneDrive",
-            "Defender",
-        ]
+        """True for tasks in Windows' own \\Microsoft\\ task folder.
 
-        full_path = f"{task_path}\\{task_name}".lower()
-
-        for prefix in microsoft_prefixes:
-            if prefix.lower() in full_path:
-                return True
-
-        # Check for Microsoft-owned binaries
-        if "C:\\Windows\\System32" in command or "C:\\Windows\\SysWOW64" in command:
-            if "\\Microsoft\\" in command or "\\Windows\\" in command:
-                return True
-
-        return False
+        A task merely *named* "Windows..." or "Defender..." is not Microsoft's.
+        """
+        return task_path.lower().startswith("\\microsoft\\")
 
     def _has_encoded_powershell(self, command: str) -> bool:
         """Check if command uses encoded PowerShell."""
         patterns = [
-            r"-enc\s",
-            r"-encodedcommand\s",
-            r"-e\s+[A-Za-z0-9+/=]{50,}",  # Suspicious base64-like encoding
+            # PowerShell accepts -e, -ec, -enc ... -EncodedCommand followed by base64
+            r"-e(?:c|nc\w*)?\s+[A-Za-z0-9+/=]{16,}",
         ]
+        if "powershell" not in command.lower() and "pwsh" not in command.lower():
+            return False
         for pattern in patterns:
             if re.search(pattern, command, re.IGNORECASE):
                 return True
@@ -382,6 +477,8 @@ class Module(ModuleBase):
             r"\\temp\\",
             r"AppData\\Local\\Temp",
             r"AppData\\Local\\temp",
+            r"\\AppData\\Roaming\\",
+            r"\\Users\\Public\\",
             r"\\Downloads\\",
             r"\\downloads\\",
             r"ProgramData\\Temp",
@@ -447,7 +544,13 @@ class Module(ModuleBase):
             ]
 
             created_date = None
-            for fmt in formats:
+            try:
+                created_date = datetime.fromisoformat(created_date_str.strip())
+                if created_date.tzinfo is not None:
+                    created_date = created_date.astimezone().replace(tzinfo=None)
+            except ValueError:
+                created_date = None
+            for fmt in ([] if created_date else formats):
                 try:
                     created_date = datetime.strptime(created_date_str.strip(), fmt)
                     break

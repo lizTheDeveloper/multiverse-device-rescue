@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 
 from rescue.models import (
@@ -64,8 +65,18 @@ class Module(ModuleBase):
 
         # Get service information
         services = self._get_services_info()
+        if services is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the background services, so they were not "
+                    "checked. That is not the same as a clean result."
+                ),
+            )
         if not services:
             return CheckResult(module_name=self.name, findings=findings)
+
 
         # Check for unquoted paths with spaces
         unquoted_findings = self._check_unquoted_paths(services)
@@ -170,44 +181,53 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_services_info(self) -> list[dict]:
-        """Get Windows services info using PowerShell."""
+    def _get_services_info(self) -> list[dict] | None:
+        """Windows services via PowerShell; None if they could not be listed."""
         try:
             result = subprocess.run(
                 [
                     "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
                     "-Command",
                     (
-                        "Get-WmiObject Win32_Service | Select-Object Name, DisplayName, "
+                        "Get-CimInstance Win32_Service | Select-Object Name, DisplayName, "
                         "PathName, StartMode, State, StartName | ConvertTo-Json"
                     ),
                 ],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return []
-            output = result.stdout.strip()
-            if not output:
-                return []
-            services = json.loads(output)
-            # Handle case where only one service is returned (not an array)
-            if isinstance(services, dict):
-                services = [services]
-            return services if isinstance(services, list) else []
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-            return []
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            services = json.loads(result.stdout.strip())
+        except (json.JSONDecodeError, ValueError):
+            return None
+        # Handle case where only one service is returned (not an array)
+        if isinstance(services, dict):
+            services = [services]
+        if not isinstance(services, list):
+            return None
+        return [svc for svc in services if isinstance(svc, dict)]
 
     def _check_unquoted_paths(self, services: list[dict]) -> list[Finding]:
         """Check for services with unquoted paths containing spaces."""
         findings = []
         for svc in services:
-            path = svc.get("PathName", "").strip()
+            path = (svc.get("PathName") or "").strip()
             if not path:
                 continue
-            # Check if path is unquoted and contains spaces
-            if not path.startswith('"') and " " in path:
+
+            # Unquoted AND the program's own path (not its arguments) has a space.
+            # "C:\Windows\system32\svchost.exe -k netsvcs" is fine: only the
+            # arguments contain spaces.
+            exe, quoted = _split_service_path(path)
+            if not quoted and " " in exe:
                 name = svc.get("Name", "Unknown")
                 display_name = svc.get("DisplayName", name)
                 findings.append(
@@ -231,7 +251,7 @@ class Module(ModuleBase):
                             "editing this, please ask a trusted IT professional to help "
                             "you add quotes around the path."
                         ),
-                        severity=Severity.CRITICAL,
+                        severity=Severity.WARNING,
                         category=self.category,
                         code="security.win_services_security_audit.unquoted_path",
                         data={
@@ -248,11 +268,13 @@ class Module(ModuleBase):
         """Check for services running from user-writable directories."""
         findings = []
         for svc in services:
-            path = svc.get("PathName", "").strip()
+            path = (svc.get("PathName") or "").strip()
             if not path:
                 continue
-            # Remove quotes and arguments from path
-            clean_path = path.strip('"').split(" ")[0]
+
+            # The program's own path, without arguments and quotes
+            clean_path = _split_service_path(path)[0]
+
             for writable_dir in USER_WRITABLE_DIRS:
                 if writable_dir.lower() in clean_path.lower():
                     name = svc.get("Name", "Unknown")
@@ -294,11 +316,19 @@ class Module(ModuleBase):
         """Check for services running as LocalSystem that may be overprivileged."""
         findings = []
         for svc in services:
-            start_name = svc.get("StartName", "").strip()
+            start_name = (svc.get("StartName") or "").strip()
             if not start_name or start_name.upper() != "LOCALSYSTEM":
                 continue
             name = svc.get("Name", "Unknown")
             if name in EXPECTED_LOCALSYSTEM_SERVICES:
+                continue
+            # Windows' own services and programs installed under Program Files
+            # commonly run as LocalSystem; that is not a finding in itself.
+            exe = _split_service_path((svc.get("PathName") or "").strip())[0].lower()
+            if exe.startswith((
+                "c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\",
+                "\\systemroot\\", "system32\\",
+            )):
                 continue
             display_name = svc.get("DisplayName", name)
             # Flag suspicious third-party services running as LocalSystem
@@ -315,7 +345,7 @@ class Module(ModuleBase):
                         "the main protection. If you don't, look it up before changing "
                         "anything, since changing a service's account can break it."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_services_security_audit.overprivileged",
                     data={
@@ -331,10 +361,12 @@ class Module(ModuleBase):
         """Check for auto-start services that are stopped (may indicate crash)."""
         findings = []
         for svc in services:
-            start_mode = svc.get("StartMode", "").strip()
-            state = svc.get("State", "").strip()
-            # Check if it's supposed to auto-start but is stopped
-            if start_mode in ("Automatic", "Automatic (Delayed Start)") and state != "Running":
+            start_mode = (svc.get("StartMode") or "").strip()
+            state = (svc.get("State") or "").strip()
+
+            # Win32_Service reports automatic start as "Auto" (delayed-auto is also
+            # "Auto"). Many automatic services stop on their own after finishing.
+            if start_mode in ("Auto", "Automatic", "Automatic (Delayed Start)") and state != "Running":
                 name = svc.get("Name", "Unknown")
                 display_name = svc.get("DisplayName", name)
                 findings.append(
@@ -352,7 +384,7 @@ class Module(ModuleBase):
                             "stops again, check the app's website for updates or known "
                             "issues."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         code="security.win_services_security_audit.stopped_auto_start",
                         data={
@@ -373,8 +405,8 @@ class Module(ModuleBase):
         by_start_mode = {}
 
         for svc in services:
-            state = svc.get("State", "Unknown").strip()
-            start_mode = svc.get("StartMode", "Unknown").strip()
+            state = (svc.get("State") or "not reported").strip()
+            start_mode = (svc.get("StartMode") or "not reported").strip()
 
             by_state[state] = by_state.get(state, 0) + 1
             by_start_mode[start_mode] = by_start_mode.get(start_mode, 0) + 1
@@ -399,3 +431,18 @@ class Module(ModuleBase):
                 "by_start_mode": by_start_mode,
             },
         )
+
+
+def _split_service_path(path: str) -> tuple[str, bool]:
+    """Split a service ``PathName`` into (program path, was_quoted).
+
+    The path is the program followed by arguments:
+    ``C:\\Windows\\system32\\svchost.exe -k netsvcs -p``. Spaces in the arguments
+    are normal; only spaces in the program's own path matter.
+    """
+    p = path.strip()
+    if p.startswith('"'):
+        end = p.find('"', 1)
+        return (p[1:end] if end > 0 else p[1:]), True
+    m = re.match(r"^(.*?\.(?:exe|sys|com|bat|cmd))(?=\s|$)", p, re.IGNORECASE)
+    return (m.group(1) if m else p.split(" ")[0]), False
