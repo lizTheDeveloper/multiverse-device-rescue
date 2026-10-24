@@ -127,7 +127,21 @@ class Module(ModuleBase):
             apps = data["apps"]
             app_list = ", ".join(apps)
             check_name = self.SERVICE_CODE_SUFFIX.get(service, f"{service.lower()}_access")
-            code = f"security.privacy_permissions_audit.{check_name}"
+            code = None
+            if service == "kTCCServiceCamera":
+                code = "security.privacy_permissions_audit.camera_access"
+            elif service == "kTCCServiceMicrophone":
+                code = "security.privacy_permissions_audit.microphone_access"
+            elif service == "kTCCServiceScreenCapture":
+                code = "security.privacy_permissions_audit.screen_recording_access"
+            elif service == "kTCCServiceAccessibility":
+                code = "security.privacy_permissions_audit.accessibility_access"
+            elif service == "kTCCServiceSystemPolicyAllFiles":
+                code = "security.privacy_permissions_audit.full_disk_access"
+            elif service == "kTCCServiceAddressBook":
+                code = "security.privacy_permissions_audit.contacts_access"
+            elif service == "kTCCServiceListenEvent":
+                code = "security.privacy_permissions_audit.input_monitoring_access"
             findings.append(
                 Finding(
                     title=f"{display_name}: {len(apps)} app(s) allowed",

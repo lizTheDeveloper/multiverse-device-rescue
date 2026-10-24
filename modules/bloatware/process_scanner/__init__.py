@@ -73,7 +73,7 @@ class Module(ModuleBase):
     ) -> Finding:
         if entry["category"] in CRITICAL_CATEGORIES:
             advice = (
-                "What to do: Don't ignore this one. It is not normal software. "
+                "Don't ignore this one. It is not normal software. "
                 "Open 'Activity Monitor' (Mac) or 'Task Manager' (Windows), find the "
                 "name above and quit it. Then look for the program that installed it "
                 "(in Applications or Settings > Apps) and uninstall it the normal way. "
@@ -82,7 +82,7 @@ class Module(ModuleBase):
             )
         else:
             advice = (
-                "What to do: You can usually ignore this. If you want to stop it, search "
+                "You can usually ignore this. If you want to stop it, search "
                 "for 'Task Manager' (Windows) or 'Activity Monitor' (Mac), find the name "
                 "above, and choose 'End Task' or 'Quit'. Do not delete any files."
             )
@@ -92,7 +92,7 @@ class Module(ModuleBase):
                 f"We found {entry['name']} running on your device. This is a known program "
                 "that often uses system resources for no good reason.\n\n"
                 f"Here is what we know about it: {entry['description']}\n\n"
-                + advice
+                f"What to do: {advice}"
             ),
             severity=severity,
             category=self.category,
