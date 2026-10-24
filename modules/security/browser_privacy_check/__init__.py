@@ -298,6 +298,8 @@ class Module(ModuleBase):
                     count = self._count_chromium_profiles(folder)
                 else:
                     count = len([d for d in folder.iterdir() if d.is_dir()])
+                if count == 0:
+                    continue  # a data folder with no profile is not an installed browser
                 browsers.append(f"{label} ({count} profile(s))")
             except OSError:
                 browsers.append(f"{label} (couldn't read profiles)")

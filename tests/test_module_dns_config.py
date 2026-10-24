@@ -316,3 +316,76 @@ def test_scutil_failure_is_unsupported_not_clean():
     with patch("subprocess.run", side_effect=fail):
         result = mod.check(_make_profile())
     assert result.supported is False and result.unsupported_reason
+
+
+_SCUTIL_ROGUE = """DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.0.77
+  if_index : 14 (en0)
+  flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+"""
+
+# Real `netstat -rn` default rows: the VPN's tunnel default plus the Wi-Fi router.
+_ROUTE_DEFAULT = """Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#28            UCSg                utun8
+default            192.168.0.1        UGScIg                en0
+127                127.0.0.1          UCS                   lo0
+"""
+
+
+def _run_with(scutil, route=_ROUTE_DEFAULT, route_rc=0):
+    def fake_run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        if cmd[0] == "scutil":
+            r.stdout = scutil
+        elif cmd[0] == "netstat":
+            r.stdout = route
+            r.returncode = route_rc
+        elif cmd[0] == "networksetup":
+            r.stdout = "There aren't any DNS Servers set on Wi-Fi.\n"
+        return r
+    return fake_run
+
+
+def _check(scutil, **kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(scutil, **kw)), patch("socket.getaddrinfo"):
+        return mod.check(_make_profile())
+
+
+def test_private_resolver_that_is_not_the_gateway_or_a_tunnel_is_a_warning():
+    result = _check(_SCUTIL_ROGUE)
+    f = next(f for f in result.findings if f.data.get("check_type") == "unexpected_private_dns")
+    assert f.severity == Severity.WARNING
+    assert "unexpected device on your network" in f.description
+    assert "192.168.0.77" in f.description
+
+
+def test_private_resolver_equal_to_the_gateway_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("192.168.0.77", "192.168.0.1"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_private_resolver_on_a_tunnel_interface_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("(en0)", "(utun8)").replace("14", "28"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_loopback_resolver_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("192.168.0.77", "127.0.0.1"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_gateway_unknown_does_not_raise_a_warning():
+    result = _check(_SCUTIL_ROGUE, route="", route_rc=1)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    info = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+    assert "couldn't confirm" in info.description

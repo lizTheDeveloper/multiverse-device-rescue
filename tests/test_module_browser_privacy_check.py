@@ -411,3 +411,26 @@ def test_summary_does_not_claim_settings_it_never_read():
     summary = next(f for f in result.findings if f.data.get("check") == "privacy_summary")
     assert "Do Not Track is enabled" not in summary.description
     assert "cannot see" in summary.description
+
+
+def test_browser_folder_with_only_native_messaging_hosts_is_not_a_browser(tmp_path):
+    # Real: Edge/Arc/Vivaldi/Opera folders on this Mac hold only NativeMessagingHosts,
+    # created by another app, not by an installed browser.
+    mod = _get_module()
+    support = tmp_path / "Library/Application Support"
+    for rel in ("Microsoft Edge", "Arc/User Data", "Vivaldi", "com.operasoftware.Opera"):
+        (support / rel / "NativeMessagingHosts").mkdir(parents=True)
+    (support / "BraveSoftware/Brave-Browser/Default").mkdir(parents=True)
+    with patch.object(Path, "home", return_value=tmp_path):
+        findings = mod._check_installed_browsers()
+    text = findings[0].description
+    assert "Brave" in text
+    for name in ("Edge", "Arc", "Vivaldi", "Opera"):
+        assert name not in text
+
+
+def test_no_real_browsers_means_no_finding(tmp_path):
+    mod = _get_module()
+    (tmp_path / "Library/Application Support/Vivaldi/NativeMessagingHosts").mkdir(parents=True)
+    with patch.object(Path, "home", return_value=tmp_path):
+        assert mod._check_installed_browsers() == []
