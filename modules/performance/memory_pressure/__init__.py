@@ -29,8 +29,17 @@ class Module(ModuleBase):
 
         try:
             memory_info = self._get_memory_info()
-        except Exception as e:
-            return CheckResult(module_name=self.name, findings=findings)
+        except Exception:
+            memory_info = {}
+        if not memory_info.get("total_bytes") or "page_size" not in memory_info:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's memory figures (sysctl or vm_stat gave "
+                    "no answer), so memory wasn't checked."
+                ),
+            )
 
         total_bytes = memory_info.get("total_bytes", 0)
         total_pages = memory_info.get("total_pages", 0)
@@ -39,13 +48,17 @@ class Module(ModuleBase):
         inactive_pages = memory_info.get("inactive_pages", 0)
         compressed_pages = memory_info.get("compressed_pages", 0)
         swap_used_mb = memory_info.get("swap_used_mb", 0)
+        # macOS's own verdict on memory pressure (1 normal, 2 warning, 4 critical).
+        # Swap in use is history: macOS keeps swap files long after the pressure is gone.
+        level = memory_info.get("pressure_level")
+        pressure_normal = level == 1
 
         # Check CRITICAL conditions first (before WARNING)
         # CRITICAL: swap used > 50% of physical RAM
         if total_bytes > 0:
             swap_used_bytes = swap_used_mb * 1024 * 1024
             swap_pct_of_ram = swap_used_bytes / total_bytes if total_bytes > 0 else 0
-            if swap_pct_of_ram > 0.50:
+            if swap_pct_of_ram > 0.50 and not pressure_normal:
                 findings.append(
                     Finding(
                         title="Your Mac is struggling to keep up with memory demand",
@@ -70,8 +83,29 @@ class Module(ModuleBase):
                     )
                 )
 
-        # WARNING: swap used > 2GB
-        if swap_used_mb > 2048:
+        # Swap used while macOS reports normal pressure: informational only
+        if swap_used_mb > 2048 and pressure_normal:
+            findings.append(
+                Finding(
+                    title=f"Swap in use: {_fmt_bytes(swap_used_mb * 1024 * 1024)} (memory pressure is normal now)",
+                    description=(
+                        f"Your Mac has {_fmt_bytes(swap_used_mb * 1024 * 1024)} of disk "
+                        "space set aside as extra memory. macOS keeps this around after "
+                        "busy periods, and it reports that memory pressure is normal "
+                        "right now, so nothing needs fixing. Restarting your Mac clears it."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={
+                        "check": "swap_usage",
+                        "swap_used_mb": swap_used_mb,
+                        "pressure_level": level,
+                    },
+                )
+            )
+
+        # WARNING: swap used > 2GB while memory is actually under pressure
+        if swap_used_mb > 2048 and not pressure_normal:
             findings.append(
                 Finding(
                     title=(
@@ -100,7 +134,7 @@ class Module(ModuleBase):
         if total_pages > 0:
             available_pages = free_pages + inactive_pages
             available_pct = available_pages / total_pages
-            if available_pct < 0.10:
+            if available_pct < 0.10 and not pressure_normal:
                 findings.append(
                     Finding(
                         title="Your Mac has very little free memory left",
@@ -264,6 +298,22 @@ class Module(ModuleBase):
         except Exception as e:
             pass
 
+        # macOS's own memory pressure level
+        try:
+            result = subprocess.run(
+                ["sysctl", "kern.memorystatus_vm_pressure_level"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+            if result.returncode == 0:
+                m = re.search(r"kern\.memorystatus_vm_pressure_level:\s*(\d+)", result.stdout)
+                if m:
+                    info["pressure_level"] = int(m.group(1))
+        except Exception:
+            pass
+
         # Calculate total_pages if we have page_size and total_bytes
         if "total_bytes" in info and "page_size" in info:
             info["total_pages"] = info["total_bytes"] // info["page_size"]
@@ -287,7 +337,7 @@ class Module(ModuleBase):
             if not line:
                 continue
             # Format: "Pages free:                        262144."
-            match = re.match(r"Pages\s+(\w+):\s+(\d+)\.", line)
+            match = re.match(r"Pages\s+([\w ]+?):\s+(\d+)\.", line)
             if match:
                 key = match.group(1)
                 value = int(match.group(2))
@@ -296,9 +346,10 @@ class Module(ModuleBase):
         # Map page stats to info dict
         info["free_pages"] = page_stats.get("free", 0)
         info["active_pages"] = page_stats.get("active", 0)
-        info["inactive_pages"] = page_stats.get("inactive", 0)
-        info["wired_pages"] = page_stats.get("wired", 0)
-        info["compressed_pages"] = page_stats.get("compressed", 0)
+        info["inactive_pages"] = page_stats.get("inactive", 0) + page_stats.get("speculative", 0)
+        info["wired_pages"] = page_stats.get("wired down", 0)
+        # "Pages occupied by compressor" = memory the compressor itself takes up
+        info["compressed_pages"] = page_stats.get("occupied by compressor", 0)
 
     def _parse_swap_usage(self, output: str, info: dict) -> None:
         """Parse vm.swapusage output and extract swap metrics."""
