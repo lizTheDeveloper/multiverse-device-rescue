@@ -1,3 +1,4 @@
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -200,3 +201,28 @@ def test_fix_actions_are_safe():
         fix = mod.fix(check, Mode.AUTO)
         assert fix.actions
         assert all(a.risk_level == RiskLevel.SAFE and a.success for a in fix.actions)
+
+
+def test_security_category_update_is_a_warning_even_when_not_mandatory():
+    """Regression: IsMandatory is rarely set, so waiting security updates read as optional."""
+    pending = json.dumps([{
+        "Title": "2026-10 Cumulative Update for Windows 11 (KB5099999)",
+        "IsMandatory": False, "MsrcSeverity": "Critical",
+        "Categories": "Security Updates,Windows 11",
+    }])
+    _, result = _check(pending=pending)
+    w = [f for f in result.findings if f.data.get("check") == "pending_mandatory_updates"]
+    assert w and w[0].severity == Severity.WARNING
+
+
+def test_optional_only_update_stays_information():
+    pending = json.dumps({"Title": "Driver X", "IsMandatory": False, "MsrcSeverity": "",
+                          "Categories": "Drivers"})
+    _, result = _check(pending=pending)
+    assert [f for f in result.findings if f.data.get("check") == "pending_optional_updates"]
+
+
+def test_empty_queue_has_no_zero_optional_line_and_summary_shows():
+    _, result = _check(pending="[]", hotfix=_days_ago(2))
+    assert not any("optional update" in f.title for f in result.findings)
+    assert not any(f.data.get("check", "").startswith("pending") for f in result.findings)

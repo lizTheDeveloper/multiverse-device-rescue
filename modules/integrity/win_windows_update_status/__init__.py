@@ -151,7 +151,7 @@ class Module(ModuleBase):
         pending_updates = self._get_pending_updates()
         if pending_updates is None:
             not_checked.append("whether updates are waiting to install")
-        if pending_updates:
+        if pending_updates and pending_updates.get("total_count", 0) > 0:
             mandatory_count = pending_updates.get("mandatory_count", 0)
             total_count = pending_updates.get("total_count", 0)
             if mandatory_count > 0:
@@ -506,8 +506,9 @@ class Module(ModuleBase):
         """List pending updates via PowerShell. An empty list is ``{total_count: 0}``."""
         ps_cmd = (
             "$u = @((New-Object -ComObject Microsoft.Update.Session)."
-            "CreateUpdateSearcher().Search('IsInstalled=0').Updates | "
-            "Select-Object Title, IsMandatory); "
+            "CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0').Updates | "
+            "Select-Object Title, IsMandatory, MsrcSeverity, "
+            "@{N='Categories';E={(@($_.Categories | ForEach-Object { $_.Name })) -join ','}}); "
             "if ($u.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $u }"
         )
         try:
@@ -566,7 +567,15 @@ def _parse_pending_updates(json_output: str) -> Optional[dict]:
 
         for update in data:
             title = update.get("Title", "Unknown")
-            is_mandatory = update.get("IsMandatory", False)
+            # IsMandatory is almost never set on security/cumulative updates, so classify
+            # by category or MSRC severity as well.
+            cats = str(update.get("Categories") or "").lower()
+            is_mandatory = bool(
+                update.get("IsMandatory", False)
+                or "security updates" in cats
+                or "critical updates" in cats
+                or update.get("MsrcSeverity")
+            )
             if is_mandatory:
                 mandatory_count += 1
             updates.append({"title": title, "is_mandatory": is_mandatory})
