@@ -460,10 +460,15 @@ class Module(ModuleBase):
                 )
             )
 
+        push_total = len(push_port_connections)
+        unusual_total = len(unusual_port_connections)
+        push_port_connections = _grouped(push_port_connections)
+        unusual_port_connections = _grouped(unusual_port_connections)
+
         if push_port_connections:
             findings.append(
                 Finding(
-                    title=f"Connections for push notifications: {len(push_port_connections)}",
+                    title=f"Connections for push notifications: {push_total}",
                     description=(
                         "Ports 5223 and 5228 are used for Apple and Google push notifications, "
                         "so this is normal for chat and mail apps:\n"
@@ -481,15 +486,12 @@ class Module(ModuleBase):
                 )
             )
 
-        unusual_port_connections = _grouped(unusual_port_connections)
-        push_port_connections = _grouped(push_port_connections)
-
         if unusual_port_connections:
             findings.append(
                 Finding(
-                    title=f"Connections on uncommon ports ({len(unusual_port_connections)})",
+                    title=f"Connections on uncommon ports ({unusual_total})",
                     description=(
-                        f"We found {len(unusual_port_connections)} connection(s) using "
+                        f"We found {unusual_total} connection(s), to {len(unusual_port_connections)} program/address pair(s), using "
                         f"port numbers that are not typically used by standard apps:\n{chr(10).join(unusual_port_connections[:20])}{chr(10) + '... and more' if len(unusual_port_connections) > 20 else ''}\n\n"
                         "Many legitimate programs use unusual ports (VPNs, remote logins "
                         "to a server, games, sync tools), so this is not a sign of a "

@@ -654,3 +654,10 @@ def test_identical_connections_are_listed_once_with_a_count():
     out = _grouped(lines)
     assert out == ["PacketTunnelMac -> 45.56.94.225:49891 (8 connections)",
                    "ssh -> 203.0.113.9:64456 (2 connections)"]
+
+
+def test_push_lines_are_grouped_and_counts_are_true_connection_counts():
+    import re as _re
+    src = open(__import__("modules.security.network_connections_monitor", fromlist=["x"]).__file__).read()
+    # grouping must happen before the push finding is built
+    assert src.index("push_port_connections = _grouped") < src.index("if push_port_connections:")

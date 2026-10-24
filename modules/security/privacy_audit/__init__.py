@@ -193,11 +193,11 @@ class Module(ModuleBase):
                     ),
                 ),
                 "siri_suggestions": (
-                    "Disable Siri Suggestions",
+                    "Stop sharing Siri recordings with Apple",
                     (
-                        "To disable Siri Suggestions:\n"
-                        "1. System Settings > Siri & Spotlight\n"
-                        "2. Uncheck suggestion sources as desired"
+                        "To stop sharing Siri and dictation data:\n"
+                        "1. System Settings > Privacy & Security > Analytics & Improvements\n"
+                        "2. Turn off 'Improve Siri & Dictation'"
                     ),
                 ),
             }
