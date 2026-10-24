@@ -60,6 +60,7 @@ class Module(ModuleBase):
         "security.linux_account_audit.empty_password",
         "security.linux_account_audit.passwordless_sudo",
         "security.linux_account_audit.shadow_unreadable",
+        "security.linux_account_audit.couldnt_check",
         "security.linux_account_audit.admin_inventory",
     ]
 
@@ -203,20 +204,42 @@ class Module(ModuleBase):
 
     def _sudo_findings(self) -> list[Finding]:
         texts: list[tuple[str, str]] = []
+        unreadable: list[str] = []
         if is_file_nofollow(self.sudoers_path):
             try:
                 texts.append((self.sudoers_path, Path(self.sudoers_path).read_text(errors="replace")))
             except OSError:
-                pass
+                unreadable.append(self.sudoers_path)
         if is_dir_nofollow(self.sudoers_dir):
             try:
                 for path in sorted(Path(self.sudoers_dir).iterdir()):
                     if is_file_nofollow(path):
-                        texts.append((str(path), path.read_text(errors="replace")))
+                        try:
+                            texts.append((str(path), path.read_text(errors="replace")))
+                        except OSError:
+                            unreadable.append(str(path))
             except OSError:
-                pass
+                unreadable.append(self.sudoers_dir)
 
         findings = []
+        if unreadable:
+            # sudoers files are readable only by root: say so, never "no rules".
+            findings.append(
+                Finding(
+                    title="Admin (sudo) rules could not be checked",
+                    description=(
+                        "The sudo rules in " + ", ".join(unreadable) + " are readable only "
+                        "by root, so this run could not look for accounts that can use "
+                        "admin powers without a password. Re-run with sudo for that "
+                        "answer. Treat this as 'not checked', not as 'nothing wrong'."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.linux_account_audit.couldnt_check",
+                    confidence=1.0,
+                    data={"check": "sudoers_unreadable", "paths": unreadable},
+                )
+            )
         for path, text in texts:
             for match in _NOPASSWD.finditer(text):
                 principal = match.group(1)
