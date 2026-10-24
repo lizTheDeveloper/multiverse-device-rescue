@@ -284,3 +284,34 @@ def test_total_time_stays_inside_the_scan_limit_even_if_every_du_hangs(tree):
     assert clock[0] - start <= 45
     note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
     assert note or result.supported is False
+
+
+def test_small_folders_are_measured_before_the_slow_totals_use_up_the_time(tree):
+    # Real (this Mac): du on the whole home folder and on ~/Library each ran
+    # out of time, and nothing else was measured, so the check said it
+    # couldn't measure anything. The person's own folders come first now.
+    import subprocess
+    import sys as _sys
+
+    mod = _get_module(tree)
+    ns = _sys.modules[type(mod).__module__]
+    clock = [1000.0]
+    home = tree["home"]
+
+    def fake_run(cmd, **kwargs):
+        target = Path(cmd[-1])
+        if target == home or target.name == "Library" or target.parent == tree["users"]:
+            clock[0] += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        clock[0] += 1
+        return _make_subprocess_result(f"{SMALL}\t{target}\n")
+
+    with patch("subprocess.run", side_effect=fake_run), patch.object(
+        ns.time, "monotonic", side_effect=lambda: clock[0]
+    ):
+        result = mod.check(_make_profile())
+    assert result.supported is True
+    breakdown = [f for f in result.findings if f.data.get("type") == "subdir_breakdown"]
+    assert breakdown and set(breakdown[0].data["subdirs"]) == {"Desktop", "Documents", "Downloads"}
+    note = [f for f in result.findings if f.data.get("type") == "couldnt_check"]
+    assert note and "Library" in note[0].data["folders"]

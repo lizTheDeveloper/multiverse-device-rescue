@@ -73,6 +73,12 @@ class Module(ModuleBase):
         if not user_dirs:
             return CheckResult(module_name=self.name, findings=[])
 
+        # The person's own folders first, Library last: the whole-home and
+        # Library totals are the slow ones, and when they run out of time the
+        # smaller folders should already be measured.
+        current_user = Path(self.home_root) if self.home_root else Path.home()
+        subdir_sizes, subdir_missed = self._get_current_user_breakdown(current_user)
+
         # Check each user directory
         large_users = []
         all_users_sizes = []
@@ -92,8 +98,7 @@ class Module(ModuleBase):
                 # Skip directories we can't access
                 continue
 
-        # Check Library directory bloat for current user
-        current_user = Path(self.home_root) if self.home_root else Path.home()
+        # Check Library directory bloat for current user (measured above)
         library_path = current_user / "Library"
         library_size = 0
         library_bloat = False
@@ -183,7 +188,6 @@ class Module(ModuleBase):
 
         # Create breakdown for current user's subdirectories
         current_user_name = os.getenv("USER", "unknown")
-        subdir_sizes, subdir_missed = self._get_current_user_breakdown(current_user)
         not_measured.extend(n for n in subdir_missed if n not in not_measured)
 
         if subdir_sizes:
@@ -372,7 +376,7 @@ class Module(ModuleBase):
         breakdown = {}
         missed: list[str] = []
 
-        for subdir in sorted(SUBDIRS_TO_CHECK):
+        for subdir in sorted(SUBDIRS_TO_CHECK, key=lambda name: (name == "Library", name)):
             subdir_path = current_user / subdir
             if subdir_path.exists():
                 try:
