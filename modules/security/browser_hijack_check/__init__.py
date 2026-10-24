@@ -493,7 +493,7 @@ class Module(ModuleBase):
             m = re.search(r'user_pref\("browser\.search\.defaultenginename",\s*"([^"]*)"\)', text)
             if m:
                 name = m.group(1)
-                if not self._is_legitimate_search_engine(name.split()[0].strip("!") if name.split() else name):
+                if not self._is_legitimate_firefox_engine(name):
                     findings.append(self._warn("Firefox", "search_engine", name, code="security.browser_hijack_check.firefox_search_engine_suspicious"))
             elif (prof / "search.json.mozlz4").exists():
                 engine_unreadable = True
@@ -544,8 +544,18 @@ class Module(ModuleBase):
             return True
         value = homepage.strip()
         low = value.lower()
-        if low.rstrip("/") in self.LEGITIMATE_PAGES or low in self.LEGITIMATE_PAGES or low.startswith("{google:"):
+        if low.rstrip("/") in self.LEGITIMATE_PAGES or low in self.LEGITIMATE_PAGES:
             return True
+        if low.startswith("{google:"):
+            # Only Chrome's own Google template: {google:baseURL} followed by a
+            # path, with nothing that points somewhere else.
+            rest = low[len("{google:baseurl}"):]
+            return (
+                low.startswith("{google:baseurl}")
+                and "://" not in rest
+                and not rest.startswith(("@", "/", "\\"))
+                and "@" not in rest.split("?", 1)[0]
+            )
         if low.startswith(("about:", "chrome:", "edge:", "file:", "javascript:", "data:")):
             return False
         if "://" not in low:
@@ -566,6 +576,17 @@ class Module(ModuleBase):
         except ValueError:
             return False
         return bool(host) and not self.HIJACKER_HOST_RE.search(host)
+
+    # Firefox's built-in engine names (browser.search.defaultenginename), judged
+    # as a whole name: "Google Search Plus" is not Google.
+    FIREFOX_ENGINES = {
+        "google", "bing", "duckduckgo", "ddg", "ecosia", "qwant", "startpage",
+        "wikipedia (en)", "amazon.com", "ebay", "yahoo", "brave", "kagi",
+    }
+
+    def _is_legitimate_firefox_engine(self, name: str) -> bool:
+        key = name.strip().lower().lstrip("@")
+        return not key or key in self.FIREFOX_ENGINES
 
     def _is_legitimate_search_engine(self, engine: str) -> bool:
         """True only if the identifier IS a known search engine (whole-value match)."""

@@ -302,3 +302,30 @@ def test_odd_scheme_and_hijacker_startup_pages_stay_warnings(tmp_path):
     result = _run_with_home(mod, tmp_path)
     w = [f for f in result.findings if f.data["check"] == "chrome_homepage_suspicious"]
     assert len(w) == 4 and all(f.severity == Severity.WARNING for f in w)
+
+
+@_pytest.mark.parametrize(
+    "url",
+    [
+        "{google:evil}https://bad.example/search?q={searchTerms}",
+        "{google:baseURL}@bad.example/search?q={searchTerms}",
+        "{google:baseURL}https://bad.example/?q={searchTerms}",
+    ],
+)
+def test_google_template_prefix_alone_is_not_trusted(url):
+    # Only Chrome's own {google:baseURL} template, with nothing pointing
+    # elsewhere, counts as Google.
+    mod = _get_module()
+    assert not mod._is_legitimate_homepage(url)
+
+
+@_pytest.mark.parametrize("name", ["Google Search Plus", "Bing Toolbar Search", "DuckDuckGo Lite Pro"])
+def test_firefox_engine_name_is_judged_whole_not_by_first_word(name):
+    mod = _get_module()
+    assert not mod._is_legitimate_firefox_engine(name)
+
+
+@_pytest.mark.parametrize("name", ["Google", "DuckDuckGo", "Bing", "Wikipedia (en)", "Ecosia", "@google"])
+def test_firefox_builtin_engine_names_are_legitimate(name):
+    mod = _get_module()
+    assert mod._is_legitimate_firefox_engine(name)
