@@ -65,7 +65,6 @@ const SettingPanes = (function () {
     'security.firewall_rules_audit.alf_disabled': 'firewall',
     'security.firewall_rules_audit.stealth_disabled': 'firewall',
     'security.firewall_rules_audit.too_many_apps': 'firewall',
-    'security.firewall_rules_audit.allow_signed_enabled': 'firewall',
     'security.remote_login_check.ssh_enabled': 'sharing',
     'security.remote_login_check.screen_sharing_enabled': 'sharing',
     'security.remote_login_check.remote_management_enabled': 'sharing',
