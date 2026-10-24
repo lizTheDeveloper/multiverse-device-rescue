@@ -437,16 +437,26 @@ class Module(ModuleBase):
                         + (verify.stderr.strip() or verify.stdout.strip() or "no detail")
                     )
             else:
-                assess = run(
-                    ["spctl", "--assess", "--type", "execute", str(app)],
-                    timeout=max(1.0, min(_PER_COMMAND_TIMEOUT, deadline - time.monotonic())),
-                )
-                if not assess.ok and not assess.timed_out and not assess.error:
-                    entry["status"] = "gatekeeper_rejected"
-                    entry["detail"] = (
-                        "spctl --assess rejected it: "
-                        + (assess.stderr.strip() or assess.stdout.strip() or "no detail")
+                left = deadline - time.monotonic()
+                if left < 5:
+                    # Not enough budget to assess this one properly: say so, don't pass it.
+                    entry["status"] = "incomplete"
+                    entry["detail"] = "Gatekeeper assessment skipped (out of time)"
+                    self._out_of_time = True
+                else:
+                    assess = run(
+                        ["spctl", "--assess", "--type", "execute", str(app)],
+                        timeout=min(_PER_COMMAND_TIMEOUT, left),
                     )
+                    if assess.timed_out or assess.error:
+                        entry["status"] = "incomplete"
+                        entry["detail"] = "Gatekeeper assessment did not complete"
+                    elif not assess.ok:
+                        entry["status"] = "gatekeeper_rejected"
+                        entry["detail"] = (
+                            "spctl --assess rejected it: "
+                            + (assess.stderr.strip() or assess.stdout.strip() or "no detail")
+                        )
 
             results.append(entry)
 

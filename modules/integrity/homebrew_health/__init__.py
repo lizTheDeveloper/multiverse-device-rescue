@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,10 @@ from rescue.models import (
     SystemProfile,
 )
 from rescue.module_base import ModuleBase
+
+
+TOTAL_BUDGET_SECONDS = 45.0
+PER_CALL_SECONDS = 30.0
 
 
 class Module(ModuleBase):
@@ -35,6 +40,8 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         self._brew = self._find_brew()
+        # One shared time budget for all brew calls (the module limit is 60 s).
+        self._deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
 
         # Homebrew not installed: nothing to check.
         if not self._brew:
@@ -243,7 +250,16 @@ class Module(ModuleBase):
                 return candidate
         return None
 
-    def _brew_run(self, args: list[str], timeout: int):
+    _deadline = None
+
+    def _brew_run(self, args: list[str], timeout: float):
+        timeout = min(timeout, PER_CALL_SECONDS)
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining < 1:
+                # Out of budget: calls that never started are reported as not checked.
+                raise subprocess.TimeoutExpired(["brew", *args], 0)
+            timeout = min(timeout, remaining)
         env = dict(os.environ)
         # Never let a read-only check update Homebrew or phone home.
         env.update(

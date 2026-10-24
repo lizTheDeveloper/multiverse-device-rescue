@@ -341,3 +341,16 @@ def test_timed_out_apps_are_not_counted_as_valid(mod):
     inv = _finding(_run_with(mod, handler), "inventory")
     assert inv.data["incomplete"] == 1
     assert "Valid signatures: 1" in inv.description
+
+
+def test_gatekeeper_timeout_is_not_counted_as_passed(mod):
+    _install(mod, "GK")
+
+    def handler(args, **kw):
+        if args[0] == "spctl":
+            return _Result(ok=False, timed_out=True)
+        return _Result(ok=True)
+
+    inv = _finding(_run_with(mod, handler), "inventory")
+    assert inv.data["incomplete"] == 1
+    assert "Valid signatures: 0" in inv.description

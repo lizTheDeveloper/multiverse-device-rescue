@@ -185,3 +185,24 @@ def test_emitted_codes_are_declared():
     result = _check(_fake_brew(doctor=("", DOCTOR_STDERR, 1), outdated=_outdated_json(25)))
     for f in result.findings:
         assert f.code is None or f.code in mod.emits_codes
+
+
+def test_total_brew_time_budget_turns_late_calls_into_couldnt_check():
+    mod = _get_module()
+    clock = {"t": 0.0}
+    base = _fake_brew(doctor=("", DOCTOR_STDERR, 1))
+    seen = []
+
+    def run(cmd, **kw):
+        if cmd[0] == "which" or "brew" not in cmd[0]:
+            return base(cmd, **kw)
+        seen.append(kw["timeout"])
+        clock["t"] += 30.0
+        return base(cmd, **kw)
+
+    with patch("modules.integrity.homebrew_health.time.monotonic", side_effect=lambda: clock["t"]):
+        result = _check(run)
+    assert all(t <= 30 for t in seen)
+    assert sum(seen) <= 45.0 + 1e-6 or len(seen) <= 2
+    cc = next(f for f in result.findings if f.data["check"] == "couldnt_check")
+    assert cc.data["not_checked"]
