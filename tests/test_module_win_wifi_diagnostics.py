@@ -171,30 +171,16 @@ def test_win_wifi_diagnostics_low_signal():
     assert low_signal_findings[0].severity == Severity.WARNING
 
 
-def test_win_wifi_diagnostics_congested_channel():
-    """Test detection of congested channel (1, 6, 11 on 2.4GHz)."""
+def test_win_wifi_diagnostics_recommended_24ghz_channels_not_flagged():
+    """Regression: channels 1, 6 and 11 are the recommended, non-overlapping 2.4GHz channels
+    and were warned about as 'busy'. The channel number alone says nothing about congestion."""
     mod = _get_module()
-    # Test channel 1
-    congested_output = _make_netsh_interfaces_output(signal="70 %", channel="1")
-    fake_run = _make_run_result(interfaces_output=congested_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    congested_findings = [
-        f for f in result.findings if f.data.get("check_type") == "congested_channel"
-    ]
-    assert len(congested_findings) == 1
-    assert congested_findings[0].severity == Severity.WARNING
-
-    # Test channel 11
-    congested_output = _make_netsh_interfaces_output(signal="70 %", channel="11")
-    fake_run = _make_run_result(interfaces_output=congested_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    congested_findings = [
-        f for f in result.findings if f.data.get("check_type") == "congested_channel"
-    ]
-    assert len(congested_findings) == 1
+    for channel in ("1", "6", "11"):
+        output = _make_netsh_interfaces_output(signal="70 %", channel=channel)
+        with patch("subprocess.run", side_effect=_make_run_result(interfaces_output=output)):
+            result = mod.check(_make_profile())
+        assert not [f for f in result.findings if f.data.get("check_type") == "congested_channel"]
+        assert not [f for f in result.findings if f.severity == Severity.WARNING]
 
 
 def test_win_wifi_diagnostics_5ghz_not_flagged():
@@ -263,7 +249,6 @@ def test_win_wifi_diagnostics_multiple_issues():
     # Should detect low signal, congested channel, old driver, and too many profiles
     check_types = [f.data.get("check_type") for f in result.findings]
     assert "low_signal" in check_types
-    assert "congested_channel" in check_types
     assert "old_driver" in check_types
     assert "too_many_profiles" in check_types
 

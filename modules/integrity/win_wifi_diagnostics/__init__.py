@@ -68,7 +68,7 @@ class Module(ModuleBase):
                     Action(
                         title="Connected to congested Wi-Fi channel",
                         description=(
-                            "Connected on a congested 2.4GHz channel (1, 6, or 11). "
+                            "Connected on a 2.4GHz channel that may be crowded. "
                             "This can cause interference and dropping connections. "
                             "Try: (1) open router admin panel, "
                             "(2) scan for other networks and choose a less crowded channel, "
@@ -196,36 +196,9 @@ class Module(ModuleBase):
                             )
                         )
 
-                # Flag WARNING: Connected on congested channel (1, 6, 11 on 2.4GHz)
-                if channel and band and "2.4" in band:
-                    try:
-                        channel_num = int(channel)
-                        if channel_num in [1, 6, 11]:
-                            findings.append(
-                                Finding(
-                                    title=f"Connected to a busy Wi-Fi channel ({channel})",
-                                    description=(
-                                        f"Your router is using channel {channel} on the "
-                                        "2.4GHz band. This is a very common channel, "
-                                        "so it might be crowded with neighbors' networks, "
-                                        "causing slower speeds.\n\n"
-                                        "What to do: If your internet feels slow, log "
-                                        "in to your router's admin page (usually 192.168.1.1 "
-                                        "or 192.168.0.1) and change the Wi-Fi channel "
-                                        "to a less crowded one, or switch to the 5GHz "
-                                        "band if your router supports it."
-                                    ),
-                                    severity=Severity.WARNING,
-                                    category=self.category,
-                                    data={
-                                        "check_type": "congested_channel",
-                                        "channel": channel,
-                                        "band": band,
-                                    },
-                                )
-                            )
-                    except (ValueError, TypeError):
-                        pass
+                # Channels 1, 6 and 11 are the ones recommended on 2.4GHz (they do
+                # not overlap), and the channel number alone says nothing about how
+                # busy it is, so no "congested channel" verdict is given.
 
         except (subprocess.TimeoutExpired, OSError):
             pass
