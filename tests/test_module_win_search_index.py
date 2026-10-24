@@ -168,7 +168,7 @@ def test_win_search_index_healthy_system():
     assert result.has_issues
     # Should have INFO finding for healthy status
     assert any(f.severity == Severity.INFO for f in result.findings)
-    assert any("healthy" in f.title.lower() for f in result.findings)
+    assert any("looks normal" in f.title.lower() for f in result.findings)
 
 
 def test_win_search_index_service_stopped():
@@ -177,7 +177,7 @@ def test_win_search_index_service_stopped():
     with patch("subprocess.run", side_effect=_fake_run_service_stopped()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     assert any(f.data.get("check") == "service_stopped" for f in result.findings)
 
 
@@ -187,7 +187,7 @@ def test_win_search_index_high_cpu():
     with patch("subprocess.run", side_effect=_fake_run_high_cpu()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     assert any(f.data.get("check") == "high_cpu" for f in result.findings)
     # Check data contains CPU value
     cpu_finding = next(f for f in result.findings if f.data.get("check") == "high_cpu")
@@ -200,7 +200,7 @@ def test_win_search_index_bloated():
     with patch("subprocess.run", side_effect=_fake_run_bloated_index()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     assert any(f.data.get("check") == "index_bloated" for f in result.findings)
     # Check data contains size
     size_finding = next(f for f in result.findings if f.data.get("check") == "index_bloated")
@@ -214,8 +214,8 @@ def test_win_search_index_multiple_issues():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have WARNINGs for all three issues
-    warning_count = sum(1 for f in result.findings if f.severity == Severity.WARNING)
-    assert warning_count >= 2  # At least stopped service + high CPU or bloated
+    checks = {f.data.get("check") for f in result.findings}
+    assert {"service_stopped", "high_cpu", "index_bloated"} <= checks
 
 
 def test_win_search_index_powershell_error():
@@ -223,8 +223,8 @@ def test_win_search_index_powershell_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
         result = mod.check(_make_profile())
-    # Should not crash, returns findings (may have info that values couldn't be determined)
-    assert isinstance(result.findings, list)
+    # Nothing could be read: not "healthy"
+    assert result.supported is False
 
 
 def test_win_search_index_fix_is_informational():
@@ -251,3 +251,33 @@ def test_win_search_index_fix_multiple_issues():
     assert any("restart" in a.title.lower() or "start" in a.title.lower() for a in fix.actions)
     # Check for rebuild/fix actions
     assert any("rebuild" in a.description.lower() or "rebuild" in a.title.lower() for a in fix.actions)
+
+
+def test_cumulative_cpu_seconds_are_not_a_percentage():
+    """Process.CPU is total CPU seconds; the module must sample twice and divide."""
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_run_healthy()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    q = next(c for c in seen if "Get-Process SearchIndexer" in c)
+    assert "Start-Sleep" in q and "ProcessorCount" in q
+
+
+def test_unreadable_values_are_not_called_healthy():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "Get-Service WSearch" in c:
+            return _make_subprocess_result("Running")
+        return _make_subprocess_result("", returncode=1)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    d = result.findings[0].description
+    assert "could not be read" in d and "unknown" not in d.lower()
