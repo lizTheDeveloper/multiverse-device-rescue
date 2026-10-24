@@ -387,10 +387,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
             )
-            # Parse output like "Current AC Power Setting Index: 0x64 (100)"
-            match = re.search(r"0x[0-9a-fA-F]+\s+\((\d+)\)", result.stdout)
-            if match:
-                return int(match.group(1))
+            return _ac_setting_index(result.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
@@ -403,11 +400,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
             )
-            # Parse output like "Current AC Power Setting Index: 0x1e0 (480)"
             # Value is in seconds
-            match = re.search(r"0x[0-9a-fA-F]+\s+\((\d+)\)", result.stdout)
-            if match:
-                return int(match.group(1))
+            return _ac_setting_index(result.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
@@ -420,11 +414,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
             )
-            # Parse output like "Current AC Power Setting Index: 0x708 (1800)"
             # Value is in seconds
-            match = re.search(r"0x[0-9a-fA-F]+\s+\((\d+)\)", result.stdout)
-            if match:
-                return int(match.group(1))
+            return _ac_setting_index(result.stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
@@ -443,10 +434,10 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
             )
-            # Parse output: 0 = disabled, 1 = enabled
-            match = re.search(r"0x[0-9a-fA-F]+\s+\(([01])\)", result.stdout)
-            if match:
-                return int(match.group(1)) == 1
+            # 0 = disabled, 1 = enabled
+            value = _ac_setting_index(result.stdout)
+            if value in (0, 1):
+                return value == 1
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
@@ -468,3 +459,24 @@ def _parse_active_scheme(output: str) -> str | None:
             if start != -1 and end != -1:
                 return line[start + 1 : end]
     return None
+
+
+def _ac_setting_index(output: str) -> int | None:
+    """The plugged-in (AC) value from `powercfg /query` output.
+
+    Real output ends with two lines, AC then battery, each a hexadecimal index with
+    no decimal in brackets::
+
+        Current AC Power Setting Index: 0x00000064
+        Current DC Power Setting Index: 0x00000064
+
+    The lines before them (Minimum/Maximum Possible Setting, increment) also end in
+    hex, so the AC value is the second-to-last such line (taken by position, so it
+    works with translated labels). An older fixture style "0x64 (100)" is accepted.
+    """
+    values = re.findall(
+        r":\s*(0x[0-9a-fA-F]+)(?:\s*\(\d+\))?[ \t]*$", output or "", flags=re.MULTILINE
+    )
+    if len(values) < 2:
+        return None
+    return int(values[-2], 16)
