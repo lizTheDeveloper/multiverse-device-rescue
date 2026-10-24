@@ -503,6 +503,7 @@
 | `security.user_account_audit.auto_login` | user_account_audit | Review user accounts, admin privileges, Guest, and auto-login |
 | `security.user_account_audit.couldnt_check` | user_account_audit | Review user accounts, admin privileges, Guest, and auto-login |
 | `security.user_account_audit.guest_enabled` | user_account_audit | Review user accounts, admin privileges, Guest, and auto-login |
+| `security.user_account_audit.hidden_admin` | user_account_audit | Review user accounts, admin privileges, Guest, and auto-login |
 | `security.vpn_config.no_vpn` | vpn_config | Review VPN configuration |
 | `security.vpn_config.pptp_detected` | vpn_config | Review VPN configuration |
 | `security.vpn_config.third_party_vpns` | vpn_config | Review VPN configuration |

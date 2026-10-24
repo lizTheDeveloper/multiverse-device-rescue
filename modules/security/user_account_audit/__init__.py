@@ -27,6 +27,7 @@ class Module(ModuleBase):
         "security.user_account_audit.guest_enabled",
         "security.user_account_audit.auto_login",
         "security.user_account_audit.admin_accounts",
+        "security.user_account_audit.hidden_admin",
         "security.user_account_audit.couldnt_check",
     ]
 
@@ -108,6 +109,32 @@ class Module(ModuleBase):
         except Exception as e:
             pass
 
+        # An admin account named like a system account ("_something") that Apple
+        # doesn't ship is a known way to keep hidden access.
+        hidden = [u for u in admin_users if u.startswith("_")]
+        if hidden:
+            findings.append(
+                Finding(
+                    title="A hidden administrator account is on this Mac",
+                    description=(
+                        f"These accounts can administer this Mac and have names that "
+                        f"look like macOS system accounts: {', '.join(hidden)}. macOS "
+                        "does not ship administrator accounts with names like that, and "
+                        "such accounts do not show in System Settings. Someone may have "
+                        "created it to keep access. It could also come from software "
+                        "you installed on purpose, such as an IT management tool.\n\n"
+                        "What to do: If you did not set this up, or your IT department "
+                        "does not manage this Mac, do not delete anything yourself. Get "
+                        "help from someone you trust, and if you think someone is "
+                        "monitoring you, read the safety note first."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.user_account_audit.hidden_admin",
+                    data={"check": "hidden_admin", "users": hidden},
+                )
+            )
+
         # Report admin users (informational)
         if admin_users and len(admin_users) > 1:
             admin_list = ", ".join(admin_users)
@@ -160,6 +187,21 @@ class Module(ModuleBase):
                         error=None,
                     )
                 )
+            elif check == "hidden_admin":
+                actions.append(
+                    Action(
+                        title="Check the hidden administrator account",
+                        description=(
+                            f"{', '.join(finding.data.get('users', []))} can administer "
+                            "this Mac but does not show in System Settings. Don't remove "
+                            "it yourself. Ask whoever manages this Mac whether it is theirs; "
+                            "if nobody should have it, get help from someone you trust first."
+                        ),
+                        risk_level=RiskLevel.SAFE,
+                        success=True,
+                        error=None,
+                    )
+                )
             elif check == "admin_accounts":
                 users = finding.data.get("users", [])
                 user_list = ", ".join(users)
@@ -192,6 +234,10 @@ class Module(ModuleBase):
         # Filter out system accounts (starting with _)
         return [u for u in users if not u.startswith("_")]
 
+    # Members Apple itself puts in the admin group: root, and the Setup Assistant
+    # account. Any other member, including one that starts with "_", is reported.
+    _APPLE_ADMIN_MEMBERS = frozenset({"root", "_mbsetupuser"})
+
     def _get_admin_users(self) -> list[str] | None:
         """People who are administrators; None if macOS didn't answer.
 
@@ -215,7 +261,7 @@ class Module(ModuleBase):
         if not line.startswith("GroupMembership:"):
             return None
         members = line.replace("GroupMembership:", "").strip().split()
-        return [m for m in members if m != "root" and not m.startswith("_")]
+        return [m for m in members if m not in self._APPLE_ADMIN_MEMBERS]
 
     def _is_guest_enabled(self) -> bool:
         """Check if the Guest account is enabled."""
