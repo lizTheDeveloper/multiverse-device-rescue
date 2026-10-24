@@ -363,3 +363,29 @@ def test_unreadable_crontab_is_reported_not_clean():
     with patch("subprocess.run", side_effect=_fake_run_no_crons()):
         result = mod.check(_make_profile())
     assert not result.has_issues
+
+
+def test_redirect_cannot_hide_a_program_joined_without_spaces():
+    mod = _get_module()
+    for entry in (
+        "0 * * * * echo hi >/dev/null&&/var/tmp/p",
+        "* * * * * true >/dev/null;/tmp/.x/run",
+        "* * * * * true 2>&1|/tmp/x",
+        "* * * * * true >>/dev/null||/tmp/x",
+        "* * * * * true >/dev/null&/tmp/x",
+    ):
+        assert mod._has_suspicious_path(entry), entry
+    assert not mod._has_suspicious_path("*/5 * * * * /opt/x.sh >>/tmp/x.log 2>&1")
+    assert not mod._has_suspicious_path("*/5 * * * * /opt/x.sh > /tmp/x.log 2>&1")
+
+
+def test_tmp_joined_cron_line_is_critical_end_to_end():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and "crontab" in cmd:
+            return _make_subprocess_result(stdout="0 * * * * echo hi >/dev/null&&/var/tmp/p\n")
+        return _make_subprocess_result(stdout="")
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "suspicious_path")
+    assert f.severity == Severity.CRITICAL

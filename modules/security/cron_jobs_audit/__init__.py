@@ -460,7 +460,7 @@ class Module(ModuleBase):
         """Check if entry executes from /tmp, /var/tmp, or starts with a dot."""
         # Output redirects (">> /tmp/x.log 2>&1") only write a log; they don't run
         # anything from there, so look at the command without them.
-        command = re.sub(r"\d*>>?\s*&?\S+", " ", entry)
+        command = re.sub(r"\d*>>?\s*&?[^\s;&|()<>]+", " ", entry)
         if "/tmp/" in command or "/var/tmp/" in command:
             return True
 
