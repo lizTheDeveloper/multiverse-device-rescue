@@ -331,39 +331,83 @@ def test_emitted_codes_are_declared():
     assert all(c.startswith("security.suspicious_processes.") for c in declared)
 
 
-# Real `codesign --verify <app>` stderr on macOS 26 (exit 1):
-#   "ACE Studio.app: code object is not signed at all"
-#   "Blender.app: a sealed resource is missing or invalid"
-# Signed apps (Safari, Chrome) exit 0 and print nothing. A missing bundle id
-# via `defaults read <app> CFBundleIdentifier` fails for EVERY app, so it must
-# not be used to decide "unsigned".
-def test_unsigned_apps_come_from_codesign_not_defaults(tmp_path):
+# Real codesign output on macOS 26 (exit 1 on failure):
+#  `codesign --verify "ACE Studio.app"` ->
+#     ACE Studio.app: code object is not signed at all
+#     In subcomponent: /Applications/ACE Studio.app/Contents/MacOS/restarter
+#  (its main bundle IS signed: `codesign -dv` shows Identifier=com.timedomain.AceStudio)
+#  `codesign --verify LibreWolf.app` -> "... not signed at all\nIn architecture: x86_64"
+#  `codesign -dv unetbootin.app` -> "unetbootin.app: code object is not signed at all"
+#  `codesign --verify Blender.app` -> "Blender.app: a sealed resource is missing or invalid"
+ACE_VERIFY = ("ACE Studio.app: code object is not signed at all\n"
+              "In subcomponent: /Applications/ACE Studio.app/Contents/MacOS/restarter\n")
+LIBRE_DV = "LibreWolf.app: code object is not signed at all\n"  # real `-dv` (x86_64-only, unsigned)
+ARCH_VERIFY = ("Universal.app: code object is not signed at all\n"
+               "In architecture: x86_64\n")
+
+
+def _codesign_check(tmp_path, names, dv, verify, budget=None, slow=()):
     mod = _get_module()
-    for name in ("Safari.app", "ACE Studio.app", "Blender.app"):
-        (tmp_path / name).mkdir()
+    for n in names:
+        (tmp_path / n).mkdir()
     base = _make_run_result(ps_output=_make_ps_output([
         {"user": "user", "pid": "100", "cpu": "0.5", "mem": "2.0", "command": "/usr/bin/python3"}]))
 
     def fake(cmd, **kw):
         if cmd[0] == "codesign":
+            name = cmd[-1].rsplit("/", 1)[-1]
             r = MagicMock(); r.stdout = ""; r.returncode = 0; r.stderr = ""
-            if "ACE Studio" in cmd[-1]:
-                r.returncode = 1
-                r.stderr = "ACE Studio.app: code object is not signed at all\n"
-            if "Blender" in cmd[-1]:
-                r.returncode = 1
-                r.stderr = "Blender.app: a sealed resource is missing or invalid\n"
+            if cmd[1] == "-dv":
+                if name in dv:
+                    r.returncode = 1; r.stderr = dv[name]
+                else:
+                    r.stderr = f"Identifier=com.example.{name}\n"
+            else:
+                if name in slow:
+                    import subprocess as sp
+                    raise sp.TimeoutExpired(cmd, kw.get("timeout", 1))
+                if name in verify:
+                    r.returncode = 1; r.stderr = verify[name]
             return r
         return base(cmd, **kw)
 
     real_path = Path
-
-    with patch("modules.security.suspicious_processes.subprocess.run", side_effect=fake), \
-         patch("modules.security.suspicious_processes.Path",
+    if budget is not None:
+        mod.VERIFY_BUDGET_SECONDS = budget
+    modobj = sys.modules[type(mod).__module__]
+    with patch.object(modobj.subprocess, "run", side_effect=fake), \
+         patch.object(modobj, "Path",
                side_effect=lambda *a: tmp_path if a == ("/Applications",) else real_path(*a)):
-        result = mod.check(_make_profile())
-    f = [x for x in result.findings if x.data.get("check") == "unsigned_apps"]
-    assert len(f) == 1
-    assert [a["name"] for a in f[0].data["apps"]] == ["ACE Studio.app"]
-    assert [a["name"] for a in f[0].data["broken_signature_apps"]] == ["Blender.app"]
-    assert "Safari" not in f[0].description
+        return mod.check(_make_profile())
+
+
+def test_unsigned_vs_partly_unsigned_vs_broken(tmp_path):
+    result = _codesign_check(
+        tmp_path, ["Safari.app", "ACE Studio.app", "Blender.app", "unetbootin.app", "LibreWolf.app", "Universal.app"],
+        dv={"unetbootin.app": "unetbootin.app: code object is not signed at all\n",
+            "LibreWolf.app": LIBRE_DV},
+        verify={"ACE Studio.app": ACE_VERIFY, "Universal.app": ARCH_VERIFY,
+                "Blender.app": "Blender.app: a sealed resource is missing or invalid\n"})
+    f = [x for x in result.findings if x.data.get("check") == "unsigned_apps"][0]
+    assert sorted(a["name"] for a in f.data["apps"]) == ["LibreWolf.app", "unetbootin.app"]
+    assert sorted(a["name"] for a in f.data["partly_unsigned_apps"]) == ["ACE Studio.app", "Universal.app"]
+    assert [a["name"] for a in f.data["broken_signature_apps"]] == ["Blender.app"]
+    # a signed app with an unsigned helper is NOT "no code signature at all"
+    no_sig = f.description.split("have no code signature at all:")[1].split(".")[0]
+    assert "ACE Studio" not in no_sig and "Universal" not in no_sig
+    assert "Safari" not in f.description
+
+
+def test_slow_verification_is_reported_not_dropped(tmp_path):
+    result = _codesign_check(
+        tmp_path, ["Safari.app", "Palworld.app"], dv={}, verify={}, slow=("Palworld.app",))
+    cc = [x for x in result.findings if x.data.get("check") == "couldnt_check"]
+    assert len(cc) == 1 and "Palworld.app" in cc[0].description
+
+
+def test_total_verify_budget_lists_apps_not_reached(tmp_path):
+    result = _codesign_check(
+        tmp_path, ["A.app", "B.app", "C.app"], dv={}, verify={}, budget=0.0)
+    cc = [x for x in result.findings if x.data.get("check") == "couldnt_check"]
+    assert len(cc) == 1
+    assert cc[0].data["apps"] == ["A.app", "B.app", "C.app"]
