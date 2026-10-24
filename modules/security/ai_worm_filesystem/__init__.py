@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import time
 import shutil
 import subprocess
 from pathlib import Path
@@ -80,13 +81,17 @@ def _in_package_tree(path: str) -> bool:
 
 _SCRIPT_EXTENSIONS ={".py", ".js", ".mjs", ".sh", ".bash", ".zsh", ".ps1", ".ts"}
 
+# Most suspicious first: if the time runs out, it runs out on the caches.
 _SCAN_DIRS_UNIX = [
+    "/tmp",
+    "/var/tmp",
     "~/.local/bin",
     "~/.config",
     "~/.cache",
-    "/tmp",
-    "/var/tmp",
 ]
+
+# A scan gives each check 60 s; a big ~/.cache can hold 100,000+ scripts.
+SCAN_BUDGET_SECONDS = 40
 
 _SCAN_DIRS_WIN = [
     "%TEMP%",
@@ -108,6 +113,7 @@ class Module(ModuleBase):
         "security.ai_worm_filesystem.known_payload_path",
         "security.ai_worm_filesystem.known_hash_match",
         "security.ai_worm_filesystem.obfuscated_script",
+        "security.ai_worm_filesystem.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -344,6 +350,24 @@ class Module(ModuleBase):
                     },
                 )
             )
+        if getattr(self, "_not_scanned", None):
+            findings.append(
+                Finding(
+                    title="Some folders weren't searched for suspicious scripts",
+                    description=(
+                        "There were too many files to search in the time a scan "
+                        "allows, so these weren't searched (or only partly): "
+                        + ", ".join(self._not_scanned)
+                        + ". The most likely hiding places were searched first. "
+                        "Finding nothing in the folders that were searched "
+                        "doesn't clear the ones that weren't."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.ai_worm_filesystem.couldnt_check",
+                    data={"check": "couldnt_check", "not_scanned": list(self._not_scanned)},
+                )
+            )
         if library_mentions:
             findings.append(
                 Finding(
@@ -382,12 +406,22 @@ class Module(ModuleBase):
         else:
             scan_dirs = [str(Path(d).expanduser()) for d in _SCAN_DIRS_UNIX]
 
+        self._not_scanned: list[str] = []
+        deadline = time.monotonic() + SCAN_BUDGET_SECONDS
         for dir_path in scan_dirs:
             d = Path(dir_path)
             if not d.exists():
                 continue
+            if time.monotonic() > deadline:
+                self._not_scanned.append(dir_path)
+                continue
             try:
+                seen = 0
                 for f in d.rglob("*"):
+                    seen += 1
+                    if seen % 200 == 0 and time.monotonic() > deadline:
+                        self._not_scanned.append(f"{dir_path} (partly)")
+                        break
                     if not f.is_file():
                         continue
                     if f.suffix not in _SCRIPT_EXTENSIONS:
@@ -396,10 +430,14 @@ class Module(ModuleBase):
                         if f.stat().st_size > 1 * 1024 * 1024:
                             continue
                         content = f.read_text(encoding="utf-8", errors="ignore")
-                        for kind, patterns in (
-                            ("obfuscated", _OBFUSCATION_PATTERNS),
-                            ("pipe_to_shell", _PIPE_TO_SHELL_PATTERNS),
-                        ):
+                        # Every pattern needs one of these words, and a plain
+                        # substring test is far cheaper than a regex search.
+                        kinds = []
+                        if "eval" in content or "exec" in content:
+                            kinds.append(("obfuscated", _OBFUSCATION_PATTERNS))
+                        if "curl" in content or "wget" in content:
+                            kinds.append(("pipe_to_shell", _PIPE_TO_SHELL_PATTERNS))
+                        for kind, patterns in kinds:
                             match = next(
                                 (m for m in (p.search(content) for p in patterns) if m),
                                 None,
