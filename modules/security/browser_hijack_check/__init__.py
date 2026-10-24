@@ -61,6 +61,13 @@ class Module(ModuleBase):
     # sites.google.com, docs.google.com etc. host content anyone can publish.
     GOOGLE_COUNTRY_SUFFIXES = frozenset("ad ae al am as at az ba be bf bg bi bj bs bt by ca cat cd cf cg ch ci cl cm cn co.ao co.bw co.ck co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.uz co.ve co.vi co.za co.zm co.zw com.af com.ag com.ai com.ar com.au com.bd com.bh com.bn com.bo com.br com.bz com.co com.cu com.cy com.do com.ec com.eg com.et com.fj com.gh com.gi com.gt com.hk com.jm com.kh com.kw com.lb com.ly com.mm com.mt com.mx com.my com.na com.ng com.ni com.np com.om com.pa com.pe com.pg com.ph com.pk com.pr com.py com.qa com.sa com.sb com.sg com.sl com.sv com.tj com.tr com.tw com.ua com.uy com.vc com.vn cv cz de dj dk dm dz ee es fi fm fr ga ge gg gl gm gr gy hn hr ht hu ie im iq is it je jo kg ki kz la li lk lt lu lv md me mg mk ml mn ms mu mv mw ne nl no nr nu pl pn ps pt ro rs ru rw sc se sh si sk sm sn so sr st td tg tk tl tm tn to tt vg vu ws".split())
 
+    # Hosts typical of browser hijackers.
+    HIJACKER_HOST_RE = re.compile(
+        r"(trovi|conduit|babylon|delta-?search|mysearch|search-?marquis|searchbaron|"
+        r"yessearch|hao123|webssearches|izito|myway|mystart|search-?(?:results|hub)|"
+        r"[a-z0-9-]*-search\.[a-z]+$)"
+    )
+
     LEGITIMATE_PAGES = {
         "about:blank",
         "about:home",
@@ -409,20 +416,27 @@ class Module(ModuleBase):
                 f"Chrome home page and start-up pages ({read} profile{'s' if read != 1 else ''}), "
                 f"search engine ({search_read} of {read})"
             )
-        if startup_pages:
+        ordinary = [u for u in startup_pages if self._is_ordinary_page(u)]
+        for u in startup_pages:
+            if u not in ordinary:
+                findings.append(self._warn(
+                    "Chrome", "homepage", u,
+                    code="security.browser_hijack_check.chrome_homepage_suspicious"))
+        if ordinary:
             findings.append(
                 Finding(
                     title="Chrome opens specific pages when it starts",
                     description=(
                         "Chrome is set to open these pages: "
-                        + ", ".join(startup_pages[:5])
-                        + ". Many people choose this on purpose. If you did not set "
-                        "them, check Chrome > Settings > On startup."
+                        + ", ".join(ordinary[:5])
+                        + ". Many people choose this on purpose.\n\n"
+                        "What to do: If you did not set them, check Chrome > Settings > "
+                        "On startup."
                     ),
                     severity=Severity.WARNING if managed else Severity.INFO,
                     category=self.category,
                     code="security.browser_hijack_check.chrome_homepage_suspicious",
-                    data={"check": "chrome_homepage_suspicious", "homepage": ", ".join(startup_pages[:5])},
+                    data={"check": "chrome_homepage_suspicious", "homepage": ", ".join(ordinary[:5])},
                 )
             )
         if managed:
@@ -541,6 +555,17 @@ class Module(ModuleBase):
         except ValueError:
             return False
         return bool(host) and self._host_allowed(host)
+
+    def _is_ordinary_page(self, url: str) -> bool:
+        """A plain http(s) page on a host that does not look like a hijacker's."""
+        low = url.strip().lower()
+        if not low.startswith(("https://", "http://")):
+            return False
+        try:
+            host = urlparse(low).hostname or ""
+        except ValueError:
+            return False
+        return bool(host) and not self.HIJACKER_HOST_RE.search(host)
 
     def _is_legitimate_search_engine(self, engine: str) -> bool:
         """True only if the identifier IS a known search engine (whole-value match)."""

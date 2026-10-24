@@ -290,3 +290,15 @@ def test_clean_message_names_only_what_was_read(tmp_path):
     assert "search engine (1 of 2)" in clean.description
     cc = next(f for f in result.findings if f.data["check"] == "couldnt_check")
     assert "Profile 1" in cc.description
+
+
+def test_odd_scheme_and_hijacker_startup_pages_stay_warnings(tmp_path):
+    mod = _get_module()
+    _chrome_prefs(tmp_path, "Default", {
+        "default_search_provider_data": {"mirrored_template_url_data": _GOOGLE_TPL},
+        "session": {"restore_on_startup": 4, "startup_urls": [
+            "javascript:alert(1)", "data:text/html,x", "file:///tmp/x.html", "https://search.trovi.com/"]},
+    })
+    result = _run_with_home(mod, tmp_path)
+    w = [f for f in result.findings if f.data["check"] == "chrome_homepage_suspicious"]
+    assert len(w) == 4 and all(f.severity == Severity.WARNING for f in w)

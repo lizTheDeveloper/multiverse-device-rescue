@@ -27,6 +27,15 @@ def _get_module():
     return next(m for m in modules if m.name == "chrome_extensions")
 
 
+def _store_record(tmp_path, ext_id, profile="Default", **rec):
+    d = tmp_path / "Library/Application Support/Google/Chrome" / profile
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "Secure Preferences"
+    cur = json.loads(f.read_text()) if f.exists() else {"extensions": {"settings": {}}}
+    cur["extensions"]["settings"][ext_id] = rec or {"location": 1, "from_webstore": True}
+    f.write_text(json.dumps(cur))
+
+
 def _create_extension(tmp_path, ext_id, name, permissions=None, host_permissions=None, profile="Default", extra=None):
     """Helper to create a fake Chrome extension with manifest.json"""
     if permissions is None:
@@ -301,10 +310,10 @@ def test_other_profiles_are_read(tmp_path):
 def test_host_permissions_and_content_scripts_count_as_all_sites(tmp_path):
     mod = _get_module()
     # Coinbase Wallet / Grammarly style: v3 host_permissions
-    _create_extension(tmp_path, "c" * 32, "Wallet", permissions=["storage"], host_permissions=["https://*/*"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+    _create_extension(tmp_path, "c" * 32, "Wallet", permissions=["storage"], host_permissions=["https://*/*"]); _store_record(tmp_path, "c" * 32)
     # Content-script-only reach
     _create_extension(tmp_path, "d" * 32, "Scripty", permissions=[],
-                      extra={"content_scripts": [{"matches": ["*://*/*"], "js": ["a.js"]}], "update_url": "https://clients2.google.com/service/update2/crx"})
+                      extra={"content_scripts": [{"matches": ["*://*/*"], "js": ["a.js"]}]}); _store_record(tmp_path, "d" * 32)
     with patch("pathlib.Path.home", return_value=tmp_path):
         result = mod.check(_make_profile())
     inst = next(f for f in result.findings if f.data["check"] == "installed_extensions")
@@ -384,7 +393,7 @@ def test_switched_off_extension_is_listed_but_not_warned(tmp_path):
 def test_store_extension_with_cookies_is_info_and_plain(tmp_path):
     mod = _get_module()
     _create_extension(tmp_path, "j" * 32, "Honey", permissions=["cookies"],
-                      host_permissions=["<all_urls>"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+                      host_permissions=["<all_urls>"]); _store_record(tmp_path, "j" * 32)
     with patch("pathlib.Path.home", return_value=tmp_path):
         result = mod.check(_make_profile())
     f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
@@ -401,11 +410,21 @@ def test_sideloaded_all_sites_extension_with_cookies_is_warning(tmp_path):
     assert f.severity == Severity.WARNING and f.data["from_web_store"] is False
 
 
-def test_unpacked_location_is_not_store_even_with_store_update_url(tmp_path):
+def test_manifest_update_url_is_not_trusted(tmp_path):
+    """The author controls update_url: a store URL there with no Chrome record is not the store."""
     mod = _get_module()
-    _create_extension(tmp_path, "l" * 32, "Dev", permissions=[], host_permissions=["<all_urls>"], extra={"update_url": "https://clients2.google.com/service/update2/crx"})
-    prefs = tmp_path / "Library/Application Support/Google/Chrome/Default/Preferences"
-    prefs.write_text(json.dumps({"extensions": {"settings": {"l" * 32: {"location": 4}}}}))
+    _create_extension(tmp_path, "l" * 32, "Faker", permissions=["cookies"], host_permissions=["<all_urls>"],
+                      extra={"update_url": "https://clients2.google.com/service/update2/crx"})
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "broad_permissions")
+    assert f.severity == Severity.WARNING
+
+
+def test_other_location_is_not_store(tmp_path):
+    mod = _get_module()
+    _create_extension(tmp_path, "m" * 32, "Dev", permissions=["cookies"], host_permissions=["<all_urls>"])
+    _store_record(tmp_path, "m" * 32, location=4, from_webstore=True)
     with patch("pathlib.Path.home", return_value=tmp_path):
         result = mod.check(_make_profile())
     f = next(f for f in result.findings if f.data["check"] == "broad_permissions")

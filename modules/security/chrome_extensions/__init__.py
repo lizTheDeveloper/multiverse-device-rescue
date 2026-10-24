@@ -334,13 +334,11 @@ class Module(ModuleBase):
                     x in self.ALL_SITE_PATTERNS or x == "all_urls"
                     for x in perms + hosts + scripts
                 )
-                upd = manifest.get("update_url")
+                # Decide "from the Web Store" only from Chrome's own record for this
+                # profile; the manifest (including update_url) is written by the
+                # extension's author and proves nothing.
                 st = settings.get(ext_id) or {}
-                from_store = (
-                    isinstance(upd, str)
-                    and upd.rstrip("/") in self.STORE_UPDATE_URLS
-                    and st.get("location") != 4  # 4 = loaded unpacked
-                )
+                from_store = st.get("location") == 1 and st.get("from_webstore") is True
                 merged[ext_id] = {
                     "from_store": from_store,
                     "name": self._extension_name(manifest, version_dir, ext_id),
