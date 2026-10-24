@@ -1,8 +1,8 @@
 import subprocess
 import os
+import plistlib
 import re
 from pathlib import Path
-from shlex import quote
 
 from rescue.models import (
     Action,
@@ -55,6 +55,8 @@ class Module(ModuleBase):
     emits_codes = [
         "security.kext_audit.loaded_third_party_kext",
         "security.kext_audit.kext_file",
+        "security.kext_audit.system_extensions",
+        "security.kext_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -62,6 +64,24 @@ class Module(ModuleBase):
 
         # Get loaded kexts from kextstat
         loaded_kexts = self._get_loaded_kexts()
+        loaded_known = loaded_kexts is not None
+        loaded_kexts = loaded_kexts or []
+        loaded_ids = {k["bundle_id"] for k in loaded_kexts}
+        if not loaded_known:
+            findings.append(
+                Finding(
+                    title="Couldn't list the drivers loaded right now",
+                    description=(
+                        "macOS didn't answer when asked which old-style drivers are loaded, "
+                        "so that part wasn't checked. Driver files found below may or may "
+                        "not be running."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.kext_audit.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
 
         # Check for third-party loaded kexts
         for kext in loaded_kexts:
@@ -147,27 +167,58 @@ class Module(ModuleBase):
         kext_files = self._get_kext_files()
         for kext_path in kext_files:
             kext_name = Path(kext_path).stem
+            bundle_id = self._kext_bundle_id(kext_path)
+            if bundle_id and bundle_id in loaded_ids:
+                continue  # running: already reported above
+            state = (
+                "It is not loaded right now, so it is not running."
+                if loaded_known
+                else "We couldn't tell whether it is running."
+            )
             findings.append(
                 Finding(
                     title=f"Old-style driver file found: {kext_name}",
                     description=(
                         f"Your Mac has a file named '{kext_name}.kext' in its system folders. "
-                        "These are old-style drivers that Apple no longer supports on "
-                        "modern Macs. However, old drivers can sometimes cause your Mac "
-                        "to crash or slow down.\n\n"
-                        "What to do: Check if you still use the software that installed "
-                        "this. If you don't, uninstall that software; its uninstaller "
-                        "removes the driver properly."
+                        f"{state} These are old-style drivers that Apple no longer "
+                        "supports on modern Macs; leftover ones are usually from "
+                        "hardware or software you used in the past.\n\n"
+                        "What to do: Nothing urgent. If you no longer use the software "
+                        "that installed this, use that software's uninstaller; don't "
+                        "delete system folders by hand."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.kext_audit.kext_file",
                     data={
                         "check": "kext_file",
                         "path": kext_path,
                         "name": kext_name,
+                        "bundle_id": bundle_id,
                         "source": "filesystem",
                     },
+                )
+            )
+
+        # Third-party system and driver extensions (the modern replacement for kexts)
+        sysext = self._get_system_extensions()
+        if sysext:
+            names = ", ".join(f"{e['name']} ({e['bundle_id']})" for e in sysext)
+            findings.append(
+                Finding(
+                    title=f"Approved system extensions: {len(sysext)}",
+                    description=(
+                        f"These apps have added system or driver extensions that macOS "
+                        f"has approved: {names}. This is normal for virtual cameras, "
+                        "VPNs, security tools and hardware drivers. Check that you "
+                        "recognise each one.\n\n"
+                        "What to do: Open System Settings > General > Login Items & "
+                        "Extensions to switch any you don't use off."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.kext_audit.system_extensions",
+                    data={"check": "system_extensions", "extensions": sysext},
                 )
             )
 
@@ -183,16 +234,17 @@ class Module(ModuleBase):
 
             if check == "loaded_third_party_kext":
                 description = (
-                    f"Unload the kext '{kext_name}' (ID: {bundle_id}). "
-                    f"This requires sudo: `sudo kextunload -b {quote(str(bundle_id))}`. "
-                    f"Then reboot or disable the kext in System Preferences to prevent reload."
+                    f"'{kext_name}' (ID: {bundle_id}) is an old-style driver. Find the app "
+                    f"that installed it and check for an update, or use its uninstaller."
                 )
             elif check == "kext_file":
                 description = (
-                    f"Remove the kext file '{kext_path}'. "
-                    f"This requires sudo: `sudo rm -rf {quote(str(kext_path))}`. "
-                    f"Consider backing it up first if you need it."
+                    f"The file '{kext_path}' is left over from software that installed an "
+                    f"old-style driver. If you no longer use that software, use its "
+                    f"uninstaller rather than deleting the file by hand."
                 )
+            elif check == "system_extensions":
+                continue
             else:
                 continue
 
@@ -207,30 +259,62 @@ class Module(ModuleBase):
             )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_loaded_kexts(self) -> list[dict]:
-        """Parse kextstat output to get list of loaded kexts"""
+    def _get_loaded_kexts(self) -> list[dict] | None:
+        """Parse kextstat output to get list of loaded kexts; None if it couldn't run."""
         kexts = []
         try:
             result = subprocess.run(
                 ["kextstat"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return kexts
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
 
-            lines = result.stdout.strip().split("\n")
-            # Skip header line
-            for line in lines[1:]:
-                if not line.strip():
-                    continue
-                kext = self._parse_kextstat_line(line)
-                if kext:
-                    kexts.append(kext)
-        except OSError:
-            pass
-
+        lines = result.stdout.strip().split("\n")
+        # Skip header line
+        for line in lines[1:]:
+            if not line.strip():
+                continue
+            kext = self._parse_kextstat_line(line)
+            if kext:
+                kexts.append(kext)
         return kexts
+
+    def _kext_bundle_id(self, kext_path: str) -> str | None:
+        try:
+            with open(Path(kext_path) / "Contents" / "Info.plist", "rb") as f:
+                return plistlib.load(f).get("CFBundleIdentifier")
+        except Exception:
+            return None
+
+    def _get_system_extensions(self) -> list[dict]:
+        """Third-party extensions listed by `systemextensionsctl list`."""
+        try:
+            result = subprocess.run(
+                ["systemextensionsctl", "list"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if result.returncode != 0:
+            return []
+        found = []
+        # Rows: "*\t*\tTEAMID\tbundle.id (ver/build)\tName\t[activated enabled]"
+        for line in result.stdout.split("\n"):
+            cols = line.split("\t")
+            if len(cols) >= 6 and cols[0] in ("*", "") and "activated" in cols[-1]:
+                bundle = cols[3].split(" ")[0]
+                found.append({"bundle_id": bundle, "name": cols[4], "team_id": cols[2],
+                              "state": cols[-1].strip("[] ")})
+        return found
 
     def _parse_kextstat_line(self, line: str) -> dict | None:
         """Parse a single line from kextstat output"""
@@ -275,7 +359,9 @@ class Module(ModuleBase):
     def _is_unsigned_kext(self, kext: dict) -> bool:
         """Check if a kext is unsigned"""
         # A kext without linked references is likely unsigned or improperly signed
-        return not kext.get("has_linked_refs", False)
+        # kextstat doesn't show signatures; a missing "linked against" list only means
+        # the driver depends on nothing, so it is not evidence of an unsigned driver.
+        return False
 
     def _get_kext_files(self) -> list[str]:
         """Find kext files in /Library/Extensions/"""
