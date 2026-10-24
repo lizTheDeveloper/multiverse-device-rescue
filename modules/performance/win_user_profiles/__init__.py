@@ -1,5 +1,6 @@
 import json
 import re
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -458,19 +459,21 @@ class Module(ModuleBase):
 
     def _get_directory_size_powershell(self, path: str) -> int | None:
         """Size of a folder in bytes, or None if it could not be measured."""
-        literal = path.replace("'", "''")
+        # The folder name reaches PowerShell through the environment, never the
+        # command text, so no character in it can end a string early.
         cmd = [
             "powershell",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            f"(Get-ChildItem -LiteralPath '{literal}' -Recurse -Force -File -ErrorAction SilentlyContinue | "
+            "(Get-ChildItem -LiteralPath $env:RC_DIR_PATH -Recurse -Force -File -ErrorAction SilentlyContinue | "
             "Measure-Object Length -Sum).Sum",
         ]
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=120,
+                cmd, capture_output=True, text=True, timeout=45,
                 stdin=subprocess.DEVNULL,
+                env={**os.environ, "RC_DIR_PATH": path},
             )
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             return None

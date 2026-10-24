@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 from rescue.models import (
@@ -312,9 +313,10 @@ class Module(ModuleBase):
         a folder that does not exist and read 0.) A folder that does not exist
         is 0; a folder that exists but could not be read is None.
         """
-        template = path.replace("'", "''")
+        # The path reaches PowerShell through the environment, never the
+        # command text, so no character in it can end a string early.
         script = (
-            f"$p = [Environment]::ExpandEnvironmentVariables('{template}'); "
+            "$p = [Environment]::ExpandEnvironmentVariables($env:RC_DIR_PATH); "
             "if (-not (Test-Path -LiteralPath $p)) { 0 } else { "
             "$e = $null; "
             "$s = (Get-ChildItem -LiteralPath $p -Recurse -Force -File "
@@ -327,8 +329,9 @@ class Module(ModuleBase):
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=45,
                 stdin=subprocess.DEVNULL,
+                env={**os.environ, "RC_DIR_PATH": path},
             )
         except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
             return None

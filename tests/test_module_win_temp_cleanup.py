@@ -39,7 +39,7 @@ def _fake_run_clean():
     def fake_run(cmd, **kwargs):
         # Convert list to string for matching
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -62,7 +62,7 @@ def _fake_run_large_temp():
     """Large temp directory"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -85,7 +85,7 @@ def _fake_run_large_windows_update():
     """Large Windows Update cache"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -107,7 +107,7 @@ def _fake_run_full_recycle_bin():
     """Full Recycle Bin"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -232,7 +232,7 @@ def test_unreadable_folder_is_not_zero_and_is_reported():
     base = _fake_run_clean()
 
     def run(cmd, **kw):
-        c = " ".join(cmd)
+        c = " ".join(cmd) + (kw.get("env") or {}).get("RC_DIR_PATH", "")
         if "Prefetch" in c:  # access denied without administrator: script exits 3
             return _make_subprocess_result("", "Access denied", 3)
         return base(cmd, **kw)

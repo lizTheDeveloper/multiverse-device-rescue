@@ -39,7 +39,7 @@ def _fake_run_clean():
     def fake_run(cmd, **kwargs):
         # Convert list to string for matching
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -62,7 +62,7 @@ def _fake_run_large_wu_cache():
     """Large Windows Update cache (exceeds 1GB threshold)"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -85,7 +85,7 @@ def _fake_run_large_installer_cache():
     """Large Windows Installer cache"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -107,7 +107,7 @@ def _fake_run_high_total():
     """Total exceeds 5GB threshold"""
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+            cmd_str = " ".join(cmd) + " " + (kwargs.get("env") or {}).get("RC_DIR_PATH", "")
         else:
             cmd_str = cmd
 
@@ -244,7 +244,7 @@ def test_one_unreadable_folder_is_reported_not_zeroed():
     base = _fake_run_clean()
 
     def run(cmd, **kw):
-        if "Prefetch" in " ".join(cmd):
+        if "Prefetch" in " ".join(cmd) + (kw.get("env") or {}).get("RC_DIR_PATH", ""):
             return _make_subprocess_result("", "Access denied", 3)
         return base(cmd, **kw)
 
