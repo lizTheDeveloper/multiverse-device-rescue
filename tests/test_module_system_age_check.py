@@ -385,7 +385,7 @@ def test_macos_26_is_not_behind_and_15_is_one_behind():
     assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="26.3.1").findings)
     assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="15.2").findings)
     lag = [f for f in _run_with(_REAL_APPLE_SILICON_HW, version="13.5").findings if "behind" in f.title]
-    assert lag and lag[0].data["lag"] == 3  # 13 -> 14 -> 15 -> 26
+    assert lag and lag[0].data["lag"] == 4  # 13 -> 14 -> 15 -> 26 -> 27
 
 
 def test_unreadable_macos_version_is_not_reported_as_behind():
@@ -397,3 +397,10 @@ def test_unreadable_macos_version_is_not_reported_as_behind():
 def test_hardware_info_missing_is_info_not_critical():
     result = _run_with("")
     assert result.findings and all(f.severity != Severity.CRITICAL for f in result.findings)
+
+
+def test_latest_macos_is_27_and_26_is_one_behind():
+    assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="27.0").findings)
+    assert not any("behind" in f.title for f in _run_with(_REAL_APPLE_SILICON_HW, version="26.3.1").findings)
+    lag = [f for f in _run_with(_REAL_APPLE_SILICON_HW, version="14.8").findings if "behind" in f.title]
+    assert lag and lag[0].data["lag"] == 3 and lag[0].data["latest_version"] == 27  # 14->15->26->27

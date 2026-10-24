@@ -19,7 +19,7 @@ from rescue.module_base import ModuleBase
 # macOS major versions in release order. Apple jumped from 15 to 26, so "how many
 # versions behind" has to count releases, not subtract numbers. Update when a new
 # major release ships.
-_MACOS_MAJORS = [10, 11, 12, 13, 14, 15, 26]
+_MACOS_MAJORS = [10, 11, 12, 13, 14, 15, 26, 27]
 
 
 def _versions_behind(major: int) -> int:
