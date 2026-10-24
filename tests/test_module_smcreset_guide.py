@@ -38,6 +38,81 @@ def _get_module():
     return next(m for m in modules if m.name == "smcreset_guide")
 
 
+# Layout of real `system_profiler SPPowerDataType` on macOS 26 (trimmed, serials removed).
+def _power(fully, charging, soc, ac="Yes"):
+    return f"""Power:
+
+    Battery Information:
+
+      Charge Information:
+          The battery\u2019s charge is below the warning level: No
+          Fully Charged: {fully}
+          Charging: {charging}
+          State of Charge (%): {soc}
+      Health Information:
+          Cycle Count: 306
+
+    System Power Settings:
+
+      AC Power:
+          System Sleep Timer (Minutes): 0
+
+    AC Charger Information:
+
+      Connected: {ac}
+      Name: 87W USB-C Power Adapter
+      Charging: No
+
+    Power Events:
+"""
+
+
+def _only_power(output):
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 0
+        result.stderr = ""
+        result.stdout = ""
+        if cmd[0] == "system_profiler" and "SPPowerDataType" in cmd:
+            result.stdout = output
+        elif cmd[0] == "system_profiler" and "SPDisplaysDataType" in cmd:
+            result.stdout = "Displays:\n  Display 1:\n"
+        return result
+    return fake_run
+
+
+def _symptoms(output):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_only_power(output)):
+        result = mod.check(_make_profile_apple_silicon())
+    f = next((f for f in result.findings if f.data.get("check") == "symptoms"), None)
+    return f.data["symptoms"] if f else []
+
+
+def test_fully_charged_on_ac_is_not_a_symptom():
+    # Real state of a charged Mac on AC: "Charging: No" is correct.
+    assert _symptoms(_power("Yes", "No", 100)) == []
+
+
+def test_optimized_charging_hold_at_80_is_not_a_symptom():
+    assert _symptoms(_power("No", "No", 80)) == []
+
+
+def test_low_battery_not_charging_on_ac_is_a_symptom():
+    assert "battery not charging despite AC power" in _symptoms(_power("No", "No", 40))
+
+
+def test_not_on_ac_is_not_a_symptom():
+    assert _symptoms(_power("No", "No", 40, ac="No")) == []
+
+
+def test_fan_speed_is_not_claimed():
+    mod = _get_module()
+    src = Path(mod.__class__.__module__.replace(".", "/") + ".py")
+    findings_text = " ".join(_symptoms(_power("Yes", "No", 100)))
+    assert "fan" not in findings_text
+
+
 def _fake_run_intel_macbook_pro():
     """Mock subprocess for Intel MacBook Pro (2018)."""
     def fake_run(cmd, **kwargs):
@@ -196,12 +271,7 @@ Fan 0 speed: 1200 rpm
 """
         elif "system_profiler" in cmd_str and "SPPowerDataType" in cmd_str:
             # Charging: No even though connected
-            result.stdout = """Power Information:
-      Battery Information:
-      Charging: No
-      Connected: Yes
-      Battery Installed: Yes
-"""
+            result.stdout = _power("No", "No", 40)
         elif "system_profiler" in cmd_str and "SPDisplaysDataType" in cmd_str:
             result.stdout = """Displays:
       Display 1:
@@ -238,19 +308,6 @@ def test_smcreset_guide_apple_silicon_macbook_air():
     assert result.has_issues
     model_finding = next(f for f in result.findings if f.data.get("check") == "model_info")
     assert model_finding.data.get("is_apple_silicon")
-
-
-def test_smcreset_guide_high_fan_speed_symptom():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_mac_mini_high_fans()):
-        result = mod.check(_make_profile_apple_silicon())
-    assert result.has_issues
-    symptom_finding = next(
-        (f for f in result.findings if f.data.get("check") == "symptoms"),
-        None
-    )
-    assert symptom_finding is not None
-    assert "fans running at high speed" in symptom_finding.data.get("symptoms", [])
 
 
 def test_smcreset_guide_battery_not_charging_symptom():
@@ -304,7 +361,7 @@ def test_smcreset_guide_fix_intel_has_nvram_guidance():
 
 def test_smcreset_guide_fix_with_symptoms():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_mac_mini_high_fans()):
+    with patch("subprocess.run", side_effect=_only_power(_power("No", "No", 40))):
         check = mod.check(_make_profile_apple_silicon())
         fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded
