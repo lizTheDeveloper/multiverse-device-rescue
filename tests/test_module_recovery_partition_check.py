@@ -291,3 +291,11 @@ def test_t2_intel_mac_is_not_called_apple_silicon():
     mod = _get_module()
     assert mod._is_apple_silicon(_make_profile_t2()) is False
     assert mod._is_apple_silicon(_make_profile_apple_silicon()) is True
+
+
+def test_intel_core_m_macbook_is_not_apple_silicon():
+    from rescue.models import SystemProfile, Platform
+    mod = _get_module()
+    p = SystemProfile(platform=Platform.DARWIN, os_name="macOS", os_version="12", architecture="x86_64",
+                      cpu_model="Intel(R) Core(TM) m3-6Y30 CPU @ 0.90GHz", cpu_cores=2, ram_bytes=8 * 1024**3)
+    assert mod._is_apple_silicon(p) is False

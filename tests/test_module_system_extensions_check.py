@@ -357,3 +357,17 @@ def test_system_extensions_check_known_products():
     assert "CrowdStrike Falcon" in products
     assert "Microsoft Defender" in products
     assert "SentinelOne Singularity" in products
+
+
+def test_tab_inside_an_extension_name_does_not_shift_the_state():
+    from modules.integrity.system_extensions_check import _parse_systemextensionsctl
+    out = (
+        "1 extension(s)\n"
+        "--- com.apple.system_extension.endpoint_security (Go to 'System Settings')\n"
+        "enabled\tactive\tteamID\tbundleID (version)\tname\t[state]\n"
+        "*\t*\tTEAM123456\tcom.example.edr (1/1)\tExample\tEDR\t[activated enabled]\n"
+    )
+    ext = _parse_systemextensionsctl(out)
+    assert len(ext) == 1
+    assert ext[0]["state"] == "activated_enabled"
+    assert ext[0]["name"] == "Example\tEDR"

@@ -406,8 +406,8 @@ def _parse_systemextensionsctl(output: str) -> list[dict]:
         bundle = fields[3].split(" ")[0]
         extensions.append(
             {
-                "name": fields[4].strip() or bundle,
-                "state": _normalise_state(fields[5]),
+                "name": "\t".join(fields[4:-1]).strip() or bundle,
+                "state": _normalise_state(fields[-1]),
                 "category": category,
                 "bundle_id": bundle,
                 "team_id": fields[2].strip(),

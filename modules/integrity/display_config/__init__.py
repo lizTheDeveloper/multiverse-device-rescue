@@ -83,11 +83,9 @@ class Module(ModuleBase):
                         title=f"Display '{display['name']}' uses a scaled setting",
                         description=(
                             f"Your screen '{display['name']}' has {display['resolution']} "
-                            f"but is set to look like {display['ui_looks_like']}. "
-                            "Scaled settings can make text look slightly softer. This is a "
-                            "choice, not a fault.\n\n"
-                            "What to do (optional): Open System Settings > Displays and pick "
-                            "the 'Default' option if text looks soft to you."
+                            f"and is drawn at a scaled size ({display['ui_looks_like']}). "
+                            "Many Macs do this by default. Scaled sizes can make text look "
+                            "slightly softer on some screens; it is not a fault."
                         ),
                         severity=Severity.INFO,
                         category=self.category,

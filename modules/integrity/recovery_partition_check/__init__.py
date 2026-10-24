@@ -248,7 +248,7 @@ class Module(ModuleBase):
         """Check if system is Apple Silicon (M-series). Intel Macs with a T2 chip are not."""
         cpu = profile.cpu_model.lower() if profile.cpu_model else ""
         # Check for Apple Silicon indicators: M1, M2, M3, M4, etc., or T2
-        return bool(re.search(r"\b(apple m|m\d)", cpu))
+        return bool(re.search(r"\bapple m\d", cpu))
 
     def _run_diskutil_list(self) -> str:
         """Run diskutil list and return output."""

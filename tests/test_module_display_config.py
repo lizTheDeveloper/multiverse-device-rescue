@@ -113,3 +113,13 @@ def test_display_config_fix_is_informational():
         fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded
     assert len(fix.actions) > 0
+
+
+def test_scaled_note_does_not_imply_the_person_changed_a_default():
+    # MacBook Air-style panels: the default "looks like" is not half the native width.
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake(SCALED)):
+        result = mod.check(_make_profile())
+    note = next(f for f in result.findings if f.data.get("check") == "scaled_resolution")
+    assert "Default" not in note.description and "choice" not in note.description
+    assert "drawn at a scaled size" in note.description
