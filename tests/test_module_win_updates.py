@@ -44,8 +44,10 @@ def _fake_run(service_dict, start_returncode=0):
     return fake_run
 
 
-RUNNING_SERVICE = {"Name": "wuauserv", "DisplayName": "Windows Update", "Status": "Running"}
-STOPPED_SERVICE = {"Name": "wuauserv", "DisplayName": "Windows Update", "Status": "Stopped"}
+# The module's query casts enums to strings (Windows PowerShell 5.1 would print numbers).
+RUNNING_SERVICE = {"Name": "wuauserv", "Status": "Running", "StartType": "Manual"}
+STOPPED_SERVICE = {"Name": "wuauserv", "Status": "Stopped", "StartType": "Manual"}
+DISABLED_SERVICE = {"Name": "wuauserv", "Status": "Stopped", "StartType": "Disabled"}
 
 
 def test_win_updates_discovered():
@@ -63,24 +65,20 @@ def test_win_updates_healthy_when_service_running():
     assert not result.has_issues
 
 
-def test_win_updates_healthy_when_service_running_status_is_integer():
-    # Windows PowerShell 5.1's ConvertTo-Json serializes the
-    # ServiceControllerStatus enum as its raw integer (4 == Running)
-    # rather than the string name emitted by PowerShell 7+.
+def test_win_updates_stopped_on_demand_is_normal():
     mod = _get_module()
-    service = {"Name": "wuauserv", "DisplayName": "Windows Update", "Status": 4}
-    with patch("subprocess.run", side_effect=_fake_run(service)):
+    with patch("subprocess.run", side_effect=_fake_run(STOPPED_SERVICE)):
         result = mod.check(_make_profile())
     assert not result.has_issues
 
 
-def test_win_updates_warns_when_service_stopped():
+def test_win_updates_warns_when_service_disabled():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(STOPPED_SERVICE)):
+    with patch("subprocess.run", side_effect=_fake_run(DISABLED_SERVICE)):
         result = mod.check(_make_profile())
-    assert result.has_issues
     assert result.findings[0].severity == Severity.WARNING
-    assert result.findings[0].data["status"] == "Stopped"
+    assert result.findings[0].data["start_type"] == "Disabled"
+    assert "'1'" not in result.findings[0].description
 
 
 def test_win_updates_handles_unparseable_output():
@@ -94,12 +92,12 @@ def test_win_updates_handles_unparseable_output():
     mod = _get_module()
     with patch("subprocess.run", side_effect=bad_run):
         result = mod.check(_make_profile())
-    assert not result.has_issues
+    assert result.supported is False
 
 
 def test_win_updates_fix_starts_service():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(STOPPED_SERVICE)):
+    with patch("subprocess.run", side_effect=_fake_run(DISABLED_SERVICE)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     assert fix.all_succeeded
@@ -108,7 +106,7 @@ def test_win_updates_fix_starts_service():
 
 def test_win_updates_fix_handles_permission_failure():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run(STOPPED_SERVICE, start_returncode=1)):
+    with patch("subprocess.run", side_effect=_fake_run(DISABLED_SERVICE, start_returncode=1)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     assert not fix.all_succeeded

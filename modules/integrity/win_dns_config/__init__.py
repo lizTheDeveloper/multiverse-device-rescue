@@ -1,3 +1,5 @@
+import ipaddress
+import ipaddress
 import subprocess
 from typing import Optional
 
@@ -34,6 +36,10 @@ class Module(ModuleBase):
         "149.112.112.112": "Quad9",
     }
 
+    emits_codes = ["integrity.win_dns_config.couldnt_check"]
+
+    emits_codes = ["integrity.win_dns_config.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -62,11 +68,13 @@ class Module(ModuleBase):
                 dns_servers = finding.data.get("dns_servers", [])
                 actions.append(
                     Action(
-                        title="Using ISP default DNS servers",
+                        title="DNS servers not from a well-known public provider",
                         description=(
                             f"Current DNS servers: {', '.join(dns_servers)}. "
-                            "ISP DNS servers are often slow or unreliable. "
-                            "Consider switching to public DNS alternatives: "
+                            "If you did not choose these, they are probably from your internet "
+                            "provider or router, which is normal. If you did not expect "
+                            "them and your browsing behaves oddly, check them. "
+                            "Public DNS alternatives are: "
                             "1.1.1.1 (Cloudflare), 8.8.8.8 (Google), or 9.9.9.9 (Quad9). "
                             "To change: Settings > Network & Internet > Advanced network settings > "
                             "DNS server administration > Edit > Set to 'Manual' and enter the preferred DNS IPs."
@@ -105,14 +113,12 @@ class Module(ModuleBase):
                 )
             elif check_type == "dns_info":
                 dns_servers = finding.data.get("dns_servers", [])
-                is_automatic = finding.data.get("is_automatic", False)
                 actions.append(
                     Action(
                         title="DNS configuration information",
                         description=(
                             f"Configured DNS servers: {', '.join(dns_servers)}. "
-                            f"Configuration type: {'Automatic (DHCP)' if is_automatic else 'Manual'}. "
-                            "DNS is working properly and is configured with a recognized provider."
+                            "These belong to a well-known public provider."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -122,83 +128,103 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _check_dns_servers(self) -> Optional[list[Finding]]:
-        """Check configured DNS servers via PowerShell Get-DnsClientServerAddress."""
-        findings = []
+        """DNS servers used by network adapters that are up (IPv4)."""
+        couldnt = Finding(
+            title="Couldn't read your DNS settings",
+            description=(
+                "Windows did not return the DNS servers your computer uses, so "
+                "they were not checked."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="integrity.win_dns_config.couldnt_check",
+            data={"check_type": "dns_unreadable"},
+        )
         try:
             result = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses",
+                    "Get-DnsClientServerAddress -AddressFamily IPv4 | "
+                    "Where-Object { $_.ServerAddresses.Count -gt 0 -and "
+                    "(Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue).Status -eq 'Up' } | "
+                    "ForEach-Object { $_.ServerAddresses }",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return findings
+        except (subprocess.SubprocessError, OSError):
+            return [couldnt]
+        if result.returncode != 0:
+            return [couldnt]
 
-            output = result.stdout.strip()
-            if not output:
-                return findings
+        dns_servers = []
+        for ip in result.stdout.split("\n"):
+            ip = ip.strip()
+            if ip and ip not in dns_servers:
+                dns_servers.append(ip)
+        if not dns_servers:
+            return None  # no connected adapter has a DNS server: nothing to report
 
-            dns_servers = [ip.strip() for ip in output.split("\n") if ip.strip()]
-            if not dns_servers:
-                return findings
+        known = [ip for ip in dns_servers if ip in self.WELL_KNOWN_DNS]
+        local = []
+        other = []
+        for ip in dns_servers:
+            if ip in self.WELL_KNOWN_DNS:
+                continue
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                other.append(ip)
+                continue
+            (local if addr.is_private or addr.is_loopback or addr.is_link_local else other).append(ip)
 
-            # Check if using ISP/default DNS (not well-known public DNS)
-            using_isp_dns = all(ip not in self.WELL_KNOWN_DNS for ip in dns_servers)
-
-            if using_isp_dns:
-                findings.append(
-                    Finding(
-                        title=(
-                            "Your computer uses your internet provider's name lookup "
-                            f"({', '.join(dns_servers)})"
-                        ),
-                        description=(
-                            "Your computer is using DNS servers provided by your internet "
-                            f"service provider: {', '.join(dns_servers)}. DNS is the system "
-                            "that turns website names into addresses. Using your provider's "
-                            "servers is normal, but they can sometimes be slower or less "
-                            "private than public options.\n\n"
-                            "What to do: If you want faster or more private browsing, "
-                            "open Settings > Network & internet > DNS settings. You can "
-                            "manually set the DNS to 1.1.1.1 (Cloudflare) or 8.8.8.8 "
-                            "(Google)."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={"check_type": "isp_dns", "dns_servers": dns_servers},
-                    )
+        if other:
+            return [
+                Finding(
+                    title=(
+                        "Your computer uses DNS servers from outside your home network "
+                        f"({', '.join(other)})"
+                    ),
+                    description=(
+                        "Your computer looks up website names using "
+                        f"{', '.join(other)}. DNS is the system that turns website names "
+                        "into addresses. These are not one of the well-known public "
+                        "providers. That is normal when they come from your internet "
+                        "provider or your workplace. If you did not expect them, "
+                        "someone may have changed this setting.\n\n"
+                        "What to do: If you want to choose your own, open Settings > "
+                        "Network & internet > your connection > DNS server assignment, "
+                        "and enter 1.1.1.1 (Cloudflare) or 8.8.8.8 (Google)."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check_type": "isp_dns", "dns_servers": dns_servers},
                 )
-            else:
-                # Report using well-known DNS
-                dns_providers = [
-                    self.WELL_KNOWN_DNS.get(ip, ip) for ip in dns_servers
-                ]
-                findings.append(
-                    Finding(
-                        title="DNS configuration is optimal",
-                        description=(
-                            f"Using DNS servers from {', '.join(set(dns_providers))}: "
-                            f"{', '.join(dns_servers)}. DNS configuration is good."
-                        ),
-                        severity=Severity.INFO,
-                        category=self.category,
-                        data={
-                            "check_type": "dns_info",
-                            "dns_servers": dns_servers,
-                            "is_automatic": False,
-                        },
-                    )
-                )
-
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-
-        return findings if findings else None
+            ]
+        providers = sorted({self.WELL_KNOWN_DNS[ip] for ip in known})
+        text = (
+            f"Using DNS servers from {', '.join(providers)}: {', '.join(known)}."
+            if known
+            else ""
+        )
+        if local:
+            text += (
+                f" {', '.join(local)} is on your own network (usually your router, "
+                "a VPN or a filtering box), which is normal."
+            )
+        return [
+            Finding(
+                title="DNS servers look ordinary",
+                description=text.strip(),
+                severity=Severity.INFO,
+                category=self.category,
+                data={"check_type": "dns_info", "dns_servers": dns_servers},
+            )
+        ]
 
     def _check_dns_resolution(self) -> Optional[Finding]:
         """Test DNS resolution speed via PowerShell Resolve-DnsName."""
@@ -208,11 +234,14 @@ class Module(ModuleBase):
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    "Measure-Command { Resolve-DnsName google.com } | Select-Object -ExpandProperty TotalMilliseconds",
+                    "Resolve-DnsName localhost -ErrorAction SilentlyContinue | Out-Null; "
+                    "(Measure-Command { Resolve-DnsName microsoft.com -ErrorAction Stop | Out-Null })"
+                    ".TotalMilliseconds.ToString([cultureinfo]::InvariantCulture)",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return Finding(
@@ -235,7 +264,7 @@ class Module(ModuleBase):
             output = result.stdout.strip()
             if output:
                 try:
-                    time_ms = float(output)
+                    time_ms = float(output.replace(",", "."))
                     # Flag if resolution is slow (>500ms)
                     if time_ms > 500:
                         return Finding(
@@ -249,7 +278,7 @@ class Module(ModuleBase):
                                 "internet > DNS settings and try switching to a public "
                                 "DNS like 1.1.1.1 or 8.8.8.8."
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             data={"check_type": "dns_resolution", "time_ms": time_ms},
                         )
@@ -286,7 +315,8 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None

@@ -74,13 +74,14 @@ class Module(ModuleBase):
                         f"Windows is sending detailed usage data to Microsoft ({level_name})"
                     ),
                     description=(
-                        f"Your Windows privacy setting is currently set to {level_name}. "
+                        f"A Group Policy setting on this computer sets Windows diagnostic data "
+                        f"to {level_name}. "
                         "This means your computer sends detailed information about how "
-                        "you use it to Microsoft.\n\n"
+                        "you use it to Microsoft. It is often set by an employer or school.\n\n"
                         "What to do: Open Settings > Privacy & Security > Diagnostics "
                         "& feedback and turn off 'Send optional diagnostic data'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_cortana_telemetry.telemetry_level",
                     data={"check": "telemetry_level", "value": telemetry_level},
@@ -93,7 +94,7 @@ class Module(ModuleBase):
                 Finding(
                     title="Cortana is enabled",
                     description=(
-                        "Cortana is enabled and may collect voice, search, and activity "
+                        "A Group Policy setting allows Cortana, which may collect voice, search, and activity "
                         "data. Disable it in Settings > Privacy & Security > Voice "
                         "activation if privacy is a concern."
                     ),
@@ -116,7 +117,7 @@ class Module(ModuleBase):
                         "off the switch for 'Let apps use my advertising ID for in-app "
                         "experiences'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.win_cortana_telemetry.advertising_id",
                     data={"check": "advertising_id", "value": advertising_id},
@@ -129,7 +130,7 @@ class Module(ModuleBase):
                 Finding(
                     title="Activity History is enabled",
                     description=(
-                        "Windows Activity History is enabled, tracking your recent "
+                        "A Group Policy setting enables Windows Activity History, tracking your recent "
                         "activities. Disable it in Settings > Privacy & Security > "
                         "Activity History to reduce tracking."
                     ),
@@ -157,20 +158,37 @@ class Module(ModuleBase):
                 )
             )
 
-        # If no privacy concerns, add summary INFO
+        # If nothing was found switched on, say what was (and was not) actually read
         if not findings:
+            not_set = [
+                label for label, val in (
+                    ("diagnostic data level (policy)", telemetry_level),
+                    ("Cortana (policy)", cortana_enabled),
+                    ("advertising ID", advertising_id),
+                    ("activity history (policy)", activity_feed),
+                    ("location", location_services),
+                ) if val is None
+            ]
             findings.append(
                 Finding(
-                    title="Windows privacy and telemetry settings are optimized",
+                    title="No tracking switches found in the settings this check reads",
                     description=(
-                        "Telemetry is at Basic/Minimal level, Cortana is disabled, "
-                        "Advertising ID is disabled, Activity History is disabled, and "
-                        "Location services are disabled. Privacy configuration is good."
+                        "This check reads Group Policy values for diagnostic data level, "
+                        "Cortana and activity history, plus your advertising-ID and "
+                        "location switches. None of them was found switched on to a "
+                        "tracking-heavy setting."
+                        + (
+                            " Not set or not readable, so not judged: " + ", ".join(not_set) + "."
+                            if not_set else ""
+                        )
+                        + " Windows' own default settings (which this check does not read "
+                        "when no policy overrides them) may still share diagnostic data; "
+                        "review Settings > Privacy & security."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
                     code="security.win_cortana_telemetry.optimized",
-                    data={"privacy_status": "optimized"},
+                    data={"privacy_status": "no_tracking_switches_found", "not_set": not_set},
                 )
             )
 
@@ -264,6 +282,8 @@ class Module(ModuleBase):
                 ["reg", "query", reg_path, "/v", value_name],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode != 0:
                 return None

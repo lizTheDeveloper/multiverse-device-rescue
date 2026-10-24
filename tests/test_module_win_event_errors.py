@@ -46,19 +46,19 @@ def _fake_run_few_errors():
     def fake_run(cmd, **kwargs):
         # Simulate 5 errors from System log, 3 from Application
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
-        if "System" in cmd_str:
+        if "LogName='System'" in cmd_str:
             return _make_subprocess_result(
-                "Windows Update | 2024-01-15 10:30:00 | Update failed\n"
-                "Service Control | 2024-01-15 10:35:00 | Service timeout\n"
-                "Application Error | 2024-01-15 10:40:00 | App crash\n"
-                "System | 2024-01-15 10:45:00 | General error\n"
-                "Network | 2024-01-15 10:50:00 | Network issue\n"
+                "Microsoft-Windows-DistributedCOM | 10016 | 2026-10-20T10:30:00\n"
+                "Service Control Manager | 7000 | 2026-10-20T10:35:00\n"
+                "Microsoft-Windows-Kernel-Power | 41 | 2026-10-20T10:40:00\n"
+                "Schannel | 36887 | 2026-10-20T10:45:00\n"
+                "Tcpip | 4227 | 2026-10-20T10:50:00\n"
             )
-        elif "Application" in cmd_str:
+        elif "LogName='Application'" in cmd_str:
             return _make_subprocess_result(
-                "MyApp | 2024-01-15 11:00:00 | Debug error 1\n"
-                "MyApp | 2024-01-15 11:05:00 | Debug error 2\n"
-                "OtherApp | 2024-01-15 11:10:00 | Some error\n"
+                "Application Error | 1000 | 2026-10-20T11:00:00\n"
+                "Application Error | 1000 | 2026-10-20T11:05:00\n"
+                "Windows Error Reporting | 1001 | 2026-10-20T11:10:00\n"
             )
         return _make_subprocess_result()
     return fake_run
@@ -68,16 +68,12 @@ def _fake_run_many_system_errors():
     """Many errors in System log: warning condition"""
     def fake_run(cmd, **kwargs):
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
-        if "System" in cmd_str:
-            # Generate 25 errors to exceed threshold of 20
-            errors = []
-            for i in range(25):
-                errors.append(f"Service Control | 2024-01-15 {10+i:02d}:00:00 | Error {i}")
+        if "LogName='System'" in cmd_str:
+            # More than the module's volume threshold
+            errors = [f"Service Control Manager | 7000 | 2026-10-20T10:{i % 60:02d}:00" for i in range(60)]
             return _make_subprocess_result("\n".join(errors))
-        elif "Application" in cmd_str:
-            return _make_subprocess_result(
-                "MyApp | 2024-01-15 11:00:00 | One error\n"
-            )
+        elif "LogName='Application'" in cmd_str:
+            return _make_subprocess_result("Application Error | 1000 | 2026-10-20T11:00:00\n")
         return _make_subprocess_result()
     return fake_run
 
@@ -86,16 +82,14 @@ def _fake_run_known_bad_sources():
     """Known-bad sources detected"""
     def fake_run(cmd, **kwargs):
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
-        if "System" in cmd_str:
+        if "LogName='System'" in cmd_str:
             return _make_subprocess_result(
-                "Disk | 2024-01-15 10:30:00 | Disk I/O error\n"
-                "WHEA | 2024-01-15 10:35:00 | Hardware error detected\n"
-                "Windows Update | 2024-01-15 10:40:00 | Normal error\n"
+                "disk | 7 | 2026-10-20T10:30:00\n"
+                "Microsoft-Windows-WHEA-Logger | 18 | 2026-10-20T10:35:00\n"
+                "Microsoft-Windows-WindowsUpdateClient | 20 | 2026-10-20T10:40:00\n"
             )
-        elif "Application" in cmd_str:
-            return _make_subprocess_result(
-                "BugCheck | 2024-01-15 11:00:00 | System crash detected\n"
-            )
+        elif "LogName='Application'" in cmd_str:
+            return _make_subprocess_result("Application Error | 1000 | 2026-10-20T11:00:00\n")
         return _make_subprocess_result()
     return fake_run
 
@@ -144,8 +138,8 @@ def test_win_event_errors_many_errors():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have a warning about high error volume
-    assert any(f.severity == Severity.WARNING for f in result.findings)
-    assert any("system errors" in f.title for f in result.findings)
+    f = next(f for f in result.findings if "system errors" in f.title)
+    assert f.severity == Severity.INFO  # volume alone is noise, not a warning
 
 
 def test_win_event_errors_known_bad_sources():
@@ -164,8 +158,9 @@ def test_win_event_errors_powershell_failure():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_failure()):
         result = mod.check(_make_profile())
-    # Should not crash, just report no issues
-    assert result.has_issues or not result.has_issues  # Either is OK
+    # Unreadable logs are "couldn't check", never "no recent errors"
+    assert result.supported is False
+    assert not any("No recent errors" in f.title for f in result.findings)
 
 
 def test_win_event_errors_fix_is_informational():
@@ -193,3 +188,44 @@ def test_win_event_errors_fix_with_known_bad():
     # Should have action about known-bad sources
     assert any("known-issue" in a.title.lower() or "hardware" in a.description.lower()
                for a in fix.actions)
+
+
+def test_multiline_messages_do_not_inflate_counts():
+    """The module asks for one line per event and leaves messages out entirely."""
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _make_subprocess_result("")
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    assert all("$_.Message" not in c for c in seen)
+    assert all("-MaxEvents 200" in c and "AddDays(-7)" in c for c in seen)
+
+
+def test_word_disk_in_an_app_error_is_not_a_hardware_error():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        if "LogName='System'" in cmd[-1]:
+            return _make_subprocess_result("Microsoft-Windows-DistributedCOM | 10016 | 2026-10-20T10:30:00\n")
+        return _make_subprocess_result("Contoso Backup | 100 | 2026-10-20T11:00:00\n")
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_one_unreadable_log_is_noted():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        if "LogName='Application'" in cmd[-1]:
+            return _make_subprocess_result("", returncode=1)
+        return _make_subprocess_result("Schannel | 36887 | 2026-10-20T10:45:00\n")
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert any(f.code == "integrity.win_event_errors.couldnt_check" for f in result.findings)

@@ -27,373 +27,207 @@ def _get_module():
     return next(m for m in modules if m.name == "win_print_spooler_check")
 
 
-def _make_run_result(
-    spooler_running=True,
-    printers=None,
-    stuck_jobs=None,
-    queue_size_mb=None,
-    accepts_remote=None,
-    drivers=None,
-    expect_clean=False,
-):
-    """Create a fake subprocess.run that returns appropriate results."""
+SC_RUNNING = (
+    "SERVICE_NAME: Spooler\n"
+    "        TYPE               : 110  WIN32_OWN_PROCESS (interactive)\n"
+    "        STATE              : 4  RUNNING\n"
+    "                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)\n"
+    "        WIN32_EXIT_CODE    : 0  (0x0)\n"
+)
+SC_STOPPED = "SERVICE_NAME: Spooler\n        TYPE               : 110  WIN32_OWN_PROCESS (interactive)\n        STATE              : 1  STOPPED\n"
 
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
+# `reg query ...\Policies\...\Printers /v RegisterSpoolerRemoteRpcEndPoint`
+REG_REMOTE_DISABLED = (
+    "\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Printers\n"
+    "    RegisterSpoolerRemoteRpcEndPoint    REG_DWORD    0x2\n\n"
+)
+REG_REMOTE_ENABLED = REG_REMOTE_DISABLED.replace("0x2", "0x1")
+# Not configured: reg exits 1 ("ERROR: The system was unable to find the specified registry key or value.")
 
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+# `reg query HKLM\SYSTEM\CurrentControlSet\Control\Print\Printers`
+REG_PRINTERS = (
+    "\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\Microsoft Print to PDF\n"
+    "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\Microsoft Print to PDF\\DsDriver\n"
+    "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\HP LaserJet\n"
+)
 
-        # sc query Spooler
-        if cmd[0] == "sc" and "query" in cmd_str:
-            if spooler_running:
-                result.stdout = (
-                    "SERVICE_NAME: Spooler\n"
-                    "        TYPE               : 110  WIN32_OWN_PROCESS (interactive)\n"
-                    "        STATE              : 4  RUNNING\n"
-                    "        WIN32_EXIT_CODE    : 0  (0x0)\n"
-                    "        SERVICE_EXIT_CODE  : 0  (0x0)\n"
-                )
+PRINTERS = json.dumps([{"Name": "HP LaserJet", "DriverName": "HP Universal"},
+                       {"Name": "Microsoft Print to PDF", "DriverName": "Microsoft Print To PDF"}])
+JOBS_STUCK = json.dumps([
+    {"PrinterName": "HP LaserJet", "JobStatus": "Error", "DocumentName": "a.pdf"},
+    {"PrinterName": "HP LaserJet", "JobStatus": "Printing", "DocumentName": "b.pdf"},
+    {"PrinterName": "HP LaserJet", "JobStatus": "Paused", "DocumentName": "c.pdf"},
+])
+JOBS_BUSY_ONLY = json.dumps({"PrinterName": "HP LaserJet", "JobStatus": "Printing", "DocumentName": "b.pdf"})
+
+
+def _fake_run(running=True, printers=PRINTERS, jobs="", queue_bytes="", remote_reg=(1, ""),
+              sc_fail=False, printers_fail=False):
+    def fake(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "sc":
+            if sc_fail:
+                r.returncode = 1
             else:
-                result.stdout = (
-                    "SERVICE_NAME: Spooler\n"
-                    "        STATE              : 1  STOPPED\n"
-                )
-
-        # PowerShell commands
-        elif "powershell" in cmd_str:
-            # Get-Printer
-            if "Get-Printer" in cmd_str and "ConvertTo-Json" in cmd_str:
-                if printers is not None:
-                    result.stdout = json.dumps(printers)
-                elif expect_clean:
-                    result.stdout = "[]"
+                r.stdout = SC_RUNNING if running else SC_STOPPED
+        elif cmd[0] == "reg":
+            if "RegisterSpoolerRemoteRpcEndPoint" in cmd_str:
+                r.returncode, r.stdout = remote_reg
+            else:
+                r.stdout = REG_PRINTERS
+        elif cmd[0] == "powershell":
+            c = cmd[-1]
+            if "Get-PrintJob" in c:
+                r.stdout = jobs
+            elif "Get-PrinterDriver" in c:
+                r.stdout = "7\n"
+            elif "Get-Printer" in c:
+                if printers_fail:
+                    r.returncode = 1
                 else:
-                    result.stdout = json.dumps([
-                        {"Name": "HP LaserJet Pro", "DriverName": "HP LaserJet Pro v4 Class Driver", "PortName": "IP_192.168.1.100", "PrinterStatus": "Normal"},
-                        {"Name": "Canon Pixma", "DriverName": "Canon Pixma MX920", "PortName": "USB001", "PrinterStatus": "Normal"},
-                    ])
-
-            # Get-PrinterDriver
-            elif "Get-PrinterDriver" in cmd_str:
-                if drivers is not None:
-                    result.stdout = json.dumps(drivers)
-                elif expect_clean:
-                    result.stdout = "[]"
-                else:
-                    result.stdout = json.dumps([
-                        {"Name": "HP LaserJet Pro v4 Class Driver", "Manufacturer": "HP", "PrinterEnvironment": "Windows x64", "Version": "5.0.2024.01"},
-                        {"Name": "Canon Pixma MX920", "Manufacturer": "Canon", "PrinterEnvironment": "Windows x64", "Version": "3.1.2023.10"},
-                    ])
-
-            # Get-PrintJob (stuck jobs)
-            elif "Get-PrintJob" in cmd_str:
-                if stuck_jobs is not None:
-                    result.stdout = json.dumps(stuck_jobs)
-                elif expect_clean:
-                    result.stdout = "[]"
-                else:
-                    result.stdout = json.dumps([
-                        {"PrinterName": "HP LaserJet Pro", "JobStatus": "Error", "DocumentName": "Report.pdf", "Size": 2097152},
-                        {"PrinterName": "Canon Pixma", "JobStatus": "Paused", "DocumentName": "Invoice.docx", "Size": 1048576},
-                    ])
-
-            # Get-ChildItem for queue size
-            elif "Get-ChildItem" in cmd_str and "spool" in cmd_str:
-                if queue_size_mb is not None:
-                    result.stdout = str(queue_size_mb * 1024 * 1024)
-                elif expect_clean:
-                    result.stdout = "0"
-                else:
-                    result.stdout = str(150 * 1024 * 1024)  # 150 MB
-
-            # Get-NetTCPConnection for remote connections
-            elif "Get-NetTCPConnection" in cmd_str:
-                if accepts_remote is not None:
-                    result.stdout = "1" if accepts_remote else "0"
-                elif expect_clean:
-                    result.stdout = "0"
-                else:
-                    result.stdout = "1"
-
-        return result
-
-    return fake_run
+                    r.stdout = printers
+            elif "Get-ChildItem" in c:
+                r.stdout = queue_bytes
+            else:
+                raise AssertionError(f"unexpected powershell: {c}")
+        else:
+            raise AssertionError(f"unexpected command {cmd}")
+        return r
+    return fake
 
 
-def test_win_print_spooler_check_discovered():
-    """Test that the module is discovered with correct metadata."""
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def _by(result, check):
+    return [f for f in result.findings if f.data.get("check") == check]
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_print_spooler_check"
     assert mod.category == "integrity"
-    assert Platform.WIN32 in mod.platforms
     assert mod.risk_level == RiskLevel.SAFE
+    assert Platform.WIN32 in mod.platforms
 
 
-def test_win_print_spooler_check_all_pass():
-    """Test when all checks pass (spooler running, no issues)."""
+def test_stock_windows_machine_has_no_warning_or_critical():
+    # Spooler running, remote policy not configured (default), printers present.
+    result = _check()
+    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+
+
+def test_default_remote_printing_is_informational_not_printnightmare_critical():
+    result = _check()
+    f = _by(result, "remote_spooler_running")[0]
+    assert f.severity == Severity.INFO
+    assert "since patched" in f.description
+
+
+def test_policy_disabling_remote_connections_clears_the_note():
+    result = _check(remote_reg=(0, REG_REMOTE_DISABLED))
+    assert not _by(result, "remote_spooler_running")
+    assert _by(result, "spooler_status_info")[0].data["accepts_remote"] is False
+
+
+def test_policy_enabling_remote_connections_is_reported():
+    result = _check(remote_reg=(0, REG_REMOTE_ENABLED))
+    assert _by(result, "remote_spooler_running")
+
+
+def test_listening_sockets_are_not_used_as_the_signal():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    assert not any("Get-NetTCPConnection" in c for c in seen)
+
+
+def test_stuck_jobs_only_count_error_paused_offline_states():
+    result = _check(jobs=JOBS_STUCK)
+    f = _by(result, "stuck_print_jobs")[0]
+    assert f.data["count"] == 2
+    assert f.severity == Severity.INFO
+
+
+def test_a_job_that_is_printing_is_not_stuck():
+    assert not _by(_check(jobs=JOBS_BUSY_ONLY), "stuck_print_jobs")
+
+
+def test_job_query_lists_printers_first_and_casts_status():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1] if cmd[0] == "powershell" else " ".join(cmd))
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    q = next(c for c in seen if "Get-PrintJob" in c)
+    assert "Get-Printer" in q and "-PrinterName $p" in q and "[string]$_.JobStatus" in q
+    assert "-PrinterName *" not in q
+
+
+def test_large_queue_is_informational():
+    f = _by(_check(queue_bytes=str(150 * 1024 * 1024)), "queue_size_large")[0]
+    assert f.severity == Severity.INFO
+
+
+def test_drivers_are_not_called_outdated():
+    result = _check()
+    info = _by(result, "spooler_status_info")[0]
+    assert "outdated" not in info.description.lower()
+    assert "7 printer driver(s)" in info.description
+
+
+def test_stopped_spooler_with_printers_counts_from_registry():
+    result = _check(running=False)
+    f = _by(result, "spooler_stopped_with_printers")[0]
+    assert f.data["printer_count"] == 2
+    assert f.severity == Severity.INFO
+
+
+def test_printer_list_failure_is_not_zero_printers():
+    result = _check(printers_fail=True)
+    info = _by(result, "spooler_status_info")[0]
+    assert "could not be read" in info.description
+    assert "No printers installed" not in info.description
+
+
+def test_service_query_failure_is_unsupported():
+    result = _check(sc_fail=True)
+    assert result.supported is False
+
+
+def test_subprocess_error_is_unsupported():
+    def boom(cmd, **kw):
+        raise OSError("x")
+
+    with patch("subprocess.run", side_effect=boom):
+        result = _get_module().check(_make_profile())
+    assert result.supported is False
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        stuck_jobs=[],
-        queue_size_mb=10,
-        accepts_remote=False,
-        expect_clean=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should have at least INFO findings
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
-    assert not any(f.severity == Severity.WARNING for f in result.findings)
-
-
-def test_win_print_spooler_check_remote_connection_critical():
-    """Test CRITICAL finding when spooler running and accepting remote."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        accepts_remote=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    critical = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical) > 0
-    assert any("PrintNightmare" in f.title or "CVE" in f.description for f in critical)
-
-
-def test_win_print_spooler_check_stuck_jobs_warning():
-    """Test WARNING when stuck print jobs detected."""
-    mod = _get_module()
-    stuck_jobs = [
-        {"PrinterName": "HP LaserJet", "JobStatus": "Error", "DocumentName": "test.pdf", "Size": 1024},
-        {"PrinterName": "Canon", "JobStatus": "Paused", "DocumentName": "doc.docx", "Size": 2048},
-    ]
-    fake_run = _make_run_result(
-        spooler_running=True,
-        stuck_jobs=stuck_jobs,
-        accepts_remote=False,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warnings = [f for f in result.findings if f.data.get("check") == "stuck_print_jobs"]
-    assert len(warnings) > 0
-    assert warnings[0].severity == Severity.WARNING
-    assert "2" in warnings[0].description  # Should mention 2 stuck jobs
-
-
-def test_win_print_spooler_check_large_queue_warning():
-    """Test WARNING when spooler queue too large."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        queue_size_mb=250,  # > 100MB
-        accepts_remote=False,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warnings = [f for f in result.findings if f.data.get("check") == "queue_size_large"]
-    assert len(warnings) > 0
-    assert warnings[0].severity == Severity.WARNING
-    assert "250" in warnings[0].description
-
-
-def test_win_print_spooler_check_queue_size_ok():
-    """Test no warning when queue size is acceptable."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        queue_size_mb=50,  # < 100MB
-        accepts_remote=False,
-        stuck_jobs=[],
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should not have queue_size_large warning
-    assert not any(f.data.get("check") == "queue_size_large" for f in result.findings)
-
-
-def test_win_print_spooler_check_spooler_stopped_with_printers():
-    """Test WARNING when spooler stopped but printers installed."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=False,
-        printers=[
-            {"Name": "HP LaserJet", "DriverName": "HP Driver", "PortName": "IP_192.168.1.100", "PrinterStatus": "Normal"},
-            {"Name": "Canon", "DriverName": "Canon Driver", "PortName": "USB001", "PrinterStatus": "Normal"},
-        ],
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    warnings = [f for f in result.findings if f.data.get("check") == "spooler_stopped_with_printers"]
-    assert len(warnings) > 0
-    assert warnings[0].severity == Severity.WARNING
-    assert "2" in warnings[0].description  # Should mention 2 printers
-
-
-def test_win_print_spooler_check_spooler_stopped_no_printers():
-    """Test no warning when spooler stopped and no printers."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=False,
-        printers=[],
-        expect_clean=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should not have warning about stopped spooler
-    assert not any(f.data.get("check") == "spooler_stopped_with_printers" for f in result.findings)
-
-
-def test_win_print_spooler_check_status_info():
-    """Test INFO finding with printer status."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        printers=[
-            {"Name": "Printer1", "DriverName": "Driver1", "PortName": "Port1", "PrinterStatus": "Normal"},
-        ],
-        accepts_remote=False,
-        stuck_jobs=[],
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    info = [f for f in result.findings if f.data.get("check") == "spooler_status_info"]
-    assert len(info) > 0
-    assert info[0].severity == Severity.INFO
-    assert "running" in info[0].description.lower()
-    assert "1" in info[0].description  # Mentions 1 printer
-
-
-def test_win_print_spooler_check_multiple_issues():
-    """Test when multiple issues detected."""
-    mod = _get_module()
-    stuck_jobs = [{"PrinterName": "HP", "JobStatus": "Error", "DocumentName": "test.pdf", "Size": 1024}]
-    fake_run = _make_run_result(
-        spooler_running=True,
-        stuck_jobs=stuck_jobs,
-        queue_size_mb=200,
-        accepts_remote=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    checks = [f.data.get("check") for f in result.findings]
-    assert "remote_spooler_running" in checks
-    assert "stuck_print_jobs" in checks
-    assert "queue_size_large" in checks
-
-
-def test_win_print_spooler_check_fix_remote_connection():
-    """Test fix recommendation for remote connections."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        accepts_remote=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    assert any("remote" in a.title.lower() or "nightmar" in a.description.lower() for a in fix.actions)
-
-
-def test_win_print_spooler_check_fix_stuck_jobs():
-    """Test fix recommendation for stuck jobs."""
-    mod = _get_module()
-    stuck_jobs = [{"PrinterName": "HP", "JobStatus": "Error", "DocumentName": "test.pdf", "Size": 1024}]
-    fake_run = _make_run_result(
-        spooler_running=True,
-        stuck_jobs=stuck_jobs,
-        accepts_remote=False,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    actions = [a for a in fix.actions if "stuck" in a.title.lower()]
-    assert len(actions) > 0
-
-
-def test_win_print_spooler_check_fix_large_queue():
-    """Test fix recommendation for large queue."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        queue_size_mb=250,
-        accepts_remote=False,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    actions = [a for a in fix.actions if "queue" in a.title.lower() or "large" in a.title.lower()]
-    assert len(actions) > 0
-
-
-def test_win_print_spooler_check_fix_spooler_stopped():
-    """Test fix recommendation for stopped spooler with printers."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=False,
-        printers=[
-            {"Name": "Printer1", "DriverName": "Driver1", "PortName": "Port1", "PrinterStatus": "Normal"},
-        ],
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    actions = [a for a in fix.actions if "stopped" in a.title.lower()]
-    assert len(actions) > 0
-    assert any("net start spooler" in a.description for a in actions)
-
-
-def test_win_print_spooler_check_fix_status_info():
-    """Test fix for status info (informational)."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        expect_clean=True,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # Should have at least one action (for info finding)
-    assert len(fix.actions) > 0
-    # All actions should be safe
-    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-
-
-def test_win_print_spooler_check_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
-
-    def error_run(cmd, **kwargs):
-        raise OSError("Command failed")
-
-    with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
-
-
-def test_win_print_spooler_check_empty_queue_size():
-    """Test handling of empty queue folder."""
-    mod = _get_module()
-    fake_run = _make_run_result(
-        spooler_running=True,
-        queue_size_mb=0,
-        accepts_remote=False,
-        stuck_jobs=[],
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should not warn about queue size
-    assert not any(f.data.get("check") == "queue_size_large" for f in result.findings)
+    for kw in ({}, {"jobs": JOBS_STUCK, "queue_bytes": str(200 * 1024 * 1024)}, {"running": False}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check = mod.check(_make_profile())
+            fix = mod.fix(check, Mode.MANUAL)
+        assert len(fix.actions) > 0
+        assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
+    with patch("subprocess.run", side_effect=_fake_run()):
+        fix = mod.fix(mod.check(_make_profile()), Mode.MANUAL)
+    text = " ".join(a.description for a in fix.actions)
+    assert "interact with desktop" not in text
+    assert "Allow Print Spooler to accept client connections" in text

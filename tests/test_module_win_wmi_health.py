@@ -61,11 +61,12 @@ def _make_run_result(
 
         # winmgmt /verifyrepository - repository verification
         elif "winmgmt" in cmd_str and "verifyrepository" in cmd_str:
-            result.returncode = 0 if repo_valid else 1
+            # Real wording; the exit code is not reliable, so the module reads the text
+            result.returncode = 0
             result.stdout = (
                 "WMI repository is consistent\n"
                 if repo_valid
-                else "WMI repository is corrupted\n"
+                else "WMI repository is inconsistent\n"
             )
 
         # PowerShell commands
@@ -84,9 +85,9 @@ def _make_run_result(
                 result.stdout = str(size_bytes)
 
             # Get WMI errors from event log
-            elif "WMI-Activity" in cmd_str and "Measure-Object" in cmd_str:
-                # PowerShell Measure-Object output format
-                result.stdout = f"Count : {wmi_error_count}\n"
+            elif "WMI-Activity" in cmd_str:
+                # The module prints just the number of error/warning entries
+                result.stdout = f"{wmi_error_count}\n"
 
         return result
 
@@ -127,7 +128,7 @@ def test_win_wmi_health_service_not_running():
     assert result.has_issues
     assert any(f.data.get("check") == "service_not_running" for f in result.findings)
     critical = [f for f in result.findings if f.data.get("check") == "service_not_running"]
-    assert critical[0].severity == Severity.CRITICAL
+    assert critical[0].severity == Severity.WARNING
 
 
 def test_win_wmi_health_repository_corrupted():
@@ -160,7 +161,7 @@ def test_win_wmi_health_repository_bloated():
     assert result.has_issues
     assert any(f.data.get("check") == "repo_bloated" for f in result.findings)
     bloated = [f for f in result.findings if f.data.get("check") == "repo_bloated"]
-    assert bloated[0].severity == Severity.WARNING
+    assert bloated[0].severity == Severity.INFO
 
 
 def test_win_wmi_health_wmi_errors_in_log():
@@ -178,7 +179,7 @@ def test_win_wmi_health_wmi_errors_in_log():
     assert result.has_issues
     assert any(f.data.get("check") == "wmi_errors" for f in result.findings)
     errors = [f for f in result.findings if f.data.get("check") == "wmi_errors"]
-    assert errors[0].severity == Severity.WARNING
+    assert errors[0].severity == Severity.INFO
 
 
 def test_win_wmi_health_service_check_failed():
@@ -197,10 +198,7 @@ def test_win_wmi_health_service_check_failed():
 
     with patch("subprocess.run", side_effect=error_run):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "service_check_failed" for f in result.findings)
-    warning = [f for f in result.findings if f.data.get("check") == "service_check_failed"]
-    assert warning[0].severity == Severity.WARNING
+    assert result.supported is False
 
 
 def test_win_wmi_health_repo_verify_failed():
@@ -319,3 +317,51 @@ def test_win_wmi_health_handles_subprocess_error():
         result = mod.check(_make_profile())
     # Should still complete without crashing
     assert isinstance(result.findings, list)
+
+
+def test_non_admin_verify_failure_is_not_damaged():
+    mod = _get_module()
+    base = _make_run_result(service_running=True)
+
+    def no_admin(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "winmgmt" in cmd_str and "verifyrepository" in cmd_str:
+            r = MagicMock()
+            r.returncode = 1
+            r.stdout = "Access denied\n"
+            r.stderr = ""
+            return r
+        return base(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=no_admin):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "repo_corrupted" for f in result.findings)
+    f = next(f for f in result.findings if f.data.get("check") == "repo_verify_failed")
+    assert f.severity == Severity.INFO
+
+
+def test_nonzero_exit_with_consistent_text_is_not_damaged():
+    mod = _get_module()
+    base = _make_run_result(service_running=True)
+
+    def odd_exit(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "winmgmt" in cmd_str and "verifyrepository" in cmd_str:
+            r = MagicMock()
+            r.returncode = 1
+            r.stdout = "WMI repository is consistent\n"
+            r.stderr = ""
+            return r
+        return base(cmd, **kwargs)
+
+    with patch("subprocess.run", side_effect=odd_exit):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "repo_corrupted" for f in result.findings)
+
+
+def test_event_count_is_a_bare_number():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result(wmi_error_count=7)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "wmi_errors")
+    assert f.data["error_count"] == 7 and f.severity == Severity.INFO

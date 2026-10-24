@@ -27,92 +27,60 @@ def _get_module():
     return next(m for m in modules if m.name == "win_firewall_rules_audit")
 
 
-# PowerShell JSON output examples
+# JSON the module's PowerShell queries print. Enums are cast to strings in
+# PowerShell (5.1 would write numbers), and program / port / address come from
+# the separate Get-NetFirewall*Filter objects joined by rule Name.
 
-HEALTHY_PROFILES = json.dumps(
-    [
-        {
-            "Name": "Domain",
-            "Enabled": True,
-            "DefaultInboundAction": "Block",
-            "DefaultOutboundAction": "Allow",
-        },
-        {
-            "Name": "Private",
-            "Enabled": True,
-            "DefaultInboundAction": "Block",
-            "DefaultOutboundAction": "Allow",
-        },
-        {
-            "Name": "Public",
-            "Enabled": True,
-            "DefaultInboundAction": "Block",
-            "DefaultOutboundAction": "Allow",
-        },
-    ]
-)
+def _profile(name, inbound="Block", enabled="True"):
+    return {"Name": name, "Enabled": enabled, "DefaultInboundAction": inbound,
+            "DefaultOutboundAction": "Allow"}
 
-DANGEROUS_INBOUND_ALLOW = json.dumps(
-    [
-        {
-            "Name": "Public",
-            "Enabled": True,
-            "DefaultInboundAction": "Allow",
-            "DefaultOutboundAction": "Allow",
-        },
-    ]
-)
+
+HEALTHY_PROFILES = json.dumps([_profile("Domain"), _profile("Private"), _profile("Public")])
+DANGEROUS_INBOUND_ALLOW = json.dumps([_profile("Public", inbound="Allow")])
+ALLOW_BUT_FIREWALL_OFF = json.dumps([_profile("Public", inbound="Allow", enabled="False")])
+
+
+def _rule(name, program="Any", port="Any", service="Any", remote="Any", profile="Any"):
+    return {"DisplayName": name, "Profile": profile, "Program": program,
+            "Service": service, "LocalPort": port, "RemoteAddress": remote}
+
 
 HEALTHY_RULES = json.dumps([])
-
-FEW_RULES = json.dumps(
-    [
-        {
-            "DisplayName": "Rule 1",
-            "Profile": "Domain",
-            "Program": "C:\\Program Files\\App1\\app.exe",
-        },
-        {
-            "DisplayName": "Rule 2",
-            "Profile": "Private",
-            "Program": "C:\\Program Files\\App2\\app.exe",
-        },
-    ]
+FEW_RULES = json.dumps([
+    _rule("Rule 1", program="C:\\Program Files\\App1\\app.exe", port="443"),
+    _rule("Rule 2", program="C:\\Program Files\\App2\\app.exe", port="8080"),
+])
+# Stock Windows rules have Program=Any with specific ports: not a problem.
+STOCK_STYLE_RULES = json.dumps([
+    _rule("Core Networking - DHCP-In", program="%SystemRoot%\\system32\\svchost.exe", port="68"),
+    _rule("Network Discovery (SSDP-In)", program="Any", port="1900", service="SSDPSRV"),
+    _rule("mDNS (UDP-In)", program="Any", port="5353"),
+])
+RULES_ALLOW_EVERYTHING = json.dumps([
+    _rule("Allow Everything"),
+    _rule("Restricted Rule", program="C:\\Program Files\\App\\app.exe", port="443"),
+])
+# "This program, any port" is what many app installers add.
+RULES_APP_ANY_PORT = json.dumps([
+    _rule("Teams", program="C:\\Users\\u\\AppData\\Local\\Teams\\Teams.exe"),
+    _rule("Spotify", program="C:\\Users\\u\\AppData\\Roaming\\Spotify\\Spotify.exe"),
+])
+# Any/any but only from the local subnet is not "open to everyone".
+RULES_ANY_LOCAL_SUBNET = json.dumps([_rule("Home share", remote="LocalSubnet")])
+# A clean Windows install already has a couple of hundred of these rules.
+TYPICAL_WINDOWS_RULES = json.dumps(
+    [_rule(f"Rule {i}", program=f"C:\\App{i}\\app.exe", port="80") for i in range(130)]
 )
-
-RULES_WITH_ANY_PROGRAM = json.dumps(
-    [
-        {
-            "DisplayName": "Allow All Programs",
-            "Profile": "Domain",
-            "Program": "Any",
-        },
-        {
-            "DisplayName": "Restricted Rule",
-            "Profile": "Domain",
-            "Program": "C:\\Program Files\\App\\app.exe",
-        },
-    ]
-)
-
-RULES_WITH_ANY_PORT = json.dumps(
-    [
-        {
-            "DisplayName": "Allow All Ports",
-            "Profile": "Domain",
-            "Program": "C:\\Program Files\\App\\app.exe",
-            "LocalPort": "Any",
-        },
-    ]
-)
-
 EXCESSIVE_RULES = json.dumps(
-    [{"DisplayName": f"Rule {i}", "Profile": "Domain", "Program": f"C:\\App{i}\\app.exe"}
-     for i in range(105)]
+    [_rule(f"Rule {i}", program=f"C:\\App{i}\\app.exe", port="80") for i in range(300)]
 )
 
 
-def _fake_powershell_run(profiles_output, rules_output=""):
+def _fake_powershell_run(profiles_output, rules_output=None, profiles_fail=False, rules_fail=False):
+    if rules_output is None:
+        rules_output = HEALTHY_RULES
+
     def fake_run(cmd, **kwargs):
         result = MagicMock()
         result.returncode = 0
@@ -122,12 +90,16 @@ def _fake_powershell_run(profiles_output, rules_output=""):
         if not isinstance(cmd, list):
             return result
 
-        # Check if it's a PowerShell command for profiles
-        if len(cmd) >= 4 and "Get-NetFirewallProfile" in cmd[-1]:
-            result.stdout = profiles_output
-        # Check if it's a PowerShell command for rules
-        elif len(cmd) >= 4 and "Get-NetFirewallRule" in cmd[-1]:
-            result.stdout = rules_output or HEALTHY_RULES
+        if "Get-NetFirewallProfile" in cmd[-1]:
+            if profiles_fail:
+                result.returncode = 1
+            else:
+                result.stdout = profiles_output
+        elif "Get-NetFirewallRule" in cmd[-1]:
+            if rules_fail:
+                result.returncode = 1
+            else:
+                result.stdout = rules_output
         return result
 
     return fake_run
@@ -167,35 +139,30 @@ def test_dangerous_default_inbound_allow():
 
 def test_allow_all_programs_rule():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_WITH_ANY_PROGRAM)):
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_ALLOW_EVERYTHING)):
         result = mod.check(_make_profile())
-    assert result.has_issues
     warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should have warning about "Allow All Programs" rule + summary
     allow_all_warnings = [f for f in warning_findings if "lets any app" in f.title.lower()]
-    assert len(allow_all_warnings) >= 1
+    assert [f.data["rule_name"] for f in allow_all_warnings] == ["Allow Everything"]
 
 
 def test_allow_all_ports_rule():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_WITH_ANY_PORT)):
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_APP_ANY_PORT)):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should have warning about "Allow All Ports" rule
-    allow_all_port_warnings = [f for f in warning_findings if "every port" in f.title.lower()]
-    assert len(allow_all_port_warnings) >= 1
+    # Installer-style "this app, any port" rules are listed, not alarmed
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+    f = next(f for f in result.findings if f.code.endswith("rule_allows_all_ports"))
+    assert f.data["rule_names"] == ["Teams", "Spotify"]
 
 
 def test_excessive_rules():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, EXCESSIVE_RULES)):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    # Should have warning about excessive rules
-    excessive_warnings = [f for f in warning_findings if "a lot of open rules" in f.title.lower()]
-    assert len(excessive_warnings) >= 1
+    excessive = [f for f in result.findings if "a lot of open rules" in f.title.lower()]
+    assert len(excessive) == 1
+    assert excessive[0].severity == Severity.INFO
 
 
 def test_few_restricted_rules_summary():
@@ -221,7 +188,7 @@ def test_fix_critical_issue():
 
 def test_fix_warning_allow_all_programs():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_WITH_ANY_PROGRAM)):
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_ALLOW_EVERYTHING)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     # Should have actions suggesting rule review
@@ -231,7 +198,7 @@ def test_fix_warning_allow_all_programs():
 
 def test_fix_warning_allow_all_ports():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_WITH_ANY_PORT)):
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_APP_ANY_PORT)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     review_actions = [a for a in fix.actions if "review" in a.title.lower()]
@@ -241,7 +208,7 @@ def test_fix_warning_allow_all_ports():
 def test_fix_is_informational():
     """Verify that fix actions are all RiskLevel.SAFE and don't modify the system."""
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_powershell_run(DANGEROUS_INBOUND_ALLOW, RULES_WITH_ANY_PROGRAM)):
+    with patch("subprocess.run", side_effect=_fake_powershell_run(DANGEROUS_INBOUND_ALLOW, RULES_ALLOW_EVERYTHING)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
     # All actions should be SAFE and have success=True (they're informational)
@@ -255,3 +222,58 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_firewall_rules_audit.") for c in declared)
+
+
+def test_typical_windows_rule_count_is_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, TYPICAL_WINDOWS_RULES)):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if "a lot of open rules" in f.title.lower()]
+
+
+def test_stock_windows_rules_with_any_program_are_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, STOCK_STYLE_RULES)):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_any_any_rule_limited_to_local_subnet_is_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, RULES_ANY_LOCAL_SUBNET)):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_default_allow_on_a_switched_off_profile_is_not_double_reported():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run(ALLOW_BUT_FIREWALL_OFF)):
+        result = mod.check(_make_profile())
+    assert not [f for f in result.findings if f.severity == Severity.CRITICAL]
+
+
+def test_queries_read_program_and_port_from_filters_and_cast_enums():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_powershell_run(HEALTHY_PROFILES)(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    rules_cmd = next(c for c in seen if "Get-NetFirewallRule" in c)
+    assert "Get-NetFirewallApplicationFilter" in rules_cmd and "Get-NetFirewallPortFilter" in rules_cmd
+    profile_cmd = next(c for c in seen if "Get-NetFirewallProfile" in c)
+    assert "[string]$_.DefaultInboundAction" in profile_cmd
+
+
+def test_failed_queries_are_not_clean():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run("", profiles_fail=True, rules_fail=True)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    with patch("subprocess.run", side_effect=_fake_powershell_run(HEALTHY_PROFILES, rules_fail=True)):
+        result = mod.check(_make_profile())
+    cc = next(f for f in result.findings if f.code.endswith("couldnt_check"))
+    assert "inbound firewall rules" in cc.description

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -18,7 +18,7 @@ def _boot_time_days_ago(days: float) -> str:
     became wrong once real time moved past them: a "5 days ago" fixture aged
     into a >30-day uptime and started tripping the high-uptime warning.
     """
-    return (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _make_profile():
@@ -44,8 +44,16 @@ def _make_run_result(
     bootmgr_safeboot=False,
     last_boot_time=None,
     expect_clean=False,
+    bcd_denied=False,
 ):
-    """Create a fake subprocess.run that returns appropriate results."""
+    """Fake subprocess.run with the real output shapes.
+
+    - `$env:SAFEBOOT_OPTION` is printed as "SAFEBOOT=" + value (MINIMAL / NETWORK / DSREPAIR
+      only while booted into Safe Mode).
+    - `bcdedit /enum {current}` lists "safeboot  Minimal" only when the boot flag is set;
+      it exits 1 ("Access is denied") without administrator rights.
+    - The boot time is printed by PowerShell as UTC ISO text.
+    """
 
     def fake_run(cmd, **kwargs):
         result = MagicMock()
@@ -55,51 +63,26 @@ def _make_run_result(
 
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
-        # bcdedit /enum {current}
-        if "bcdedit" in cmd_str and "{current}" in cmd_str:
-            if current_safeboot:
-                result.stdout = (
-                    "Windows Boot Loader\n"
-                    "identifier              {12345678-1234-1234-1234-123456789012}\n"
-                    "device                  partition=C:\n"
-                    "path                    \\Windows\\system32\\winload.exe\n"
-                )
-                if current_safeboot == "minimal":
-                    result.stdout += "safeboot               Minimal\n"
-                elif current_safeboot == "network":
-                    result.stdout += "safeboot               Network\n"
-                elif current_safeboot == "dsrepair":
-                    result.stdout += "safeboot               DsRepair\n"
-            else:
-                result.stdout = (
-                    "Windows Boot Loader\n"
-                    "identifier              {12345678-1234-1234-1234-123456789012}\n"
-                    "device                  partition=C:\n"
-                    "path                    \\Windows\\system32\\winload.exe\n"
-                )
-
-        # bcdedit /enum bootmgr
-        elif "bcdedit" in cmd_str and "bootmgr" in cmd_str:
-            if bootmgr_safeboot:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n"
-                    "safeboot               Yes\n"
-                )
-            else:
-                result.stdout = (
-                    "Windows Boot Manager\n"
-                    "identifier              {bootmgr}\n"
-                )
-
-        # PowerShell Get-CimInstance for uptime
-        elif "powershell" in cmd_str and "Win32_OperatingSystem" in cmd_str:
-            if last_boot_time:
-                uptime_data = {"LastBootUpTime": last_boot_time}
-                result.stdout = json.dumps(uptime_data)
-            else:
-                # Default to 5 days ago
-                result.stdout = json.dumps({"LastBootUpTime": _boot_time_days_ago(5)})
+        if "bcdedit" in cmd_str:
+            if bcd_denied:
+                result.returncode = 1
+                result.stderr = "The boot configuration data store could not be opened.\nAccess is denied."
+                return result
+            result.stdout = (
+                "Windows Boot Loader\n"
+                "-------------------\n"
+                "identifier              {current}\n"
+                "device                  partition=C:\n"
+                "path                    \\Windows\\system32\\winload.exe\n"
+                "recoverysequence        {11111111-2222-3333-4444-555555555555}\n"
+                "recoveryenabled         Yes\n"
+            )
+            if bootmgr_safeboot or current_safeboot:
+                result.stdout += "safeboot                Minimal\n"
+        elif "SAFEBOOT_OPTION" in cmd_str:
+            result.stdout = "SAFEBOOT=" + (current_safeboot or "").upper() + "\n"
+        elif "LastBootUpTime" in cmd_str:
+            result.stdout = (last_boot_time or _boot_time_days_ago(5)) + "\n"
 
         return result
 
@@ -263,5 +246,39 @@ def test_win_safe_mode_check_handles_subprocess_error():
 
     with patch("subprocess.run", side_effect=error_run):
         result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
+    # Nothing could be read: not a clean result
+    assert result.supported is False
+
+
+def test_bcdedit_denied_is_not_reported_as_booting_normally():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result(bcd_denied=True)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "boot_normal" for f in result.findings)
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "administrator" in cc.description
+
+
+def test_safe_mode_flag_in_boot_settings_without_current_safe_mode():
+    """The BCD flag is 'set to start in Safe Mode', not 'is in Safe Mode now'."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result(bootmgr_safeboot=True)):
+        result = mod.check(_make_profile())
+    checks = [f.data.get("check") for f in result.findings]
+    assert "safeboot_default" in checks
+    assert "current_safeboot" not in checks
+
+
+def test_recovery_lines_in_bcd_are_not_safeboot():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_make_run_result()):
+        result = mod.check(_make_profile())
+    assert [f.data.get("check") for f in result.findings] == ["boot_normal"]
+
+
+def test_uptime_is_parsed_from_utc_iso():
+    mod = _get_module()
+    info = None
+    with patch("subprocess.run", side_effect=_make_run_result(last_boot_time=_boot_time_days_ago(3))):
+        info = mod._get_uptime()
+    assert info["days"] in (2, 3)

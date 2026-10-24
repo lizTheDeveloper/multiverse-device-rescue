@@ -7,14 +7,17 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from rescue.models import SystemProfile, Platform, Severity, RiskLevel, Mode
 from rescue.registry import discover_modules
 
+MB = 1024 * 1024
+GB = 1024 * MB
+
 
 def _make_profile():
     return SystemProfile(
         platform=Platform.WIN32,
-        os_name="Windows",
-        os_version="10",
-        architecture="x86_64",
-        cpu_model="Intel Core i7",
+        os_name="Windows 11",
+        os_version="10.0.22621",
+        architecture="AMD64",
+        cpu_model="Intel(R) Core(TM) i7-9700K",
         cpu_cores=8,
         ram_bytes=16 * 1024**3,
     )
@@ -26,173 +29,66 @@ def _get_module():
     return next(m for m in modules if m.name == "win_disk_cleanup")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+def _res(stdout="", rc=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = ""
+    r.returncode = rc
+    return r
 
 
-def _fake_run_clean():
-    """No significant disk bloat"""
-    def fake_run(cmd, **kwargs):
-        # Convert list to string for matching
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
+def _dism(actual="6.52 GB", explorer="7.12 GB"):
+    # Real `DISM /Online /Cleanup-Image /AnalyzeComponentStore` lines
+    return f"""
+Component Store (WinSxS) information:
+
+Windows Explorer Reported Size of Component Store : {explorer}
+
+Actual Size of Component Store : {actual}
+
+    Shared with Windows : 5.32 GB
+Component Store Cleanup Recommended : No
+
+The operation completed successfully.
+"""
+
+
+def _fake_run(winsxs=None, wu=50 * MB, old="MISSING", recycle=20 * MB, systemp=10 * MB, usertemp=50 * MB,
+              fail=()):
+    """Sizes are what the module's PowerShell prints: bytes, or MISSING for an absent folder."""
+    def fake(cmd, **kwargs):
+        if cmd[0].lower() == "dism.exe":
+            return _res(winsxs or _dism(), 1 if "dism" in fail else 0)
+        c = cmd[-1]
+        key = None
+        if "Shell.Application" in c:
+            key, val = "recycle", recycle
+        elif "SoftwareDistribution" in c:
+            key, val = "wu", wu
+        elif "Windows.old" in c:
+            key, val = "old", old
+        elif "C:\\Windows\\Temp" in c:
+            key, val = "systemp", systemp
+        elif "$env:TEMP" in c:
+            key, val = "usertemp", usertemp
         else:
-            cmd_str = cmd
-
-        # Small sizes for all locations
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 250.50 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("0")  # No Windows.old
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("20971520")  # 20 MB recycle bin
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("10485760")  # 10 MB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        return _make_subprocess_result()
-    return fake_run
+            raise AssertionError(c)
+        if key in fail:
+            return _res("", 1)
+        return _res(str(val))
+    return fake
 
 
-def _fake_run_large_winsxs():
-    """Large WinSxS component store"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        # 7 GB WinSxS, rest normal
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 7168.00 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("0")
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("20971520")  # 20 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("10485760")  # 10 MB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        return _make_subprocess_result()
-    return fake_run
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
 
 
-def _fake_run_windows_old():
-    """Windows.old folder exists"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        # 20 GB Windows.old
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 250.50 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("21474836480")  # 20 GB
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("20971520")  # 20 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("10485760")  # 10 MB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        return _make_subprocess_result()
-    return fake_run
+def _by(result, typ):
+    return [f for f in result.findings if f.data.get("type") == typ]
 
 
-def _fake_run_large_temp():
-    """Large temp directories"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        # 6 GB total temp
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 250.50 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("0")
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("20971520")  # 20 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("3221225472")  # 3 GB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("3221225472")  # 3 GB
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_full_recycle_bin():
-    """Full Recycle Bin"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        # 8 GB recycle bin
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 250.50 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("0")
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("8589934592")  # 8 GB
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("10485760")  # 10 MB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_multiple_issues():
-    """Multiple large issues"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        # 6 GB WinSxS, 12 GB Windows.old, 2 GB temp
-        if "dism.exe" in cmd_str.lower():
-            return _make_subprocess_result("Component Store Size : 6144.00 MB")
-        elif "SoftwareDistribution" in cmd_str:
-            return _make_subprocess_result("52428800")  # 50 MB
-        elif "Windows.old" in cmd_str:
-            return _make_subprocess_result("12884901888")  # 12 GB
-        elif "Shell.Application" in cmd_str:
-            return _make_subprocess_result("20971520")  # 20 MB
-        elif "C:\\Windows\\Temp" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
-        elif "$env:TEMP" in cmd_str:
-            return _make_subprocess_result("1073741824")  # 1 GB
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_command_error():
-    """Commands return errors"""
-    def fake_run(cmd, **kwargs):
-        return _make_subprocess_result("", "Error", 1)
-    return fake_run
-
-
-def test_win_disk_cleanup_discovered():
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_disk_cleanup"
     assert mod.category == "performance"
@@ -200,102 +96,73 @@ def test_win_disk_cleanup_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_disk_cleanup_clean_system():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_clean()):
-        result = mod.check(_make_profile())
-    # Should have findings (even small amounts)
-    assert result.has_issues
-    # All should be INFO (nothing exceeds thresholds)
+def test_clean_system_is_all_info():
+    result = _check()
     assert all(f.severity == Severity.INFO for f in result.findings)
 
 
-def test_win_disk_cleanup_large_winsxs():
+def test_winsxs_uses_actual_size_and_is_not_in_the_total():
+    result = _check()
+    ws = _by(result, "winsxs")[0]
+    assert ws.data["size_bytes"] == int(6.52 * GB)  # not the 7.12 GB Explorer figure
+    total = _by(result, "total_reclaimable")[0]
+    assert total.data["size_bytes"] == 50 * MB + 0 + 20 * MB + 10 * MB + 50 * MB
+
+
+def test_large_winsxs_is_still_only_informational():
+    result = _check(winsxs=_dism(actual="12.0 GB"))
+    assert _by(result, "winsxs")[0].severity == Severity.INFO
+
+
+def test_user_temp_env_var_is_expanded_by_powershell():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    q = next(c for c in seen if "$env:TEMP" in c)
+    assert '"$env:TEMP"' in q and "'$env:TEMP'" not in q  # single quotes would not expand it
+
+
+def test_windows_old_present_is_reported_informationally():
+    result = _check(old=15 * GB)
+    f = _by(result, "windows_old")[0]
+    assert f.severity == Severity.INFO
+    assert any(f.severity == Severity.WARNING for f in _by(result, "total_reclaimable"))
+
+
+def test_missing_windows_old_is_just_absent():
+    result = _check(old="MISSING")
+    assert not _by(result, "windows_old")
+
+
+def test_unmeasurable_folder_is_noted_not_shown_as_zero():
+    result = _check(fail=("usertemp",))
+    f = next(f for f in result.findings if f.code == "performance.win_disk_cleanup.couldnt_check")
+    assert "your user Temp folder" in f.description
+    assert not _by(result, "user_temp")
+
+
+def test_dism_not_admin_does_not_hide_the_rest():
+    result = _check(fail=("dism",))
+    assert not _by(result, "winsxs")
+    assert _by(result, "total_reclaimable")
+    cc = next(f for f in result.findings if f.code == "performance.win_disk_cleanup.couldnt_check")
+    assert "WinSxS" in cc.description
+
+
+def test_everything_failing_is_unsupported():
+    result = _check(fail=("dism", "wu", "old", "recycle", "systemp", "usertemp"))
+    assert result.supported is False
+
+
+def test_fix_is_informational():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_large_winsxs()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for WinSxS (exceeds 5 GB threshold)
-    assert any(f.data.get("type") == "winsxs" and f.severity == Severity.WARNING for f in result.findings)
-    # Total is ~7.1 GB, below 10 GB threshold, so INFO (not WARNING)
-    total_finding = next((f for f in result.findings if f.data.get("type") == "total_reclaimable"), None)
-    assert total_finding is not None
-
-
-def test_win_disk_cleanup_windows_old():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_windows_old()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for Windows.old
-    assert any(f.data.get("type") == "windows_old" and f.severity == Severity.WARNING for f in result.findings)
-    # Total should be WARNING (exceeds 10 GB threshold)
-    assert any(f.data.get("type") == "total_reclaimable" and f.severity == Severity.WARNING for f in result.findings)
-
-
-def test_win_disk_cleanup_large_temp():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_large_temp()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have temp findings
-    assert any(f.data.get("type") in ("system_temp", "user_temp") for f in result.findings)
-    # Total is ~6.3 GB, below 10 GB threshold, so INFO (not WARNING)
-    total_finding = next((f for f in result.findings if f.data.get("type") == "total_reclaimable"), None)
-    assert total_finding is not None
-
-
-def test_win_disk_cleanup_full_recycle_bin():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_full_recycle_bin()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have recycle bin finding
-    assert any(f.data.get("type") == "recycle_bin" for f in result.findings)
-    # Total is ~8.3 GB, below 10 GB threshold, so INFO (not WARNING)
-    total_finding = next((f for f in result.findings if f.data.get("type") == "total_reclaimable"), None)
-    assert total_finding is not None
-
-
-def test_win_disk_cleanup_multiple_issues():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_multiple_issues()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNINGs for large components
-    assert any(f.data.get("type") == "winsxs" and f.severity == Severity.WARNING for f in result.findings)
-    assert any(f.data.get("type") == "windows_old" and f.severity == Severity.WARNING for f in result.findings)
-    # Total should be much higher WARNING
-    assert any(f.data.get("type") == "total_reclaimable" and f.severity == Severity.WARNING for f in result.findings)
-
-
-def test_win_disk_cleanup_command_error():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_command_error()):
-        result = mod.check(_make_profile())
-    # Should not crash, just return no findings
-    assert not result.has_issues
-
-
-def test_win_disk_cleanup_fix_is_informational():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_large_winsxs()):
+    with patch("subprocess.run", side_effect=_fake_run(old=15 * GB)):
         check = mod.check(_make_profile())
         fix = mod.fix(check, Mode.MANUAL)
-    # fix() should always succeed with informational messages
     assert fix.all_succeeded
-    # Should have actions for each finding
-    assert len(fix.actions) == len(check.findings)
-
-
-def test_win_disk_cleanup_total_reclaimable():
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_clean()):
-        result = mod.check(_make_profile())
-    # Should have a total reclaimable finding
-    assert any(f.data.get("type") == "total_reclaimable" for f in result.findings)
-    # Total should be sum of all locations
-    total_finding = next(f for f in result.findings if f.data.get("type") == "total_reclaimable")
-    # 250.5 MB (WinSxS) + 50 MB (WU) + 0 (Windows.old) + 20 MB (recycle) + 10 MB (sys temp) + 50 MB (user temp) = 380.5 MB
-    expected_bytes = int(250.5 * 1024 * 1024) + 50 * 1024 * 1024 + 20 * 1024 * 1024 + 10 * 1024 * 1024 + 50 * 1024 * 1024
-    assert total_finding.data["size_bytes"] == expected_bytes
+    assert len(fix.actions) >= 1

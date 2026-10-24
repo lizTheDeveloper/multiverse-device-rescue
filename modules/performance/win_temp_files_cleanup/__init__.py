@@ -27,44 +27,57 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "30s"
 
+    emits_codes = ["performance.win_temp_files_cleanup.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         """Audit Windows temp file accumulation."""
         findings = []
         temp_breakdown = {}
         total_reclaimable = 0
 
+        not_measured = []
+
         try:
-            # Check user temp directory
-            user_temp_size = self._get_user_temp_size()
-            if user_temp_size is not None:
-                temp_breakdown["user_temp"] = user_temp_size
-                total_reclaimable += user_temp_size
+            # Real temporary files: they are safe to clear and counted in the total
+            for label, key, getter in (
+                ("your user Temp folder", "user_temp", self._get_user_temp_size),
+                ("C:\\Windows\\Temp", "windows_temp", self._get_windows_temp_size),
+                ("the Windows Update download cache", "update_cache", self._get_windows_update_cache_size),
+            ):
+                size = getter()
+                if size is None:
+                    not_measured.append(label)
+                else:
+                    temp_breakdown[key] = size
+                    total_reclaimable += size
+            user_temp_size = temp_breakdown.get("user_temp")
+            windows_temp_size = temp_breakdown.get("windows_temp")
+            update_cache_size = temp_breakdown.get("update_cache")
 
-            # Check Windows temp directory
-            windows_temp_size = self._get_windows_temp_size()
-            if windows_temp_size is not None:
-                temp_breakdown["windows_temp"] = windows_temp_size
-                total_reclaimable += windows_temp_size
-
-            # Check Prefetch directory
+            # Prefetch is Windows' own app-launch cache: shown for information, not
+            # counted as junk (clearing it just makes the next launches slower).
             prefetch_size = self._get_prefetch_size()
-            if prefetch_size is not None:
+            if prefetch_size is None:
+                not_measured.append("C:\\Windows\\Prefetch")
+            else:
                 temp_breakdown["prefetch"] = prefetch_size
-                total_reclaimable += prefetch_size
 
-            # Check Windows Update cache
-            update_cache_size = self._get_windows_update_cache_size()
-            if update_cache_size is not None:
-                temp_breakdown["update_cache"] = update_cache_size
-                total_reclaimable += update_cache_size
-
-            # Check Recycle Bin
+            # The Recycle Bin is the user's own deleted files, reported on its own
             recycle_bin_size = self._get_recycle_bin_size()
-            if recycle_bin_size is not None:
-                temp_breakdown["recycle_bin"] = recycle_bin_size
-                total_reclaimable += recycle_bin_size
+            if recycle_bin_size is None:
+                not_measured.append("the Recycle Bin")
 
-            # Count old files in temp directories
+            if len(not_measured) == 5:
+                return CheckResult(
+                    module_name=self.name,
+                    supported=False,
+                    unsupported_reason=(
+                        "None of the temporary-file folders could be measured, so "
+                        "nothing was checked."
+                    ),
+                )
+
+            # Count old files in temp directories (None when it could not be counted)
             old_files_count = self._count_old_temp_files()
 
             # Check for warnings based on thresholds
@@ -76,15 +89,15 @@ class Module(ModuleBase):
                         ),
                         description=(
                             f"Your computer is holding onto {_fmt_bytes(total_reclaimable)} "
-                            f"of temporary files. This is more than the usual {TEMP_SIZE_WARNING_GB}GB "
-                            "limit. These are leftovers from apps and updates that are "
-                            "no longer needed.\n\n"
+                            f"of temporary files (user Temp, Windows Temp and the update download "
+                            f"cache). This is more than {TEMP_SIZE_WARNING_GB}GB. These are mostly "
+                            "leftovers from apps and updates, and most can be removed.\n\n"
                             "What to do: Open the Start menu, type 'Disk Cleanup', and "
                             "select your main drive. Check the boxes for 'Temporary files' "
                             "and 'Windows Update Cleanup', then click 'Clean up system "
                             "files'."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "temp_files",
@@ -108,7 +121,7 @@ class Module(ModuleBase):
                             "What to do: Open Settings > System > Storage > Temporary "
                             "files, tick Windows Update Cleanup, and click Remove files."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "update_cache",
@@ -129,29 +142,48 @@ class Module(ModuleBase):
                             "Bin and choose Empty Recycle Bin. Emptied files can't be "
                             "brought back."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={"check": "recycle_bin", "recycle_bin_size": recycle_bin_size},
                     )
                 )
 
             # Always add INFO finding with breakdown
+            parts = [f"Temporary files that can usually be removed: {_fmt_bytes(total_reclaimable)}."]
+            if "prefetch" in temp_breakdown:
+                parts.append(f"Prefetch (Windows' launch cache, not counted): {_fmt_bytes(temp_breakdown['prefetch'])}.")
+            if old_files_count is not None:
+                parts.append(f"{old_files_count} files in the Temp folders are older than 30 days.")
+            if not_measured:
+                parts.append("Not measured: " + ", ".join(not_measured) + ".")
             findings.append(
                 Finding(
                     title="Your temporary files report",
-                    description=(
-                        f"Total reclaimable space: {_fmt_bytes(total_reclaimable)}. "
-                        f"Found {old_files_count} files older than 30 days in temp directories."
-                    ),
+                    description=" ".join(parts),
                     severity=Severity.INFO,
                     category=self.category,
                     data={
                         "total_reclaimable": total_reclaimable,
                         "breakdown": temp_breakdown,
                         "old_files_count": old_files_count,
+                        "not_measured": not_measured,
                     },
                 )
             )
+            if not_measured:
+                findings.append(
+                    Finding(
+                        title="Some folders couldn't be measured",
+                        description=(
+                            "These could not be measured, so they are not in the numbers: "
+                            + ", ".join(not_measured) + "."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code="performance.win_temp_files_cleanup.couldnt_check",
+                        data={"check": "couldnt_check", "not_measured": not_measured},
+                    )
+                )
 
         except Exception as e:
             findings.append(
@@ -237,105 +269,81 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
+    def _run_ps(self, script: str, timeout: int = 120):
+        try:
+            return subprocess.run(
+                ["powershell", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+
+    def _size_of(self, script: str) -> int | None:
+        """Bytes printed by a Measure-Object -Sum script: 0 when it printed nothing
+        (an empty or missing folder has a null sum), None when the command failed."""
+        result = self._run_ps(script)
+        if result is None or result.returncode != 0:
+            return None
+        text = result.stdout.strip()
+        if not text:
+            return 0
+        try:
+            return int(float(text))
+        except ValueError:
+            return None
+
     def _get_user_temp_size(self) -> int | None:
         """Get size of user temp directory via PowerShell."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "(Get-ChildItem -Recurse $env:TEMP -ErrorAction SilentlyContinue | "
-                "Measure-Object -Property Length -Sum).Sum",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return None
+        return self._size_of(
+            "(Get-ChildItem -Recurse $env:TEMP -ErrorAction SilentlyContinue | "
+            "Measure-Object -Property Length -Sum).Sum"
+        )
 
     def _get_windows_temp_size(self) -> int | None:
         """Get size of Windows temp directory."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "(Get-ChildItem -Recurse 'C:\\Windows\\Temp' -ErrorAction SilentlyContinue | "
-                "Measure-Object -Property Length -Sum).Sum",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return None
+        return self._size_of(
+            "(Get-ChildItem -Recurse 'C:\\Windows\\Temp' -ErrorAction SilentlyContinue | "
+            "Measure-Object -Property Length -Sum).Sum"
+        )
 
     def _get_prefetch_size(self) -> int | None:
         """Get size of Prefetch directory."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "(Get-ChildItem -Recurse 'C:\\Windows\\Prefetch' -ErrorAction SilentlyContinue | "
-                "Measure-Object -Property Length -Sum).Sum",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return None
+        return self._size_of(
+            "(Get-ChildItem -Recurse 'C:\\Windows\\Prefetch' -ErrorAction SilentlyContinue | "
+            "Measure-Object -Property Length -Sum).Sum"
+        )
 
     def _get_windows_update_cache_size(self) -> int | None:
         """Get size of Windows Update cache."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "(Get-ChildItem -Recurse 'C:\\Windows\\SoftwareDistribution\\Download' "
-                "-ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return None
+        return self._size_of(
+            "(Get-ChildItem -Recurse 'C:\\Windows\\SoftwareDistribution\\Download' "
+            "-ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum"
+        )
 
     def _get_recycle_bin_size(self) -> int | None:
         """Get size of Recycle Bin via PowerShell COM object."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "((New-Object -ComObject Shell.Application).NameSpace(10).Items() | "
-                "Measure-Object -Property Size -Sum).Sum",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return None
+        return self._size_of(
+            "((New-Object -ComObject Shell.Application).NameSpace(10).Items() | "
+            "Measure-Object -Property Size -Sum).Sum"
+        )
 
-    def _count_old_temp_files(self) -> int:
-        """Count files older than 30 days in temp directories."""
-        try:
-            cmd = [
-                "powershell",
-                "-Command",
-                "$cutoff = (Get-Date).AddDays(-30); "
-                "$count = (Get-ChildItem -Recurse $env:TEMP -ErrorAction SilentlyContinue | "
-                "Where-Object { $_.LastWriteTime -lt $cutoff } | Measure-Object).Count; "
-                "$count2 = (Get-ChildItem -Recurse 'C:\\Windows\\Temp' -ErrorAction SilentlyContinue | "
-                "Where-Object { $_.LastWriteTime -lt $cutoff } | Measure-Object).Count; "
-                "$count + $count2",
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip())
-        except (subprocess.TimeoutExpired, ValueError, OSError):
-            pass
-        return 0
+    def _count_old_temp_files(self) -> int | None:
+        """Count files older than 30 days in temp directories (None if it couldn't be counted)."""
+        result = self._run_ps(
+            "$cutoff = (Get-Date).AddDays(-30); "
+            "$count = (Get-ChildItem -Recurse $env:TEMP -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.LastWriteTime -lt $cutoff } | Measure-Object).Count; "
+            "$count2 = (Get-ChildItem -Recurse 'C:\\Windows\\Temp' -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.LastWriteTime -lt $cutoff } | Measure-Object).Count; "
+            "$count + $count2"
+        )
+        if result is None or result.returncode != 0:
+            return None
+        text = result.stdout.strip()
+        return int(text) if text.isdigit() else None
 
 
 def _fmt_bytes(n: int) -> str:

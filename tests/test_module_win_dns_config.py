@@ -49,7 +49,7 @@ class TestDnsServersConfiguration:
         dns_findings = [f for f in result.findings if f.data.get("check_type") == "dns_info"]
         assert len(dns_findings) == 1
         assert dns_findings[0].severity == Severity.INFO
-        assert "optimal" in dns_findings[0].title.lower()
+        assert "ordinary" in dns_findings[0].title.lower()
 
     def test_isp_default_dns_servers(self):
         mod = _get_module()
@@ -60,10 +60,12 @@ class TestDnsServersConfiguration:
             mock_run.return_value = result_mock
             result = mod.check(_make_profile())
 
-        dns_findings = [f for f in result.findings if f.data.get("check_type") == "isp_dns"]
+        # A router / corporate / Pi-hole address on the home network is normal, not an alarm
+        assert not [f for f in result.findings if f.data.get("check_type") == "isp_dns"]
+        dns_findings = [f for f in result.findings if f.data.get("check_type") == "dns_info"]
         assert len(dns_findings) == 1
-        assert dns_findings[0].severity == Severity.WARNING
-        assert "internet provider" in dns_findings[0].title
+        assert dns_findings[0].severity == Severity.INFO
+        assert "your own network" in dns_findings[0].description
 
     def test_cloudflare_dns_servers(self):
         mod = _get_module()
@@ -103,7 +105,7 @@ class TestDnsServersConfiguration:
         # Mixed with well-known DNS is optimal
         dns_findings = [f for f in result.findings if f.data.get("check_type") == "dns_info"]
         assert len(dns_findings) == 1
-        assert "optimal" in dns_findings[0].title.lower()
+        assert "ordinary" in dns_findings[0].title.lower()
 
     def test_dns_servers_get_fails(self):
         mod = _get_module()
@@ -157,7 +159,7 @@ class TestDnsResolution:
 
         resolution_findings = [f for f in result.findings if f.data.get("check_type") == "dns_resolution"]
         assert len(resolution_findings) == 1
-        assert resolution_findings[0].severity == Severity.WARNING
+        assert resolution_findings[0].severity == Severity.INFO
         assert "slow" in resolution_findings[0].title.lower()
 
     def test_dns_resolution_fails(self):
@@ -262,13 +264,13 @@ class TestFix:
         with patch("subprocess.run") as mock_run:
             result_mock = MagicMock()
             result_mock.returncode = 0
-            result_mock.stdout = "192.168.1.1\n"
+            result_mock.stdout = "84.200.69.80\n"
             mock_run.return_value = result_mock
             check = mod.check(_make_profile())
 
         fix = mod.fix(check, Mode.MANUAL)
         assert fix.all_succeeded
-        isp_actions = [a for a in fix.actions if "ISP" in a.title]
+        isp_actions = [a for a in fix.actions if "DNS servers not from" in a.title]
         assert len(isp_actions) >= 1
         assert "1.1.1.1" in fix.actions[0].description
         assert "8.8.8.8" in fix.actions[0].description
@@ -344,3 +346,52 @@ class TestMultipleIssues:
 if __name__ == "__main__":
     import pytest
     pytest.main([__file__, "-v"])
+
+
+class TestRealWorld:
+    def _run(self, stdout, rc=0):
+        mod = _get_module()
+        with patch("subprocess.run") as mock_run:
+            r = MagicMock()
+            r.returncode = rc
+            r.stdout = stdout
+            mock_run.return_value = r
+            return mod.check(_make_profile())
+
+    def test_unfamiliar_public_dns_is_informational_with_neutral_wording(self):
+        result = self._run("84.200.69.80\n")
+        f = next(f for f in result.findings if f.data.get("check_type") == "isp_dns")
+        assert f.severity == Severity.INFO
+        assert "probably from your internet provider" in f.description or "internet provider" in f.description
+
+    def test_duplicates_across_adapters_are_collapsed(self):
+        result = self._run("8.8.8.8\n8.8.8.8\n1.1.1.1\n")
+        f = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+        assert f.data["dns_servers"] == ["8.8.8.8", "1.1.1.1"]
+
+    def test_no_made_up_automatic_flag(self):
+        result = self._run("8.8.8.8\n")
+        f = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+        assert "is_automatic" not in f.data
+
+    def test_unreadable_dns_is_couldnt_check_not_silence(self):
+        mod = _get_module()
+        with patch("subprocess.run") as mock_run:
+            r = MagicMock()
+            r.returncode = 1
+            r.stdout = ""
+            mock_run.return_value = r
+            result = mod.check(_make_profile())
+        assert any(f.code == "integrity.win_dns_config.couldnt_check" for f in result.findings)
+
+    def test_comma_decimal_timing_is_parsed(self):
+        mod = _get_module()
+        with patch("subprocess.run") as mock_run:
+            def side_effect(cmd, *a, **k):
+                r = MagicMock()
+                r.returncode = 0
+                r.stdout = "750,5" if "Resolve-DnsName" in str(cmd) else "8.8.8.8\n"
+                return r
+            mock_run.side_effect = side_effect
+            result = mod.check(_make_profile())
+        assert any(f.data.get("check_type") == "dns_resolution" for f in result.findings)

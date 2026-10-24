@@ -179,3 +179,20 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_uac_check.") for c in declared)
+
+
+def test_unreadable_registry_is_not_reported_as_set_up_correctly():
+    from unittest.mock import MagicMock, patch
+    mod = _get_module()
+
+    def fail(cmd, **kw):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "ERROR: Access is denied."
+        return r
+
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert not any(f.code and f.code.endswith("uac_configured_ok") for f in result.findings)

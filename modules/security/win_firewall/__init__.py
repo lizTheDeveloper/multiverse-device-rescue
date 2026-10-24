@@ -40,8 +40,41 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         output = self._run_netsh_show()
-        for profile_name, state in _parse_advfirewall_output(output).items():
-            if state == "OFF":
+        states = _parse_advfirewall_output(output)
+        if not states:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The Windows Firewall settings could not be read (netsh failed, or "
+                    "Windows is not set to English), so the firewall was not checked."
+                ),
+            )
+        other_firewalls = None
+        if any(state == "OFF" for state in states.values()):
+            other_firewalls = self._active_third_party_firewalls()
+        for profile_name, state in states.items():
+            if state == "OFF" and other_firewalls:
+                findings.append(
+                    Finding(
+                        title=f"Windows Firewall is off for the {profile_name} (another firewall is active)",
+                        description=(
+                            f"Windows' own firewall is off for the {profile_name} network, but "
+                            f"{', '.join(other_firewalls)} is registered as an active firewall. "
+                            "That is normal when you use another security suite. This check "
+                            "does not look at how well that firewall is set up."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        code=(
+                            "security.win_firewall.public_profile_disabled"
+                            if profile_name == "Public Profile"
+                            else "security.win_firewall.private_domain_profile_disabled"
+                        ),
+                        data={"profile_name": profile_name, "other_firewalls": other_firewalls, "check": "other_firewall"},
+                    )
+                )
+            elif state == "OFF":
                 is_public = profile_name == "Public Profile"
                 severity = Severity.CRITICAL if is_public else Severity.WARNING
                 if is_public:
@@ -71,6 +104,8 @@ class Module(ModuleBase):
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         actions = []
         for finding in findings.findings:
+            if finding.data.get("check") == "other_firewall":
+                continue  # another firewall is doing the job; do not switch Windows' on
             profile_name = finding.data.get("profile_name", "")
             keyword = PROFILE_KEYWORDS.get(profile_name)
             if keyword is None:
@@ -80,13 +115,15 @@ class Module(ModuleBase):
                     ["netsh", "advfirewall", "set", keyword, "state", "on"],
                     capture_output=True,
                     text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
                 )
                 success = result.returncode == 0
                 error = None if success else (
                     result.stderr.strip()
                     or "netsh command failed (may require Administrator privileges)"
                 )
-            except OSError as e:
+            except (OSError, subprocess.SubprocessError) as e:
                 success = False
                 error = str(e)
             actions.append(
@@ -108,10 +145,47 @@ class Module(ModuleBase):
                 ["netsh", "advfirewall", "show", "allprofiles"],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
+
+    def _active_third_party_firewalls(self) -> list[str]:
+        """Names of non-Microsoft firewall products Security Center reports as on ([] if none/unknown).
+
+        productState bits 12-15 hold the state (1 = on).
+        """
+        import json
+
+        try:
+            result = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance -Namespace root/SecurityCenter2 "
+                    "-ClassName FirewallProduct -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ "
+                    "name = [string]$_.displayName; on = ((([int]$_.productState -shr 12) -band 0xF) -eq 1) } })",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            if result.returncode != 0:
+                return []
+            data = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            return []
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return []
+        return [
+            str(i["name"]) for i in data
+            if isinstance(i, dict) and i.get("on") is True
+            and i.get("name") and "windows" not in str(i["name"]).lower()
+        ]
 
 
 def _parse_advfirewall_output(output: str) -> dict[str, str]:

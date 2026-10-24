@@ -52,7 +52,16 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
         hosts_content = self._read_hosts_file()
-        if not hosts_content:
+        if hosts_content is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The hosts file could not be read, so it was not checked. "
+                    "That is not the same as a clean result."
+                ),
+            )
+        if not hosts_content.strip():
             return CheckResult(module_name=self.name, findings=findings)
 
         entries = _parse_hosts_file(hosts_content)
@@ -65,13 +74,16 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=(
-                        "Your computer is redirecting banking websites to a different address"
+                        "Well-known websites are sent to a different address by your hosts file"
                     ),
                     description=(
-                        f"We found that your computer is set to send traffic for {', '.join(critical_redirects)} "
-                        "to a different address than the real one. This is a serious "
-                        "sign that software on your computer may be trying to steal your "
-                        "banking details or block you from using security tools.\n\n"
+                        "Your computer's hosts file (a list that overrides where website "
+                        f"names point) sends {', '.join(critical_redirects)} "
+                        "to a fixed address other than this computer. Unless you set that "
+                        "up yourself, it is a sign that software on your computer may be "
+                        "trying to steal sign-in or banking details. This check only "
+                        "looks for redirects to other addresses; sites blocked with "
+                        "0.0.0.0 or 127.0.0.1 are not reported here.\n\n"
                         "What to do: Don't sign in to your bank on this computer until "
                         "this is fixed. Run a Microsoft Defender Offline scan (Windows "
                         "Security > Virus & "
@@ -169,7 +181,7 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _read_hosts_file(self) -> str:
+    def _read_hosts_file(self) -> str | None:
         try:
             result = subprocess.run(
                 [
@@ -180,10 +192,14 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
+            if result.returncode != 0:
+                return None
             return result.stdout
         except (OSError, subprocess.SubprocessError):
-            return ""
+            return None
 
 
 def _parse_hosts_file(content: str) -> list[dict]:

@@ -25,34 +25,44 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "15s"
 
+    emits_codes = ["integrity.win_network_adapters.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
         # Get network adapters
         adapters_info = self._get_network_adapters()
         if not adapters_info:
-            findings.append(
-                Finding(
-                    title="We couldn't check your network adapters",
-                    description=(
-                        "This check needs special permissions to see your network settings, "
-                        "so it didn't run. This is not the same as everything being fine; "
-                        "it just means we couldn't look.\n\n"
-                        "What to do: Run the checkup again as an administrator to let "
-                        "us see your network details."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "adapter_query_failed"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not return a readable list of network adapters, so "
+                    "network adapters were not checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Get IP configuration
         ip_config = self._get_ip_configuration()
-
-        # Get DNS configuration
         dns_config = self._get_dns_configuration()
+        not_read = [
+            name for name, val in (("IP addresses", ip_config), ("DNS settings", dns_config))
+            if val is None
+        ]
+        if not_read:
+            findings.append(
+                Finding(
+                    title="Some network settings couldn't be read",
+                    description=(
+                        "Windows did not return: " + ", ".join(not_read) + ". These were "
+                        "not checked."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_network_adapters.couldnt_check",
+                    data={"check": "partial_failure", "not_read": not_read},
+                )
+            )
 
         # Track disconnected adapters and issues
         disconnected_adapters = []
@@ -89,16 +99,16 @@ class Module(ModuleBase):
                 disconnected_adapters.append(adapter_name)
                 findings.append(
                     Finding(
-                        title=f"Your network adapter '{adapter_name}' is off",
+                        title=f"Network adapter '{adapter_name}' is not connected",
                         description=(
                             f"The adapter '{adapter_name}' is currently disconnected. "
-                            "This usually means a cable is unplugged, the adapter is "
-                            "turned off in settings, or your Wi-Fi is not connected. "
-                            "\n\n"
-                            "What to do: Check if a cable is plugged in, or open Settings "
+                            "Most computers have some unused adapters (an unplugged cable, "
+                            "Bluetooth, a virtual adapter), so this is usually normal.\n\n"
+                            "What to do: Only if you expected this connection to work: "
+                            "check if a cable is plugged in, or open Settings "
                             "> Network & internet to see if you need to connect to Wi-Fi."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "adapter_disconnected",
@@ -110,13 +120,17 @@ class Module(ModuleBase):
         # Check IP configuration
         if ip_config:
             ip_configs = ip_config.get("interfaces", [])
+            has_good_address = any(
+                i.get("ipv4_address") and not i.get("ipv4_address").startswith("169.254.")
+                for i in ip_configs
+            )
             for iface in ip_configs:
                 iface_name = iface.get("interface", "Unknown")
                 ipv4_addr = iface.get("ipv4_address", "")
                 ipv4_gateway = iface.get("ipv4_gateway", "")
                 ipv6_addr = iface.get("ipv6_address", "")
 
-                # Check for self-assigned IP (169.254.x.x indicates DHCP failure)
+                # 169.254.x.x means the adapter got no address from the router (DHCP failure)
                 if ipv4_addr and ipv4_addr.startswith("169.254."):
                     self_assigned_ips.append(iface_name)
                     findings.append(
@@ -127,12 +141,18 @@ class Module(ModuleBase):
                             description=(
                                 f"The adapter '{iface_name}' has a self-assigned IP ({ipv4_addr}). "
                                 "This means it couldn't talk to your router to get a "
-                                "real address, so it may not connect to the internet. "
-                                "\n\n"
-                                "What to do: Restart your router, then your computer. If it "
+                                "real address, so it cannot connect to the internet. "
+                                + (
+                                    "Another connection on this computer does have a "
+                                    "normal address, so this may just be an unused adapter. "
+                                    if has_good_address else ""
+                                )
+                                + "\n\n"
+                                "What to do: If this is the connection you use, restart your "
+                                "router, then your computer. If it "
                                 "still has no connection, check the cable or Wi-Fi password."
                             ),
-                            severity=Severity.CRITICAL,
+                            severity=Severity.INFO if has_good_address else Severity.WARNING,
                             category=self.category,
                             data={
                                 "check": "self_assigned_ip",
@@ -178,14 +198,15 @@ class Module(ModuleBase):
                         title="Your computer has multiple network paths",
                         description=(
                             f"We found different default gateways ({gateway_list}) on "
-                            "your network interfaces. This can sometimes cause slow connections "
+                            "your network interfaces. This is common with a VPN, virtual "
+                            "machines or both Wi-Fi and Ethernet. It can sometimes cause slow connections "
                             "or confusion about which network to use, but it is not a "
                             "security threat.\n\n"
                             "What to do: If your internet is working fine, you can ignore "
                             "this. If it's slow, try turning off unused network adapters "
                             "in Settings > Network & internet."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "check": "multiple_gateways",
@@ -195,7 +216,7 @@ class Module(ModuleBase):
                 )
 
         # Check DNS configuration
-        if dns_config:
+        if dns_config is not None:
             dns_servers = dns_config.get("servers", [])
             if dns_servers:
                 findings.append(
@@ -372,161 +393,127 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_network_adapters(self) -> Optional[dict]:
-        """Get network adapter information from PowerShell."""
+    def _run_ps(self, command: str):
         try:
-            ps_cmd = (
-                "Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, LinkSpeed, MacAddress | "
-                "ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+            return subprocess.run(
+                ["powershell", "-NoProfile", "-Command", command],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_adapter_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+
+    def _get_network_adapters(self) -> Optional[dict]:
+        """Get network adapter information from PowerShell (values cast to text)."""
+        result = self._run_ps(
+            "Get-NetAdapter | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; "
+            "InterfaceDescription = [string]$_.InterfaceDescription; Status = [string]$_.Status; "
+            "LinkSpeed = [string]$_.LinkSpeed; MacAddress = [string]$_.MacAddress } } | "
+            "ConvertTo-Json -Compress"
+        )
+        if result is None or result.returncode != 0:
+            return None
+        info = _parse_adapter_info(result.stdout)
+        return info if info["adapters"] else None
 
     def _get_ip_configuration(self) -> Optional[dict]:
-        """Get IP configuration from PowerShell."""
-        try:
-            ps_cmd = (
-                "Get-NetIPConfiguration | Select-Object InterfaceAlias, IPv4Address, IPv4DefaultGateway, "
-                "IPv6Address | ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_ip_config(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """Get IP configuration from PowerShell (addresses as plain text)."""
+        result = self._run_ps(
+            "Get-NetIPConfiguration | ForEach-Object { [pscustomobject]@{ "
+            "InterfaceAlias = [string]$_.InterfaceAlias; "
+            "IPv4Address = @($_.IPv4Address | ForEach-Object { [string]$_.IPAddress }); "
+            "IPv4DefaultGateway = @($_.IPv4DefaultGateway | ForEach-Object { [string]$_.NextHop }); "
+            "IPv6Address = @($_.IPv6Address | ForEach-Object { [string]$_.IPAddress }) } } | "
+            "ConvertTo-Json -Compress"
+        )
+        if result is None or result.returncode != 0 or not result.stdout.strip():
             return None
+        return _parse_ip_config(result.stdout)
 
     def _get_dns_configuration(self) -> Optional[dict]:
-        """Get DNS configuration from PowerShell."""
-        try:
-            ps_cmd = (
-                "Get-DnsClientServerAddress | Select-Object ServerAddresses | "
-                "ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                return None
-
-            return _parse_dns_config(result.stdout)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
+        """DNS servers of connected adapters (IPv4 + IPv6)."""
+        result = self._run_ps(
+            "Get-DnsClientServerAddress | Where-Object { $_.ServerAddresses.Count -gt 0 } | "
+            "ForEach-Object { [pscustomobject]@{ ServerAddresses = @($_.ServerAddresses) } } | "
+            "ConvertTo-Json -Compress"
+        )
+        if result is None or result.returncode != 0:
             return None
+        if not result.stdout.strip():
+            return {"servers": []}
+        return _parse_dns_config(result.stdout)
 
 
 def _parse_adapter_info(json_output: str) -> dict:
-    """Parse PowerShell JSON output from Get-NetAdapter."""
+    """Parse PowerShell JSON output from Get-NetAdapter (empty list when unreadable)."""
     info = {"adapters": []}
 
     if not json_output.strip():
         return info
 
     try:
-        # Handle both single object and array
         data = json.loads(json_output)
         if not isinstance(data, list):
             data = [data]
 
         for adapter in data:
-            name = adapter.get("Name", "Unknown")
-            description = adapter.get("InterfaceDescription", "Unknown")
-            status = adapter.get("Status", "Unknown")
-            link_speed = adapter.get("LinkSpeed", "Unknown")
-            mac_address = adapter.get("MacAddress", "Unknown")
-
+            if not isinstance(adapter, dict):
+                continue
             info["adapters"].append(
                 {
-                    "name": name,
-                    "description": description,
-                    "status": status,
-                    "link_speed": link_speed,
-                    "mac_address": mac_address,
+                    "name": adapter.get("Name") or "Unknown",
+                    "description": adapter.get("InterfaceDescription") or "Unknown",
+                    "status": str(adapter.get("Status") or "Unknown"),
+                    "link_speed": adapter.get("LinkSpeed") or "Unknown",
+                    "mac_address": adapter.get("MacAddress") or "Unknown",
                 }
             )
 
         return info
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return info
+        return {"adapters": []}
 
 
-def _parse_ip_config(json_output: str) -> dict:
-    """Parse PowerShell JSON output from Get-NetIPConfiguration."""
+def _first_text(value) -> str:
+    """First address from a string, a list of strings, or an object with IPAddress/NextHop."""
+    if not value:
+        return ""
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    if isinstance(value, dict):
+        return str(value.get("IPAddress") or value.get("NextHop") or "")
+    return str(value)
+
+
+def _parse_ip_config(json_output: str) -> Optional[dict]:
+    """Parse PowerShell JSON output from the IP configuration query; None if unreadable."""
     info = {"interfaces": []}
 
-    if not json_output.strip():
-        return info
-
     try:
-        # Handle both single object and array
         data = json.loads(json_output)
-        if not isinstance(data, list):
-            data = [data]
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, list):
+        data = [data]
 
-        for iface in data:
-            interface_alias = iface.get("InterfaceAlias", "Unknown")
-
-            # Extract IPv4 address
-            ipv4_addr = ""
-            ipv4_obj = iface.get("IPv4Address")
-            if ipv4_obj:
-                if isinstance(ipv4_obj, dict):
-                    ipv4_addr = ipv4_obj.get("IPAddress", "")
-                elif isinstance(ipv4_obj, list) and ipv4_obj:
-                    ipv4_addr = ipv4_obj[0].get("IPAddress", "") if isinstance(ipv4_obj[0], dict) else str(ipv4_obj[0])
-
-            # Extract IPv4 gateway
-            ipv4_gateway = ""
-            ipv4_gw_obj = iface.get("IPv4DefaultGateway")
-            if ipv4_gw_obj:
-                if isinstance(ipv4_gw_obj, dict):
-                    ipv4_gateway = ipv4_gw_obj.get("NextHop", "")
-                elif isinstance(ipv4_gw_obj, list) and ipv4_gw_obj:
-                    ipv4_gateway = ipv4_gw_obj[0].get("NextHop", "") if isinstance(ipv4_gw_obj[0], dict) else str(ipv4_gw_obj[0])
-
-            # Extract IPv6 address
-            ipv6_addr = ""
-            ipv6_obj = iface.get("IPv6Address")
-            if ipv6_obj:
-                if isinstance(ipv6_obj, dict):
-                    ipv6_addr = ipv6_obj.get("IPAddress", "")
-                elif isinstance(ipv6_obj, list) and ipv6_obj:
-                    ipv6_addr = ipv6_obj[0].get("IPAddress", "") if isinstance(ipv6_obj[0], dict) else str(ipv6_obj[0])
-
-            info["interfaces"].append(
-                {
-                    "interface": interface_alias,
-                    "ipv4_address": ipv4_addr,
-                    "ipv4_gateway": ipv4_gateway,
-                    "ipv6_address": ipv6_addr,
-                }
-            )
-
-        return info
-    except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return info
+    for iface in data:
+        if not isinstance(iface, dict):
+            continue
+        info["interfaces"].append(
+            {
+                "interface": iface.get("InterfaceAlias") or "Unknown",
+                "ipv4_address": _first_text(iface.get("IPv4Address")),
+                "ipv4_gateway": _first_text(iface.get("IPv4DefaultGateway")),
+                "ipv6_address": _first_text(iface.get("IPv6Address")),
+            }
+        )
+    return info
 
 
-def _parse_dns_config(json_output: str) -> dict:
-    """Parse PowerShell JSON output from Get-DnsClientServerAddress."""
+def _parse_dns_config(json_output: str) -> Optional[dict]:
+    """Parse PowerShell JSON output from Get-DnsClientServerAddress; None if unreadable."""
     info = {"servers": []}
 
     if not json_output.strip():
@@ -554,4 +541,4 @@ def _parse_dns_config(json_output: str) -> dict:
 
         return info
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return info
+        return None

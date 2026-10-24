@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from datetime import datetime, timedelta
 from typing import Optional
@@ -26,73 +27,105 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.win_restore_points.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Try to get restore points first (will fail if disabled or error)
-        restore_points_result = self._get_restore_points_with_status()
+        # Reserved space (tells whether System Restore is on for the system drive)
+        # and the restore point list. Both need administrator rights.
+        storage_info = self._get_restore_storage()
+        restore_points = self._get_restore_points()
 
-        # Check if there was an error getting restore points
-        if restore_points_result is None:
+        if storage_info is None and restore_points is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows' System Restore information could not be read (it needs "
+                    "administrator rights), so nothing was checked."
+                ),
+            )
+
+        if storage_info is not None:
+            is_enabled = storage_info["enabled"]
+        elif restore_points:
+            is_enabled = True
+        else:
+            is_enabled = None
+
+        if is_enabled is None:
             findings.append(
                 Finding(
                     title="We could not check your System Restore status",
                     description=(
                         "We tried to look at your System Restore settings, but the check "
-                        "didn't finish, so we can't say whether you have restore points. "
-                        "That isn't the same as everything being fine.\n\n"
+                        "didn't finish, so we can't say whether it is on. "
+                        "That isn't the same as it being off.\n\n"
                         "What to do: Type 'Create a restore point' in the Start menu to "
                         "see the settings yourself."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
+                    code="integrity.win_restore_points.couldnt_check",
                     data={"check": "status_check_failed"},
                 )
             )
             return CheckResult(module_name=self.name, findings=findings)
 
-        restore_points, is_enabled = restore_points_result
-
-        # If System Restore is disabled, flag as CRITICAL
+        # System Restore off: some new Windows PCs ship that way, so it is only an FYI
         if not is_enabled:
             findings.append(
                 Finding(
                     title="System Restore is turned off",
                     description=(
-                        "System Restore is currently disabled. This is a built-in Windows "
-                        "safety net that saves snapshots of your system. Without it, if "
-                        "a bad update or a virus breaks something, you won't have a backup "
-                        "to roll back to.\n\n"
+                        "No space is reserved for restore points on your main drive, so "
+                        "System Restore is off for it. Some new Windows PCs ship this way. "
+                        "System Restore is a built-in safety net that saves snapshots of your "
+                        "system so you can roll back after a bad update; it does not replace "
+                        "backups.\n\n"
                         "What to do: Search for 'Create a restore point' in the Start "
                         "menu. Click 'Configure' next to your main drive and select 'Turn "
                         "on system protection'."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "restore_disabled"},
                 )
             )
             return CheckResult(module_name=self.name, findings=findings)
 
-        # If no restore points but enabled, flag as WARNING
-        if is_enabled and not restore_points:
+        if restore_points is None:
+            findings.append(
+                Finding(
+                    title="Couldn't read the list of restore points",
+                    description=(
+                        "System Restore is on, but the list of restore points could not be read, "
+                        "so their number and age were not checked."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.win_restore_points.couldnt_check",
+                    data={"check": "points_unreadable"},
+                )
+            )
+        elif not restore_points:
             findings.append(
                 Finding(
                     title="System Restore is on, but no snapshots exist yet",
                     description=(
                         "System Restore is enabled, but there are no saved snapshots (restore "
-                        "points) available right now. Windows usually creates these automatically, "
-                        "but you currently have no backup to roll back to if something "
-                        "goes wrong.\n\n"
+                        "points) right now. Windows creates them before updates and installs, "
+                        "so this is normal on a freshly set-up PC.\n\n"
                         "What to do: Search for 'Create a restore point' in the Start "
                         "menu, click 'Create', and name it 'Checkup' to make a fresh snapshot."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "no_restore_points"},
                 )
             )
-            return CheckResult(module_name=self.name, findings=findings)
+            restore_points = []
 
         # Check if the most recent restore point is too old (>30 days)
         if restore_points:
@@ -117,7 +150,7 @@ class Module(ModuleBase):
                                     "in the Start menu, click 'Create', and name it 'Checkup' "
                                     "to make a fresh snapshot."
                                 ),
-                                severity=Severity.WARNING,
+                                severity=Severity.INFO,
                                 category=self.category,
                                 data={
                                     "check": "old_restore_point",
@@ -129,17 +162,15 @@ class Module(ModuleBase):
                 except (TypeError, ValueError):
                     pass
 
-        # Check disk allocation
-        storage_info = self._get_restore_storage()
-        if storage_info:
+        # Space Windows reserves for restore points on the system drive
+        if storage_info and storage_info.get("max_space"):
             findings.append(
                 Finding(
-                    title="System Restore storage usage",
+                    title="System Restore storage",
                     description=(
-                        f"System Restore uses {storage_info.get('used_space', 'unknown')} "
-                        f"({storage_info.get('used_percent', 'unknown')}%) of "
-                        f"{storage_info.get('allocated_space', 'unknown')} allocated storage. "
-                        "This is within normal parameters."
+                        f"System Restore is using {storage_info.get('used_space', 'an unknown amount')} "
+                        f"of the {storage_info['max_space']} Windows may use for restore points on "
+                        "your main drive."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -252,9 +283,9 @@ class Module(ModuleBase):
                     Action(
                         title="System Restore disk allocation",
                         description=(
-                            f"System Restore is configured with {finding.data.get('allocated_space', 'unknown')} "
-                            f"allocated storage and is using {finding.data.get('used_space', 'unknown')}. "
-                            "This is healthy. To adjust System Restore storage: "
+                            f"Windows may use {finding.data.get('max_space', 'an unknown amount')} "
+                            f"for restore points and is using {finding.data.get('used_space', 'an unknown amount')}. "
+                            "To adjust System Restore storage: "
                             "(1) Right-click 'This PC' and select Properties. "
                             "(2) Click 'Advanced system settings'. "
                             "(3) Click 'System Protection' tab. "
@@ -300,147 +331,65 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_restore_points_with_status(self) -> Optional[tuple]:
-        """Get list of System Restore points and whether restore is enabled.
-
-        Returns tuple of (restore_points_list, is_enabled) or None if error.
-        """
-        try:
-            ps_cmd = (
-                "Get-ComputerRestorePoint -ErrorAction SilentlyContinue | "
-                "Select-Object SequenceNumber, CreationTime, Description | "
-                "ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            # If command failed with error, return None (indicates error checking)
-            if result.returncode != 0 and result.stderr:
-                return None
-
-            # If command succeeded with no output, System Restore might be disabled
-            # or there might be an issue - treat as disabled for safety
-            if result.returncode != 0:
-                return ([], False)
-
-            # If there's output, parse it
-            if result.stdout.strip():
-                restore_points = _parse_restore_points(result.stdout)
-                if restore_points:
-                    return (restore_points, True)
-                return ([], True)  # Enabled but no points
-
-            # Empty output with success code - Restore is enabled but no points
-            return ([], True)
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
-
-    def _check_restore_enabled(self) -> Optional[dict]:
-        """Check if System Restore is enabled via PowerShell."""
-        try:
-            # PowerShell command to check if System Restore is enabled
-            ps_cmd = (
-                "Get-ComputerRestorePoint -ErrorAction SilentlyContinue | "
-                "Measure-Object | Select-Object Count; "
-                "[System.IO.DriveInfo]::GetDrives() | "
-                "ForEach-Object { "
-                "if ((Get-ComputerRestorePoint -ErrorAction SilentlyContinue).Count -gt 0) { "
-                "Write-Host 'enabled' } "
-                "else { Write-Host 'disabled' } "
-                "} | Select-Object -First 1"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            # Try alternative approach with vssadmin
-            if result.returncode != 0 or not result.stdout.strip():
-                return self._check_restore_with_vssadmin()
-
-            # Check if restore points exist (indicates enabled)
-            output = result.stdout.strip().lower()
-            enabled = (
-                "enabled" in output
-                or result.returncode == 0
-                and not result.stderr
-            )
-            return {"enabled": enabled}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
-
-    def _check_restore_with_vssadmin(self) -> Optional[dict]:
-        """Check System Restore status using vssadmin command."""
-        try:
-            # vssadmin list shadows shows VSS snapshots (restore points)
-            result = subprocess.run(
-                ["vssadmin", "list", "shadows"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and "shadow copy" in result.stdout.lower():
-                return {"enabled": True}
-            return {"enabled": False}
-        except (OSError, subprocess.SubprocessError, TimeoutError):
-            return None
-
     def _get_restore_points(self) -> Optional[list]:
-        """Get list of System Restore points with dates."""
+        """List restore points, newest first; [] if none, None if it could not be read.
+
+        CreationTime is a DMTF string ("20261023101500.123456-000"), so it is
+        converted to ISO text inside PowerShell.
+        """
+        ps_cmd = (
+            "$ErrorActionPreference = 'Stop'; "
+            "ConvertTo-Json -Compress -InputObject @(Get-ComputerRestorePoint | "
+            "ForEach-Object { [pscustomobject]@{ SequenceNumber = $_.SequenceNumber; "
+            "Description = [string]$_.Description; "
+            "CreationTime = [Management.ManagementDateTimeConverter]::ToDateTime($_.CreationTime).ToString('s') } })"
+        )
         try:
-            ps_cmd = (
-                "Get-ComputerRestorePoint -ErrorAction SilentlyContinue | "
-                "Select-Object SequenceNumber, CreationTime, Description | "
-                "ConvertTo-Json"
-            )
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            if not result.stdout.strip():
-                return []
-
-            return _parse_restore_points(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return _parse_restore_points(result.stdout) or []
 
     def _get_restore_storage(self) -> Optional[dict]:
-        """Get System Restore storage allocation info."""
+        r"""Space reserved for restore points on C:, from `vssadmin list shadowstorage`.
+
+        {"enabled": False} when Windows lists no association for C: (System
+        Protection off); None if vssadmin could not be read (needs admin).
+        """
         try:
-            ps_cmd = (
-                "Get-ComputerRestorePoint -ErrorAction SilentlyContinue | "
-                "Measure-Object | "
-                "Select-Object Count; "
-                "[System.IO.DriveInfo]::GetDrives() | "
-                "ForEach-Object { "
-                "Write-Host \"Drive: $($_.Name)\"; "
-                "Write-Host \"TotalSize: $($_.TotalSize)\"; "
-                "Write-Host \"AvailableFreeSpace: $($_.AvailableFreeSpace)\" "
-                "}"
-            )
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                ["vssadmin", "list", "shadowstorage"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return None
-
-            return _parse_storage_info(result.stdout)
         except (OSError, subprocess.SubprocessError, TimeoutError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        out = result.stdout
+        blocks = re.split(r"(?=^\s*For volume:)", out, flags=re.MULTILINE | re.IGNORECASE)
+        for block in blocks:
+            if re.match(r"\s*For volume:\s*\(C:\)", block, re.IGNORECASE):
+                used = re.search(r"Used Shadow Copy Storage space:\s*([^\n(]+?)\s*(?:\(|$)", block, re.MULTILINE)
+                mx = re.search(r"Maximum Shadow Copy Storage space:\s*([^\n(]+?)\s*(?:\(|$)", block, re.MULTILINE)
+                return {
+                    "enabled": True,
+                    "used_space": used.group(1).strip() if used else None,
+                    "max_space": mx.group(1).strip() if mx else None,
+                }
+        if "no items found" in out.lower() or "for volume:" in out.lower():
+            return {"enabled": False}
+        return None
 
 
 def _parse_restore_points(json_output: str) -> Optional[list]:
@@ -486,45 +435,6 @@ def _parse_restore_points(json_output: str) -> Optional[list]:
         )
         return restore_points if restore_points else None
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-        return None
-
-
-def _parse_storage_info(output: str) -> Optional[dict]:
-    """Parse vssadmin or PowerShell output for storage information."""
-    if not output.strip():
-        return None
-
-    try:
-        # Simple parsing for demonstration
-        # In real scenario, parse actual PowerShell output
-        lines = output.split("\n")
-
-        total_size = 0
-        available_space = 0
-
-        for line in lines:
-            if "TotalSize:" in line:
-                try:
-                    total_size = int(line.split(":", 1)[1].strip())
-                except ValueError:
-                    pass
-            elif "AvailableFreeSpace:" in line:
-                try:
-                    available_space = int(line.split(":", 1)[1].strip())
-                except ValueError:
-                    pass
-
-        if total_size > 0:
-            used_space = total_size - available_space
-            used_percent = int((used_space / total_size) * 100)
-            return {
-                "allocated_space": _format_bytes(total_size),
-                "used_space": _format_bytes(used_space),
-                "available_space": _format_bytes(available_space),
-                "used_percent": used_percent,
-            }
-        return None
-    except (ValueError, IndexError, ZeroDivisionError):
         return None
 
 

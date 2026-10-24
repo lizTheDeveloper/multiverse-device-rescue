@@ -191,7 +191,7 @@ def test_win_services_audit_detects_stopped_autostart():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert any("currently off" in f.title.lower() for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
 
 
 def test_win_services_audit_detects_excessive_autostart():
@@ -200,7 +200,7 @@ def test_win_services_audit_detects_excessive_autostart():
         result = mod.check(_make_profile())
     assert result.has_issues
     assert any("start automatically" in f.title.lower() for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     excessive_finding = next(
         f for f in result.findings if f.code == "security.win_services_audit.excessive_autostart"
     )
@@ -222,3 +222,87 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_services_audit.") for c in declared)
+
+
+def _svc(name, path, status="Running", start="Automatic"):
+    return {"Name": name, "DisplayName": name, "Status": status, "StartType": start, "PathName": path}
+
+
+def test_stock_windows_services_are_not_third_party_or_too_many():
+    """A stock install has 60+ automatic services, all under C:\\Windows; none count."""
+    mod = _get_module()
+    stock = [_svc(f"Win{i}", "C:\\WINDOWS\\system32\\svchost.exe -k netsvcs") for i in range(80)]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(stock)):
+        result = mod.check(_make_profile())
+    assert result.findings == []
+
+
+def test_service_named_like_windows_is_still_third_party_by_path():
+    mod = _get_module()
+    sneaky = [_svc("WindowsUpdateHelper", "C:\\ProgramData\\Helper\\h.exe")]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(sneaky)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.code.endswith("non_microsoft_autostart"))
+    assert f.data["services"] == ["WindowsUpdateHelper"]
+
+
+def test_antivirus_services_are_not_listed_as_bloatware():
+    mod = _get_module()
+    av = [_svc("mfefire", "C:\\Program Files\\McAfee\\mfefire.exe"), _svc("avpsus", "C:\\Program Files\\Avast\\x.exe")]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(av)):
+        result = mod.check(_make_profile())
+    assert not any(f.code.endswith("bloatware_detected") for f in result.findings)
+
+
+def test_template_folder_is_not_a_temp_folder():
+    mod = _get_module()
+    ok = [_svc("Tpl", "C:\\Program Files\\Vendor\\Templates\\tmpl-svc.exe")]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(ok)):
+        result = mod.check(_make_profile())
+    assert not any(f.code.endswith("suspicious_path") for f in result.findings)
+
+
+def test_numeric_enum_values_do_not_crash():
+    mod = _get_module()
+    odd = [{"Name": "X", "DisplayName": "X", "Status": 4, "StartType": 2, "PathName": "C:\\Windows\\a.exe"}]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(odd)):
+        mod.check(_make_profile())  # must not raise
+
+
+def test_service_listing_failure_is_unsupported():
+    mod = _get_module()
+
+    def fail(cmd, **kw):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        return r
+
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_query_is_one_cim_call_not_one_per_service():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_powershell_run(HEALTHY_SERVICES)(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    assert len(seen) == 1 and "Win32_Service" in seen[0] and "Get-WmiObject" not in seen[0]
+
+
+def test_stopped_security_services_stay_warning():
+    mod = _get_module()
+    svcs = [_svc("WinDefend", "C:\\ProgramData\\Microsoft\\Windows Defender\\x.exe", status="Stopped"),
+            _svc("ServiceA", "C:\\Program Files\\A\\a.exe", status="Stopped")]
+    with patch("subprocess.run", side_effect=_fake_powershell_run(svcs)):
+        result = mod.check(_make_profile())
+    sec = [f for f in result.findings if f.data.get("security")]
+    assert len(sec) == 1 and sec[0].severity == Severity.WARNING
+    other = [f for f in result.findings if f.code.endswith("stopped_autostart") and not f.data.get("security")]
+    assert other and other[0].severity == Severity.INFO

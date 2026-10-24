@@ -151,7 +151,7 @@ def test_win_cortana_telemetry_optimized_privacy():
     assert result.has_issues
     assert len(result.findings) == 1
     assert result.findings[0].severity == Severity.INFO
-    assert "optimized" in result.findings[0].title.lower()
+    assert "no tracking switches" in result.findings[0].title.lower()
 
 
 def test_win_cortana_telemetry_full_telemetry():
@@ -160,7 +160,7 @@ def test_win_cortana_telemetry_full_telemetry():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have warnings for telemetry and advertising ID
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.severity == Severity.INFO for f in result.findings)
     assert any(f.data.get("check") == "telemetry_level" for f in result.findings)
     assert any(f.data.get("check") == "advertising_id" for f in result.findings)
 
@@ -171,7 +171,7 @@ def test_win_cortana_telemetry_enhanced_telemetry():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have warning for enhanced telemetry
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(warnings) > 0
     assert any(f.data.get("check") == "telemetry_level" for f in warnings)
 
@@ -193,7 +193,7 @@ def test_win_cortana_telemetry_advertising_id_enabled():
     assert result.has_issues
     # Should have warning for advertising ID
     assert any(f.data.get("check") == "advertising_id" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert any(f.severity == Severity.INFO for f in result.findings)
 
 
 def test_win_cortana_telemetry_multiple_issues():
@@ -203,7 +203,7 @@ def test_win_cortana_telemetry_multiple_issues():
     assert result.has_issues
     # Full telemetry has multiple issues
     assert len(result.findings) >= 2
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(warnings) >= 2  # At least telemetry and advertising ID
 
 
@@ -243,3 +243,22 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_cortana_telemetry.") for c in declared)
+
+
+def test_absent_policy_keys_do_not_claim_privacy_is_good():
+    """On an unmanaged PC every policy key is absent; that says nothing about the real defaults."""
+    mod = _get_module()
+
+    def absent(cmd, **kw):
+        r = MagicMock()
+        r.returncode = 1
+        r.stdout = ""
+        r.stderr = "ERROR: The system was unable to find the specified registry key or value."
+        return r
+
+    with patch("subprocess.run", side_effect=absent):
+        result = mod.check(_make_profile())
+    d = result.findings[0].description.lower()
+    assert "privacy configuration is good" not in d
+    assert "optimized" not in result.findings[0].title.lower()
+    assert "not set or not readable" in d

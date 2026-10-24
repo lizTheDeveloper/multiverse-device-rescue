@@ -77,12 +77,12 @@ def _powershell_disks_unhealthy():
 
 
 def _powershell_disks_degraded():
-    """Degraded HDD disk."""
+    """HDD whose health is Warning (e.g. predictive failure)."""
     return """[
   {
     "MediaType": "HDD",
-    "HealthStatus": "Degraded",
-    "OperationalStatus": "Degraded",
+    "HealthStatus": "Warning",
+    "OperationalStatus": "Predictive Failure",
     "Size": 1099511627776
   }
 ]"""
@@ -100,16 +100,13 @@ def _powershell_single_disk_healthy_hdd():
 
 def _powershell_event_count_with_errors():
     """Measure-Object output showing 5 disk error events."""
-    return """
-Count       : 5
-"""
+    # The module prints just the number (PowerShell: $e.Count)
+    return "5\n"
 
 
 def _powershell_event_count_no_errors():
     """Measure-Object output showing no disk error events."""
-    return """
-Count       : 0
-"""
+    return "0\n"
 
 
 def _fake_run_healthy_ssd():
@@ -250,11 +247,9 @@ def test_win_disk_health_degraded_hdd_with_errors():
     with patch("subprocess.run", side_effect=_fake_run_degraded_hdd_with_errors()):
         result = mod.check(_make_profile())
     assert result.has_issues
-    # Should have critical for degraded disk and warning for errors
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
+    # Health "Warning" is a WARNING; the 5 logged errors are a second WARNING.
     warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(critical_findings) > 0
-    assert len(warning_findings) > 0
+    assert len(warning_findings) == 2
 
 
 def test_win_disk_health_healthy_with_errors():
@@ -285,11 +280,9 @@ def test_win_disk_health_powershell_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have warning about failed disk info
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert "could not check" in warning_findings[0].title
+    # Windows reported nothing: not a clean result
+    assert result.supported is False
+    assert result.unsupported_reason
 
 
 def test_win_disk_health_fix_critical():
@@ -351,3 +344,70 @@ def test_win_disk_health_multiple_checks():
     assert len(result1.findings) == len(result2.findings)
     if result1.findings and result2.findings:
         assert result1.findings[0].severity == result2.findings[0].severity
+
+
+# PowerShell 5.1 prints enums as numbers unless cast; the module casts, so it
+# receives names. This is the exact JSON shape the module's query prints
+# (ConvertTo-Json -Compress of pscustomobjects).
+REAL_SHAPE_ONE_DISK = '{"MediaType":"SSD","HealthStatus":"Healthy","OperationalStatus":"OK","Size":512110190592}'
+REAL_SHAPE_TWO_DISKS = (
+    '[{"MediaType":"SSD","HealthStatus":"Healthy","OperationalStatus":"OK","Size":512110190592},'
+    '{"MediaType":"Unspecified","HealthStatus":"Healthy","OperationalStatus":"OK","Size":1000204886016}]'
+)
+
+
+def _fake_run_with(disks_json, events_stdout="0\n", events_rc=0):
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "Get-PhysicalDisk" in cmd_str:
+            return _make_subprocess_result(disks_json)
+        return _make_subprocess_result(events_stdout, returncode=events_rc)
+    return fake_run
+
+
+def test_healthy_disks_in_real_shape_are_not_flagged():
+    mod = _get_module()
+    for disks in (REAL_SHAPE_ONE_DISK, REAL_SHAPE_TWO_DISKS):
+        with patch("subprocess.run", side_effect=_fake_run_with(disks)):
+            result = mod.check(_make_profile())
+        assert [f.severity for f in result.findings] == [Severity.INFO]
+
+
+def test_disk_command_casts_enums_to_strings():
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(" ".join(cmd))
+        return _fake_run_with(REAL_SHAPE_ONE_DISK)(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        mod.check(_make_profile())
+    q = next(c for c in seen if "Get-PhysicalDisk" in c)
+    assert "[string]$_.HealthStatus" in q and "[string]$_.MediaType" in q
+
+
+def test_event_count_is_a_bare_number_not_a_count_table():
+    """`$e.Count` prints a bare number; a `Measure-Object | Select Count` table would not parse."""
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_with(REAL_SHAPE_ONE_DISK, "3\n")):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "disk_errors")
+    assert f.data["error_count"] == 3
+
+
+def test_unreadable_event_log_is_couldnt_check_not_zero_errors():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_with(REAL_SHAPE_ONE_DISK, "", events_rc=1)):
+        result = mod.check(_make_profile())
+    assert any(f.code == "integrity.win_disk_health.couldnt_check" for f in result.findings)
+    assert not any(f.data.get("check") == "disk_errors" for f in result.findings)
+
+
+def test_unknown_health_is_not_called_healthy_or_unhealthy():
+    mod = _get_module()
+    disk = '{"MediaType":"SSD","HealthStatus":"Unknown","OperationalStatus":"OK","Size":512110190592}'
+    with patch("subprocess.run", side_effect=_fake_run_with(disk)):
+        result = mod.check(_make_profile())
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+    assert not any(f.data.get("check") == "disks_healthy" for f in result.findings)

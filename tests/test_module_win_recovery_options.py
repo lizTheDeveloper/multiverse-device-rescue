@@ -1,4 +1,6 @@
+import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -11,10 +13,10 @@ from rescue.registry import discover_modules
 def _make_profile():
     return SystemProfile(
         platform=Platform.WIN32,
-        os_name="Windows",
-        os_version="11",
-        architecture="x86_64",
-        cpu_model="Intel Core i7",
+        os_name="Windows 11",
+        os_version="10.0.22621",
+        architecture="AMD64",
+        cpu_model="Intel(R) Core(TM) i7-9700K",
         cpu_cores=8,
         ram_bytes=16 * 1024**3,
     )
@@ -26,190 +28,82 @@ def _get_module():
     return next(m for m in modules if m.name == "win_recovery_options")
 
 
-def _make_subprocess_result(stdout="", stderr="", returncode=0):
-    result = MagicMock()
-    result.stdout = stdout
-    result.stderr = stderr
-    result.returncode = returncode
-    return result
+def _res(stdout="", returncode=0):
+    r = MagicMock()
+    r.stdout = stdout
+    r.stderr = ""
+    r.returncode = returncode
+    return r
 
 
-def _reagentc_enabled():
-    """reagentc /info output with WinRE enabled."""
-    return """REAGENT.XML Information
+# Real `reagentc /info` output (English Windows 10/11)
+REAGENTC_ENABLED = r"""Windows Recovery Environment (Windows RE) and system reset configuration
+Information:
 
-Windows Recovery Environment (Windows RE) version 10.0
-Reagent.xml state: Enabled
-Windows RE enabled: Yes
-Boot Configuration Data (BCD) identifier: {abcdef12-1234-1234-1234-123456789012}
-Recovery partition: \\Device\\HarddiskVolume2
+    Windows RE status:         Enabled
+    Windows RE location:       \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE
+    Boot Configuration Data (BCD) identifier: 11111111-2222-3333-4444-555555555555
+    Recovery image location:   
+    Recovery image index:      0
+    Custom image location:     
+    Custom image index:        0
 
-GUID: {abcdef12-1234-1234-1234-123456789012}
-Offset: 350 MB
+REAGENTC.EXE: Operation Successful.
 """
+REAGENTC_DISABLED = REAGENTC_ENABLED.replace("Enabled", "Disabled")
+REAGENTC_OTHER_LANGUAGE = "Status der Windows-Wiederherstellungsumgebung: Aktiviert\n"
 
-
-def _reagentc_disabled():
-    """reagentc /info output with WinRE disabled."""
-    return """REAGENT.XML Information
-
-Windows Recovery Environment (Windows RE) version 10.0
-Reagent.xml state: Disabled
-Windows RE enabled: No
+_HEAD = (
+    "vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool\n"
+    "(C) Copyright 2001-2013 Microsoft Corp.\n\n"
+)
+STORAGE_C = _HEAD + r"""Shadow Copy Storage association
+   For volume: (C:)\\?\Volume{cccccccc-0000-0000-0000-000000000001}\
+   Shadow Copy Storage volume: (C:)\\?\Volume{cccccccc-0000-0000-0000-000000000001}\
+   Used Shadow Copy Storage space: 1.234 GB (0%)
+   Allocated Shadow Copy Storage space: 1.500 GB (0%)
+   Maximum Shadow Copy Storage space: 24.99 GB (5%)
 """
+NO_STORAGE = _HEAD + "No items found that satisfy the query.\n"
+VSS_DENIED = "Error: You do not have the right permissions to run this tool.\n"
 
 
-def _vssadmin_shadows_available():
-    """vssadmin list shadows output with shadows available."""
-    return """vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-(C) Copyright 2001-2013 Microsoft Corporation
-
-Successfully queried shadow copies on \\\\?\\Volume{12345678-1234-1234-1234-123456789012}
-
-Shadow Copy Volume: \\\\?\\Volume{abcdef12-1234-1234-1234-123456789012}
-Shadow Copy ID: {abcdef12-1234-1234-1234-123456789013}
-"""
+def _points_json(*days_ago):
+    """What the module's own PowerShell prints: ISO local times, newest first."""
+    now = datetime.now()
+    pts = [
+        {"Description": f"Point {d}", "CreationTime": (now - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%S")}
+        for d in days_ago
+    ]
+    return json.dumps(pts)
 
 
-def _vssadmin_no_shadows():
-    """vssadmin list shadows output with no shadows (System Restore disabled)."""
-    return """vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-(C) Copyright 2001-2013 Microsoft Corporation
-"""
+def _fake_run(reagentc=REAGENTC_ENABLED, reagentc_rc=0, storage=STORAGE_C, storage_rc=0,
+              points=None, points_rc=0):
+    if points is None:
+        points = _points_json(2, 9, 40)
+
+    def fake(cmd, **kwargs):
+        if cmd[0] == "reagentc":
+            return _res(reagentc, reagentc_rc)
+        if cmd[0] == "vssadmin":
+            return _res(storage, storage_rc)
+        if cmd[0] == "powershell" and "Get-ComputerRestorePoint" in cmd[-1]:
+            return _res(points, points_rc)
+        raise AssertionError(f"unexpected command {cmd}")
+    return fake
 
 
-def _powershell_restore_points_multiple():
-    """PowerShell Get-ComputerRestorePoint output with multiple points."""
-    return """[
-  {
-    "Description": "Windows Update",
-    "CreationTime": "2026-07-05T15:30:00"
-  },
-  {
-    "Description": "Automatic Checkpoint",
-    "CreationTime": "2026-07-01T10:15:00"
-  },
-  {
-    "Description": "Before software installation",
-    "CreationTime": "2026-06-15T09:00:00"
-  }
-]"""
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
 
 
-def _powershell_restore_points_single():
-    """PowerShell Get-ComputerRestorePoint output with single point."""
-    return """{
-  "Description": "Automatic Checkpoint",
-  "CreationTime": "2026-07-05T14:30:00"
-}"""
+def _checks(result):
+    return [f.data.get("check") for f in result.findings]
 
 
-def _powershell_restore_points_empty():
-    """PowerShell Get-ComputerRestorePoint output with no points."""
-    return ""
-
-
-def _powershell_restore_point_old():
-    """PowerShell output with old restore point (>30 days)."""
-    return """[
-  {
-    "Description": "Old Checkpoint",
-    "CreationTime": "2026-05-01T10:00:00"
-  }
-]"""
-
-
-def _fake_run_winre_enabled_with_restore_points():
-    """All systems healthy: WinRE enabled, System Restore enabled, restore points available."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(_reagentc_enabled())
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_shadows_available())
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_points_multiple())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_winre_disabled():
-    """WinRE disabled - CRITICAL."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(_reagentc_disabled())
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_shadows_available())
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_points_multiple())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_system_restore_disabled():
-    """System Restore disabled - WARNING."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(_reagentc_enabled())
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_no_shadows(), returncode=1)
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_points_empty())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_no_restore_points():
-    """System Restore enabled but no restore points - WARNING."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(_reagentc_enabled())
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_shadows_available())
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_points_empty())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_old_restore_point():
-    """Restore point older than 30 days - WARNING."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(_reagentc_enabled())
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_shadows_available())
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_point_old())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_reagentc_error():
-    """reagentc command fails."""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-            if "reagentc" in cmd_str:
-                return _make_subprocess_result(stderr="Error", returncode=1)
-            elif "vssadmin" in cmd_str:
-                return _make_subprocess_result(_vssadmin_shadows_available())
-            elif "powershell" in cmd_str and "Get-ComputerRestorePoint" in cmd_str:
-                return _make_subprocess_result(_powershell_restore_points_multiple())
-        return _make_subprocess_result()
-    return fake_run
-
-
-def test_win_recovery_options_discovered():
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_recovery_options"
     assert mod.category == "integrity"
@@ -217,151 +111,104 @@ def test_win_recovery_options_discovered():
     assert Platform.WIN32 in mod.platforms
 
 
-def test_win_recovery_options_all_healthy():
-    """All recovery options healthy: WinRE enabled, System Restore enabled, restore points available."""
+def test_real_reagentc_enabled_is_not_called_disabled():
+    result = _check()
+    checks = _checks(result)
+    assert "winre_enabled" in checks and "winre_disabled" not in checks
+    assert not [f for f in result.findings if f.severity != Severity.INFO]
+    f = next(f for f in result.findings if f.data["check"] == "winre_enabled")
+    assert "WindowsRE" in f.description
+
+
+def test_real_reagentc_disabled_is_a_warning_not_critical():
+    result = _check(reagentc=REAGENTC_DISABLED)
+    f = next(f for f in result.findings if f.data["check"] == "winre_disabled")
+    assert f.severity == Severity.WARNING
+
+
+def test_other_language_reagentc_is_couldnt_check_not_disabled():
+    result = _check(reagentc=REAGENTC_OTHER_LANGUAGE)
+    assert "winre_disabled" not in _checks(result)
+    assert "winre_check_failed" in _checks(result)
+
+
+def test_reagentc_failure_is_info_couldnt_check():
+    result = _check(reagentc="", reagentc_rc=1)
+    f = next(f for f in result.findings if f.data["check"] == "winre_check_failed")
+    assert f.severity == Severity.INFO
+    assert f.code == "integrity.win_recovery_options.couldnt_check"
+
+
+def test_system_restore_on_comes_from_reserved_space_not_just_a_successful_command():
+    result = _check(storage=NO_STORAGE)
+    f = next(f for f in result.findings if f.data["check"] == "system_restore_disabled")
+    assert f.severity == Severity.INFO  # some new Windows PCs ship with it off
+    # no restore-point lookups when System Restore is off
+    assert "restore_points_available" not in _checks(result)
+
+
+def test_vssadmin_denied_is_not_system_restore_enabled_or_disabled():
+    result = _check(storage=VSS_DENIED, storage_rc=2)
+    checks = _checks(result)
+    assert "system_restore_enabled" not in checks and "system_restore_disabled" not in checks
+    assert "system_restore_check_failed" in checks
+
+
+def test_latest_restore_point_is_the_newest_one():
+    # newest is 2 days old; the 40-day-old point is the oldest and must not be called "latest"
+    result = _check(points=_points_json(40, 2, 9))
+    assert "old_restore_point" not in _checks(result)
+    f = next(f for f in result.findings if f.data["check"] == "restore_points_available")
+    assert f.data["count"] == 3
+    assert "(2 days old)" in f.description
+
+
+def test_old_restore_point_is_informational():
+    result = _check(points=_points_json(45))
+    f = next(f for f in result.findings if f.data["check"] == "old_restore_point")
+    assert f.severity == Severity.INFO
+    assert f.data["age_days"] in (44, 45)
+
+
+def test_no_restore_points_is_informational():
+    result = _check(points="[]")
+    f = next(f for f in result.findings if f.data["check"] == "no_restore_points")
+    assert f.severity == Severity.INFO
+
+
+def test_restore_point_times_are_converted_in_powershell():
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1])
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        _get_module().check(_make_profile())
+    ps = next(c for c in seen if "Get-ComputerRestorePoint" in c)
+    assert "ManagementDateTimeConverter" in ps  # CreationTime is a DMTF string
+
+
+def test_nothing_readable_is_unsupported():
+    result = _check(reagentc="", reagentc_rc=1, storage="", storage_rc=1)
+    assert result.supported is False
+
+
+def test_fix_actions_are_informational():
     mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_enabled_with_restore_points()):
-        result = mod.check(_make_profile())
-    # Should have INFO findings (healthy status)
-    assert any(f.severity == Severity.INFO for f in result.findings)
-    # Should mention WinRE enabled
-    finding_strs = [f.description for f in result.findings]
-    assert any("WinRE" in s or "Recovery Environment" in s for s in finding_strs)
+    for kw in ({}, {"reagentc": REAGENTC_DISABLED}, {"storage": NO_STORAGE}, {"points": "[]"},
+               {"points": _points_json(45)}):
+        with patch("subprocess.run", side_effect=_fake_run(**kw)):
+            check_result = mod.check(_make_profile())
+        fix_result = mod.fix(check_result, Mode.AUTO)
+        assert len(fix_result.actions) > 0
+        for action in fix_result.actions:
+            assert action.risk_level == RiskLevel.SAFE
+            assert action.success is True
 
 
-def test_win_recovery_options_winre_disabled():
-    """WinRE disabled - CRITICAL."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_disabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have CRITICAL finding for disabled WinRE
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-    assert len(critical_findings) > 0
-    assert "disabled" in critical_findings[0].title.lower()
-
-
-def test_win_recovery_options_system_restore_disabled():
-    """System Restore disabled - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_system_restore_disabled()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for disabled System Restore
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("System Restore" in f.title for f in warning_findings)
-
-
-def test_win_recovery_options_no_restore_points():
-    """No restore points available - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_restore_points()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for no restore points
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("restore point" in f.title.lower() for f in warning_findings)
-
-
-def test_win_recovery_options_old_restore_point():
-    """Restore point older than 30 days - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_old_restore_point()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING for old restore point
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("old" in f.title.lower() or "days" in f.title.lower() for f in warning_findings)
-
-
-def test_win_recovery_options_reagentc_error():
-    """reagentc command fails - WARNING."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_reagentc_error()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have WARNING about failed check
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("Could not check" in f.title for f in warning_findings)
-
-
-def test_win_recovery_options_fix_winre_disabled():
-    """Fix action for CRITICAL disabled WinRE."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_disabled()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    # All actions should be SAFE risk level and successful
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_recovery_options_fix_system_restore_disabled():
-    """Fix action for WARNING disabled System Restore."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_system_restore_disabled()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_recovery_options_fix_no_restore_points():
-    """Fix action for no restore points."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_restore_points()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_recovery_options_fix_all_healthy():
-    """Fix action for all healthy recovery options."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_enabled_with_restore_points()):
-        check_result = mod.check(_make_profile())
-    fix_result = mod.fix(check_result, Mode.AUTO)
-    assert len(fix_result.actions) > 0
-    for action in fix_result.actions:
-        assert action.risk_level == RiskLevel.SAFE
-        assert action.success is True
-
-
-def test_win_recovery_options_recovery_summary():
-    """Recovery configuration summary is generated."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_enabled_with_restore_points()):
-        result = mod.check(_make_profile())
-    # Should have a summary finding
-    summary_findings = [f for f in result.findings if f.data.get("check") == "recovery_summary"]
-    assert len(summary_findings) > 0
-    summary = summary_findings[0].description
-    # Summary should mention recovery status
-    assert "recovery" in summary.lower() or "WinRE" in summary or "Restore" in summary
-
-
-def test_win_recovery_options_multiple_checks():
-    """Running check multiple times produces consistent results."""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_winre_enabled_with_restore_points()):
-        result1 = mod.check(_make_profile())
-    with patch("subprocess.run", side_effect=_fake_run_winre_enabled_with_restore_points()):
-        result2 = mod.check(_make_profile())
-    # Results should be the same
-    assert len(result1.findings) == len(result2.findings)
-    if result1.findings and result2.findings:
-        # Check severity consistency
-        severities1 = sorted([f.severity for f in result1.findings])
-        severities2 = sorted([f.severity for f in result2.findings])
-        assert severities1 == severities2
+def test_recovery_summary_is_generated():
+    result = _check()
+    summary = next(f for f in result.findings if f.data.get("check") == "recovery_summary")
+    assert "WinRE: Enabled" in summary.description
+    assert "System Restore: Enabled" in summary.description

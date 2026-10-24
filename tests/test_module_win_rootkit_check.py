@@ -1,4 +1,3 @@
-import json
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -27,85 +26,84 @@ def _get_module():
     return next(m for m in modules if m.name == "win_rootkit_check")
 
 
-def _make_run_result(
-    drivers=None,
-    ads_files=None,
-    secure_boot=None,
-    ps_services=None,
-    sc_services_output=None,
-    bcdedit_output=None,
-    expect_clean=False,
-):
-    """Create a fake subprocess.run that returns appropriate results.
+# `driverquery /si /fo csv` (Microsoft docs): DeviceName, InfName, IsSigned, Manufacturer.
+DRIVERQUERY_CLEAN = '''"DeviceName","InfName","IsSigned","Manufacturer"
+"ACPI Fixed Feature Button","machine.inf","TRUE","(Standard system devices)"
+"Microsoft Print to PDF","prnms009.inf","TRUE","Microsoft"
+"Generic software device","","","Microsoft"
+'''
+DRIVERQUERY_UNSIGNED = DRIVERQUERY_CLEAN + '''"Old Vendor Widget","oem42.inf","FALSE","Old Vendor"
+'''
 
-    Args:
-        expect_clean: If True, mock returns clean/empty results for all commands by default.
-    """
+# `reg query ... /v UEFISecureBootEnabled`
+REG_SB_ON = """
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State
+    UEFISecureBootEnabled    REG_DWORD    0x1
 
-    def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
+"""
+REG_SB_OFF = REG_SB_ON.replace("0x1", "0x0")
 
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+# `bcdedit /enum` on a normal install: recoverysequence / recoveryenabled lines exist.
+BCD_CLEAN = """Windows Boot Manager
+--------------------
+identifier              {bootmgr}
+device                  partition=\\Device\\HarddiskVolume1
+description             Windows Boot Manager
+default                 {current}
+displayorder            {current}
+timeout                 30
 
-        # driverquery command for unsigned drivers
-        if "driverquery" in cmd_str:
-            if drivers:
-                result.stdout = json.dumps(drivers)
-            else:
-                result.stdout = "[]"
-
-        # PowerShell commands
-        elif "powershell" in cmd_str:
-            # Get-Service check
-            if "Get-Service" in cmd_str and "Select-Object -ExpandProperty Name" in cmd_str:
-                if ps_services is not None:
-                    result.stdout = json.dumps(ps_services)
-                else:
-                    result.stdout = "[]"
-            # Get-Item for Alternate Data Streams
-            elif "Get-Item" in cmd_str and "Stream" in cmd_str:
-                if ads_files is not None:
-                    result.stdout = json.dumps(ads_files)
-                else:
-                    result.stdout = "[]"
-            # Secure Boot check
-            elif "Confirm-SecureBootUEFI" in cmd_str:
-                if secure_boot == "enabled":
-                    result.stdout = "True\n"
-                elif secure_boot == "disabled":
-                    result.stdout = "False\n"
-                else:
-                    result.returncode = 1
-                    result.stderr = "Not a UEFI system"
-
-        # sc query for services
-        elif cmd[0] == "sc" and "query" in cmd_str:
-            if sc_services_output is not None:
-                result.stdout = sc_services_output
-            else:
-                # Default to empty if expect_clean, otherwise return a test service
-                if expect_clean:
-                    result.stdout = ""
-                else:
-                    result.stdout = "SERVICE_NAME: TestService\nSTATUS        : 4  RUNNING\n"
-
-        # bcdedit command
-        elif "bcdedit" in cmd_str:
-            if bcdedit_output is not None:
-                result.stdout = bcdedit_output
-            else:
-                # Default clean output
-                result.stdout = "Windows Boot Manager\n  identifier              {bootmgr}\n"
-
-        return result
-
-    return fake_run
+Windows Boot Loader
+-------------------
+identifier              {current}
+device                  partition=C:
+path                    \\WINDOWS\\system32\\winload.efi
+description             Windows 11
+recoverysequence        {11111111-2222-3333-4444-555555555555}
+recoveryenabled         Yes
+nx                      OptIn
+bootmenupolicy          Standard
+"""
+BCD_TESTSIGNING = BCD_CLEAN + "testsigning             Yes\n"
+BCD_NOINTEGRITY = BCD_CLEAN + "nointegritychecks       Yes\n"
 
 
-def test_win_rootkit_check_discovered():
+def _fake_run(drivers=DRIVERQUERY_CLEAN, ads="[]", secure_boot=REG_SB_ON, bcd=BCD_CLEAN,
+              fail=()):
+    def fake(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        name = cmd[0]
+        if name == "driverquery":
+            r.stdout = drivers
+            key = "drivers"
+        elif name == "powershell":
+            r.stdout = ads
+            key = "ads"
+        elif name == "reg":
+            r.stdout = secure_boot
+            key = "secure_boot"
+        elif name == "bcdedit":
+            r.stdout = bcd
+            key = "bcd"
+        else:
+            raise AssertionError(f"unexpected command {cmd}")
+        if key in fail:
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "Access is denied."
+        return r
+    return fake
+
+
+def _check(**kw):
+    with patch("subprocess.run", side_effect=_fake_run(**kw)):
+        return _get_module().check(_make_profile())
+
+
+def test_discovered():
     mod = _get_module()
     assert mod.name == "win_rootkit_check"
     assert mod.category == "security"
@@ -113,161 +111,101 @@ def test_win_rootkit_check_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_win_rootkit_check_all_pass():
-    """Test when all rootkit checks pass (no issues found)."""
-    mod = _get_module()
-    fake_run = _make_run_result(expect_clean=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues  # Should have INFO finding
-    assert any(f.data.get("check") == "all_passed" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
+def test_all_pass_says_what_was_checked_and_not_rootkit_free():
+    result = _check()
+    assert [f.severity for f in result.findings] == [Severity.INFO]
+    f = result.findings[0]
+    assert f.data["check"] == "all_passed"
+    assert "not proof" in f.description
 
 
-def test_win_rootkit_check_unsigned_drivers():
-    """Test detection of unsigned drivers."""
-    mod = _get_module()
-    unsigned = ["driver1.sys", "driver2.sys"]
-    fake_run = _make_run_result(drivers=unsigned)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "unsigned_drivers" for f in result.findings)
-    critical = [f for f in result.findings if f.data.get("check") == "unsigned_drivers"]
-    assert critical[0].severity == Severity.CRITICAL
+def test_normal_bcd_recovery_lines_are_not_flagged():
+    result = _check(bcd=BCD_CLEAN)
+    assert not any(f.data.get("check") == "boot_tampering" for f in result.findings)
 
 
-def test_win_rootkit_check_alternate_data_streams():
-    """Test detection of Alternate Data Streams."""
-    mod = _get_module()
-    ads = ["cmd.exe", "notepad.exe"]
-    fake_run = _make_run_result(ads_files=ads)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "alternate_data_streams" for f in result.findings)
-    ads_finding = [f for f in result.findings if f.data.get("check") == "alternate_data_streams"]
-    assert ads_finding[0].severity == Severity.WARNING
+def test_unsigned_driver_is_warning_with_real_csv():
+    result = _check(drivers=DRIVERQUERY_UNSIGNED)
+    f = next(f for f in result.findings if f.data.get("check") == "unsigned_drivers")
+    assert f.severity == Severity.WARNING
+    assert f.data["drivers"] == ["Old Vendor Widget (oem42.inf)"]
 
 
-def test_win_rootkit_check_secure_boot_disabled():
-    """Test detection of disabled Secure Boot."""
-    mod = _get_module()
-    fake_run = _make_run_result(secure_boot="disabled")
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "secure_boot_disabled" for f in result.findings)
-    critical = [f for f in result.findings if f.data.get("check") == "secure_boot_disabled"]
-    assert critical[0].severity == Severity.CRITICAL
+def test_blank_issigned_is_not_unsigned():
+    result = _check(drivers=DRIVERQUERY_CLEAN)
+    assert not any(f.data.get("check") == "unsigned_drivers" for f in result.findings)
 
 
-def test_win_rootkit_check_secure_boot_enabled():
-    """Test when Secure Boot is enabled."""
-    mod = _get_module()
-    fake_run = _make_run_result(secure_boot="enabled", expect_clean=True)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    # Should only have INFO for all_passed
-    assert any(f.data.get("check") == "all_passed" for f in result.findings)
+def test_alternate_data_streams_found():
+    # PowerShell 5.1 compatible output: ConvertTo-Json -InputObject @(...) -Compress
+    result = _check(ads='["notepad.exe","evil.exe"]')
+    f = next(f for f in result.findings if f.data.get("check") == "alternate_data_streams")
+    assert f.data["files"] == ["notepad.exe", "evil.exe"]
 
 
-def test_win_rootkit_check_hidden_services():
-    """Test detection of hidden services."""
-    mod = _get_module()
-    ps_services = ["Service1", "Service2"]
-    sc_output = "SERVICE_NAME: Service1\nSTATUS: 4 RUNNING\n\nSERVICE_NAME: HiddenService\nSTATUS: 4 RUNNING\n"
-    fake_run = _make_run_result(ps_services=ps_services, sc_services_output=sc_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "hidden_services" for f in result.findings)
-    hidden = [f for f in result.findings if f.data.get("check") == "hidden_services"]
-    assert hidden[0].severity == Severity.WARNING
+def test_ads_command_works_in_windows_powershell_5_1():
+    """-AsArray exists only in PowerShell 7; the shipped powershell.exe is 5.1."""
+    captured = []
+
+    def fake(cmd, **kw):
+        captured.append(" ".join(cmd))
+        return _fake_run()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        _get_module().check(_make_profile())
+    ps = [c for c in captured if c.startswith("powershell")]
+    assert ps and all("-AsArray" not in c for c in ps)
 
 
-def test_win_rootkit_check_boot_tampering():
-    """Test detection of boot configuration tampering."""
-    mod = _get_module()
-    bcdedit_output = (
-        "Windows Boot Manager\n"
-        "identifier              {bootmgr}\n"
-        "debug                   Yes\n"
-        "debugtype               Serial\n"
-        "nointegritychecks       Yes\n"
-    )
-    fake_run = _make_run_result(bcdedit_output=bcdedit_output)
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "boot_tampering" for f in result.findings)
-    boot = [f for f in result.findings if f.data.get("check") == "boot_tampering"]
-    assert boot[0].severity == Severity.WARNING
+def test_secure_boot_off_is_warning_not_critical():
+    result = _check(secure_boot=REG_SB_OFF)
+    f = next(f for f in result.findings if f.data.get("check") == "secure_boot_disabled")
+    assert f.severity == Severity.WARNING
 
 
-def test_win_rootkit_check_multiple_issues():
-    """Test when multiple issues are detected."""
-    mod = _get_module()
-    unsigned = ["bad_driver.sys"]
-    ads = ["suspicious.exe"]
-    ps_services = ["LegitService"]
-    sc_output = "SERVICE_NAME: LegitService\n\nSERVICE_NAME: HiddenEvil\n"
-    fake_run = _make_run_result(
-        drivers=unsigned,
-        ads_files=ads,
-        secure_boot="disabled",
-        ps_services=ps_services,
-        sc_services_output=sc_output,
-    )
-    with patch("subprocess.run", side_effect=fake_run):
-        result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have findings for: unsigned drivers, ADS, secure boot, hidden services
-    checks = [f.data.get("check") for f in result.findings]
-    assert "unsigned_drivers" in checks
-    assert "alternate_data_streams" in checks
-    assert "secure_boot_disabled" in checks
-    assert "hidden_services" in checks
+def test_bios_pc_without_secure_boot_key_is_not_called_off():
+    result = _check(secure_boot="", fail=("secure_boot",))
+    assert not any(f.data.get("check") == "secure_boot_disabled" for f in result.findings)
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "Secure Boot" in cc.description
 
 
-def test_win_rootkit_check_fix_unsigned_drivers():
-    """Test fix recommendation for unsigned drivers."""
-    mod = _get_module()
-    unsigned = ["bad.sys"]
-    fake_run = _make_run_result(drivers=unsigned)
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    # Check that we got action(s) for the findings
-    assert len(fix.actions) > 0
-    assert any("unsigned" in a.title.lower() for a in fix.actions)
+def test_testsigning_and_nointegrity_flagged():
+    for bcd in (BCD_TESTSIGNING, BCD_NOINTEGRITY):
+        result = _check(bcd=bcd)
+        assert any(f.data.get("check") == "boot_tampering" for f in result.findings)
 
 
-def test_win_rootkit_check_fix_secure_boot():
-    """Test fix recommendation for disabled Secure Boot."""
-    mod = _get_module()
-    fake_run = _make_run_result(secure_boot="disabled")
-    with patch("subprocess.run", side_effect=fake_run):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert len(fix.actions) > 0
-    secure_boot_action = [a for a in fix.actions if "secure" in a.title.lower()]
-    assert len(secure_boot_action) > 0
-    # Fix actions should not actually succeed (they're informational)
-    assert not secure_boot_action[0].success
+def test_bcdedit_access_denied_is_couldnt_check_not_clean():
+    result = _check(fail=("bcd",))
+    assert not any(f.data.get("check") == "all_passed" and "startup settings" in f.description
+                   for f in result.findings)
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "startup settings" in cc.description
 
 
-def test_win_rootkit_check_handles_subprocess_error():
-    """Test graceful handling of subprocess errors."""
-    mod = _get_module()
+def test_nothing_ran_is_unsupported():
+    result = _check(fail=("drivers", "ads", "secure_boot", "bcd"))
+    assert result.supported is False
+    assert result.unsupported_reason
 
+
+def test_subprocess_errors_are_unsupported_not_clean():
     def error_run(cmd, **kwargs):
         raise OSError("Command failed")
 
     with patch("subprocess.run", side_effect=error_run):
-        result = mod.check(_make_profile())
-    # Should still complete without crashing
-    assert isinstance(result.findings, list)
+        result = _get_module().check(_make_profile())
+    assert result.supported is False
+
+
+def test_fix_actions():
+    result = _check(drivers=DRIVERQUERY_UNSIGNED, secure_boot=REG_SB_OFF)
+    with patch("subprocess.run", side_effect=_fake_run()):
+        fix = _get_module().fix(result, Mode.MANUAL)
+    titles = " ".join(a.title.lower() for a in fix.actions)
+    assert "unsigned" in titles and "secure boot" in titles
+    assert all(not a.success for a in fix.actions)
 
 
 def test_emitted_codes_are_declared():

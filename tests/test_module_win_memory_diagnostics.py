@@ -132,16 +132,13 @@ def _powershell_ram_utilization_degraded():
 
 def _powershell_memory_errors_found():
     """Memory diagnostic found 3 errors."""
-    return """Count
------
-    3"""
+    # The module prints just the number of event-1102 ("hardware errors") records
+    return "3\n"
 
 
 def _powershell_memory_errors_none():
     """No memory errors found."""
-    return """Count
------
-    0"""
+    return "0\n"
 
 
 def _fake_run_healthy_2x8gb():
@@ -233,9 +230,9 @@ def _fake_run_degraded_ram():
             elif "MemoryDiagnostics-Results" in cmd_str:
                 return _make_subprocess_result(_powershell_memory_errors_none())
             elif "Win32_OperatingSystem" in cmd_str:
-                # 16GB physical, but only 14.4GB visible (90% of total)
+                # 16GB physical, but Windows only sees half: one stick not detected
                 return _make_subprocess_result("""{
-  "TotalVisibleMemorySize": 15099494,
+  "TotalVisibleMemorySize": 8388608,
   "FreePhysicalMemory": 1048576
 }""")
         return _make_subprocess_result()
@@ -273,9 +270,9 @@ def test_win_memory_diagnostics_mismatched_speed():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_mismatched_speed()):
         result = mod.check(_make_profile())
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("don't match" in f.title for f in warning_findings)
+    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
+    assert any("don't match" in f.title for f in info_findings)
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
 def test_win_memory_diagnostics_mismatched_capacity():
@@ -283,9 +280,9 @@ def test_win_memory_diagnostics_mismatched_capacity():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_mismatched_capacity()):
         result = mod.check(_make_profile())
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("don't match" in f.title for f in warning_findings)
+    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
+    assert any("don't match" in f.title for f in info_findings)
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
 def test_win_memory_diagnostics_low_ram():
@@ -293,9 +290,7 @@ def test_win_memory_diagnostics_low_ram():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_low_ram()):
         result = mod.check(_make_profile())
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
-    assert any("Low memory" in f.title for f in warning_findings)
+    assert any("Low memory" in f.title and f.severity == Severity.INFO for f in result.findings)
 
 
 def test_win_memory_diagnostics_memory_errors_critical():
@@ -305,7 +300,7 @@ def test_win_memory_diagnostics_memory_errors_critical():
         result = mod.check(_make_profile())
     critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
     assert len(critical_findings) > 0
-    assert any("memory errors" in f.title for f in critical_findings)
+    assert any("hardware errors" in f.title for f in critical_findings)
 
 
 def test_win_memory_diagnostics_degraded_ram():
@@ -323,8 +318,7 @@ def test_win_memory_diagnostics_powershell_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_powershell_error()):
         result = mod.check(_make_profile())
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) > 0
+    assert result.supported is False
 
 
 def test_win_memory_diagnostics_fix_mismatched():
@@ -349,3 +343,70 @@ def test_win_memory_diagnostics_fix_memory_errors():
     for action in fix_result.actions:
         assert action.risk_level == RiskLevel.SAFE
         assert action.success is True
+
+
+def test_no_error_result_is_not_a_failing_ram_alarm():
+    """Event 1101 ("detected no errors") must not count; the module only counts 1102."""
+    mod = _get_module()
+    seen = []
+
+    def spy(cmd, **kw):
+        seen.append(cmd[-1] if isinstance(cmd, list) else cmd)
+        return _fake_run_healthy_2x8gb()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=spy):
+        result = mod.check(_make_profile())
+    q = next(c for c in seen if "MemoryDiagnostics-Results" in c)
+    assert "1102,1202" in q and "1101,1201" in q
+    assert not [f for f in result.findings if f.severity == Severity.CRITICAL]
+
+
+def test_four_gb_machine_is_not_low_memory():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "Win32_PhysicalMemory" in c:
+            return _make_subprocess_result(
+                '{"BankLabel":"BANK 0","Capacity":4294967296,"Speed":2400,"Manufacturer":"X","MemoryType":26,"FormFactor":12}')
+        if "MemoryDiagnostics-Results" in c:
+            return _make_subprocess_result("0\n")
+        # 4 GB installed shows about 3.9 GB visible
+        return _make_subprocess_result('{"TotalVisibleMemorySize": 4088000, "FreePhysicalMemory": 1000000}')
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "low_ram" for f in result.findings)
+
+
+def test_graphics_reserved_memory_is_not_missing_ram():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "Win32_PhysicalMemory" in c:
+            return _make_subprocess_result(
+                '{"BankLabel":"BANK 0","Capacity":8589934592,"Speed":3200,"Manufacturer":"X","MemoryType":26,"FormFactor":12}')
+        if "MemoryDiagnostics-Results" in c:
+            return _make_subprocess_result("0\n")
+        # 8 GB with ~1 GB set aside for integrated graphics
+        return _make_subprocess_result('{"TotalVisibleMemorySize": 7500000, "FreePhysicalMemory": 3000000}')
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "ram_mismatch" for f in result.findings)
+
+
+def test_unreadable_event_log_is_couldnt_check_not_no_errors():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        c = cmd[-1]
+        if "MemoryDiagnostics-Results" in c:
+            return _make_subprocess_result("", returncode=1)
+        return _fake_run_healthy_2x8gb()(cmd, **kw)
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.code == "integrity.win_memory_diagnostics.couldnt_check")
+    assert f.severity == Severity.INFO

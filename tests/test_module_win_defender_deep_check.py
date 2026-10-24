@@ -2,7 +2,7 @@ import json
 import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -28,7 +28,7 @@ def _get_module():
     return next(m for m in modules if m.name == "win_defender_deep_check")
 
 
-def _fake_run(prefs_dict=None, status_dict=None):
+def _fake_run(prefs_dict=None, status_dict=None, av_products=None):
     """Create a fake subprocess.run that returns appropriate results."""
 
     def fake_run(cmd, **kwargs):
@@ -39,19 +39,24 @@ def _fake_run(prefs_dict=None, status_dict=None):
 
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
+        if "SecurityCenter2" in cmd_str:
+            if av_products is None:
+                result.returncode = 1
+            else:
+                result.stdout = json.dumps(av_products)
         # Get-MpPreference command
-        if "Get-MpPreference" in cmd_str:
+        elif "Get-MpPreference" in cmd_str:
             if prefs_dict:
                 result.stdout = json.dumps(prefs_dict)
             else:
-                result.stdout = "{}"
+                result.returncode = 1
 
         # Get-MpComputerStatus command
         elif "Get-MpComputerStatus" in cmd_str:
             if status_dict:
                 result.stdout = json.dumps(status_dict)
             else:
-                result.stdout = "{}"
+                result.returncode = 1
 
         return result
 
@@ -65,13 +70,20 @@ HEALTHY_PREFS = {
     "DisableTamperProtection": False,
     "PUAProtection": 1,
     "EnableControlledFolderAccess": 1,
-    "ExclusionPath": ["C:\\Windows\\Temp"],
+    "ExclusionPath": ["C:\\Games\\Steam\\steamapps"],
     "ExclusionExtension": [".tmp"],
     "ExclusionProcess": [],
 }
 
+def _iso_utc(days_ago):
+    # The module's status query prints the time as UTC ISO text ("s" format + Z).
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 HEALTHY_STATUS = {
-    "FullScanEndTime": (datetime.now() - timedelta(days=7)).isoformat(),
+    "AMRunningMode": "Normal",
+    "IsTamperProtected": True,
+    "FullScanEndTime": _iso_utc(7),
 }
 
 
@@ -121,8 +133,8 @@ def test_win_defender_deep_check_cloud_protection_off():
 def test_win_defender_deep_check_tamper_protection_disabled():
     """Test detection of disabled tamper protection (WARNING)."""
     mod = _get_module()
-    prefs = dict(HEALTHY_PREFS, DisableTamperProtection=True)
-    with patch("subprocess.run", side_effect=_fake_run(prefs, HEALTHY_STATUS)):
+    status = dict(HEALTHY_STATUS, IsTamperProtected=False)
+    with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, status)):
         result = mod.check(_make_profile())
     assert result.has_issues
     warning = [f for f in result.findings if f.data.get("check") == "tamper_protection_disabled"]
@@ -157,27 +169,25 @@ def test_win_defender_deep_check_pua_protection_disabled():
     assert result.has_issues
     warning = [f for f in result.findings if f.data.get("check") == "pua_protection_disabled"]
     assert len(warning) > 0
-    assert warning[0].severity == Severity.WARNING
+    assert warning[0].severity == Severity.INFO  # off by default on many installs
 
 
 def test_win_defender_deep_check_stale_full_scan():
     """Test detection of stale full scan (WARNING if >30 days)."""
     mod = _get_module()
-    old_scan = (datetime.now() - timedelta(days=45)).isoformat()
-    status = {"FullScanEndTime": old_scan}
+    status = dict(HEALTHY_STATUS, FullScanEndTime=_iso_utc(45))
     with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, status)):
         result = mod.check(_make_profile())
     assert result.has_issues
     warning = [f for f in result.findings if f.data.get("check") == "stale_full_scan"]
     assert len(warning) > 0
-    assert warning[0].severity == Severity.WARNING
+    assert warning[0].severity == Severity.INFO  # Windows only runs quick scans by itself
 
 
 def test_win_defender_deep_check_recent_full_scan():
     """Test that recent full scan doesn't trigger warning."""
     mod = _get_module()
-    recent_scan = (datetime.now() - timedelta(days=10)).isoformat()
-    status = {"FullScanEndTime": recent_scan}
+    status = dict(HEALTHY_STATUS, FullScanEndTime=_iso_utc(10))
     with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, status)):
         result = mod.check(_make_profile())
     # Should only have INFO for all_passed
@@ -197,7 +207,7 @@ def test_win_defender_deep_check_controlled_folder_access_disabled():
         if f.data.get("check") == "controlled_folder_access_disabled"
     ]
     assert len(warning) > 0
-    assert warning[0].severity == Severity.WARNING
+    assert warning[0].severity == Severity.INFO  # off by default in Windows
 
 
 def test_win_defender_deep_check_multiple_issues():
@@ -209,9 +219,8 @@ def test_win_defender_deep_check_multiple_issues():
         MAPSReporting=0,
         PUAProtection=0,
     )
-    old_scan = (datetime.now() - timedelta(days=60)).isoformat()
-    status = {"FullScanEndTime": old_scan}
-    with patch("subprocess.run", side_effect=_fake_run(prefs, status)):
+    status = dict(HEALTHY_STATUS, FullScanEndTime=_iso_utc(60))
+    with patch("subprocess.run", side_effect=_fake_run(prefs, status, av_products=[])):
         result = mod.check(_make_profile())
     assert result.has_issues
     checks = [f.data.get("check") for f in result.findings]
@@ -255,8 +264,7 @@ def test_win_defender_deep_check_handles_missing_data():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run(None, None)):
         result = mod.check(_make_profile())
-    # Should not crash
-    assert isinstance(result.findings, list)
+    assert result.supported is False  # nothing could be read: not a clean result
 
 
 def test_win_defender_deep_check_handles_subprocess_error():
@@ -268,8 +276,7 @@ def test_win_defender_deep_check_handles_subprocess_error():
 
     with patch("subprocess.run", side_effect=error_run):
         result = mod.check(_make_profile())
-    # Should not crash, findings should be empty
-    assert isinstance(result.findings, list)
+    assert result.supported is False
 
 
 def test_emitted_codes_are_declared():
@@ -277,3 +284,61 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_defender_deep_check.") for c in declared)
+
+
+def test_single_risky_exclusion_is_flagged_even_if_few():
+    mod = _get_module()
+    prefs = dict(HEALTHY_PREFS, ExclusionPath=["C:\\"], ExclusionExtension=["exe"])
+    with patch("subprocess.run", side_effect=_fake_run(prefs, HEALTHY_STATUS)):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "excessive_exclusions")
+    assert f.severity == Severity.WARNING
+    assert "C:\\" in f.data["risky_exclusions"]
+
+
+def test_ordinary_exclusions_are_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, HEALTHY_STATUS)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "excessive_exclusions" for f in result.findings)
+
+
+def test_non_admin_exclusion_placeholder_is_couldnt_check_not_zero():
+    # Get-MpPreference as a standard user: exclusions read "N/A: Must be an administrator to view exclusions"
+    mod = _get_module()
+    prefs = dict(HEALTHY_PREFS, ExclusionPath=["N/A: Must be an administrator to view exclusions"],
+                 ExclusionExtension=["N/A: Must be an administrator to view exclusions"],
+                 ExclusionProcess=["N/A: Must be an administrator to view exclusions"])
+    with patch("subprocess.run", side_effect=_fake_run(prefs, HEALTHY_STATUS)):
+        result = mod.check(_make_profile())
+    cc = next(f for f in result.findings if f.data.get("check") == "couldnt_check")
+    assert "exclusions" in cc.description
+
+
+def test_defender_passive_with_other_av_is_not_assessed():
+    mod = _get_module()
+    prefs = dict(HEALTHY_PREFS, DisableRealtimeMonitoring=True)
+    status = dict(HEALTHY_STATUS, AMRunningMode="Passive Mode")
+    with patch("subprocess.run", side_effect=_fake_run(prefs, status)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
+
+
+def test_ps51_date_format_for_full_scan_is_parsed():
+    mod = _get_module()
+    ms = int((datetime.now(timezone.utc) - timedelta(days=90)).timestamp() * 1000)
+    status = dict(HEALTHY_STATUS, FullScanEndTime="/Date(%d)/" % ms)
+    with patch("subprocess.run", side_effect=_fake_run(HEALTHY_PREFS, status)):
+        result = mod.check(_make_profile())
+    assert any(f.data.get("check") == "stale_full_scan" for f in result.findings)
+
+
+def test_whole_user_profile_and_env_folders_are_risky_on_their_own():
+    mod = _get_module()
+    for path in ("C:\\Users\\Bob", "%TEMP%", "C:\\Users\\Bob\\AppData\\Local\\Temp", "%APPDATA%", "D:\\"):
+        prefs = dict(HEALTHY_PREFS, ExclusionPath=[path])
+        with patch("subprocess.run", side_effect=_fake_run(prefs, HEALTHY_STATUS)):
+            result = mod.check(_make_profile())
+        f = next((f for f in result.findings if f.data.get("check") == "excessive_exclusions"), None)
+        assert f is not None and f.severity == Severity.WARNING, path

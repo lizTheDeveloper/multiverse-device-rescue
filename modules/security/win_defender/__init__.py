@@ -36,17 +36,79 @@ class Module(ModuleBase):
         status = _parse_defender_status(self._run_get_status())
 
         if status is None:
+            # Defender couldn't be read: service stopped, removed, blocked, or
+            # another antivirus owns protection. Say so rather than stay silent.
+            others = self._active_third_party_av()
+            if others:
+                return CheckResult(
+                    module_name=self.name,
+                    supported=False,
+                    unsupported_reason=(
+                        "Windows Defender's status couldn't be read; "
+                        + ", ".join(others)
+                        + " is reported as the active antivirus, so Defender was "
+                        "not checked."
+                    ),
+                )
+            findings.append(
+                Finding(
+                    title="Couldn't read the state of Windows Defender",
+                    description=(
+                        "Windows Defender didn't answer when asked for its status, and "
+                        "no other active antivirus was reported either. That can happen "
+                        "when the Defender service is stopped or blocked, which some "
+                        "malware does on purpose, but also on some work-managed or "
+                        "older systems. It was not checked, so it isn't cleared.\n\n"
+                        "What to do: Open Windows Security from the Start menu and look "
+                        "at 'Virus & threat protection'. If it shows a red warning or "
+                        "won't open, treat it as a sign to run a Microsoft Defender "
+                        "Offline scan."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.win_defender.antivirus_enabled",
+                    data={"check": "defender_unreadable"},
+                )
+            )
             return CheckResult(module_name=self.name, findings=findings)
 
-        if status.get("AntivirusEnabled") is False:
+        av_off = status.get("AntivirusEnabled") is False
+        rtp_off = status.get("RealTimeProtectionEnabled") is False
+        running_mode = str(status.get("AMRunningMode") or "")
+        passive = "passive" in running_mode.lower()
+
+        others: list[str] | None = None
+        if (av_off or rtp_off) and not passive:
+            others = self._active_third_party_av()
+
+        if (av_off or rtp_off) and (passive or others):
+            names = ", ".join(others) if others else "another antivirus"
+            findings.append(
+                Finding(
+                    title="Windows Defender is not your active antivirus",
+                    description=(
+                        f"Windows Defender is not doing the scanning because {names} "
+                        "is installed and active. That is normal when you use another "
+                        "antivirus, and Windows switches Defender back on if the other "
+                        "one is removed. This check does not look at how well the other "
+                        "antivirus is working."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.win_defender.antivirus_enabled",
+                    data={"check": "defender_passive", "active_av": others or []},
+                )
+            )
+        elif av_off:
             findings.append(
                 Finding(
                     title="Your computer's built-in antivirus is turned off",
                     description=(
                         "Windows Defender, your computer's built-in antivirus, is currently "
-                        "disabled. This means your computer is not actively checking for "
-                        "malicious software. This is a significant security gap that should "
-                        "be addressed.\n\n"
+                        "disabled, and no other antivirus was reported as active. This "
+                        "means your computer may not be actively checking for malicious "
+                        "software. If you use a different security product, it may "
+                        "simply not have registered with Windows.\n\n"
                         "What to do: Open Windows Security by searching for it in the "
                         "Start menu, go to 'Virus & threat protection,' and ensure 'Real-time "
                         "protection' is turned on."
@@ -57,8 +119,7 @@ class Module(ModuleBase):
                     data={"check": "antivirus_enabled"},
                 )
             )
-
-        if status.get("RealTimeProtectionEnabled") is False:
+        elif rtp_off:
             findings.append(
                 Finding(
                     title="Your computer is not checking files as you use them",
@@ -66,7 +127,8 @@ class Module(ModuleBase):
                         "Real-time protection in Windows Defender is off. This feature "
                         "scans files the moment you open or save them to catch threats "
                         "immediately. Without it, your computer may not detect new malware "
-                        "until you run a full scan manually.\n\n"
+                        "until you run a full scan manually. Windows turns it back on by "
+                        "itself after a while if you paused it.\n\n"
                         "What to do: Open Windows Security, go to 'Virus & threat protection,' "
                         "and turn on 'Real-time protection'."
                     ),
@@ -78,7 +140,12 @@ class Module(ModuleBase):
             )
 
         antivirus_age = status.get("AntivirusSignatureAge")
-        if isinstance(antivirus_age, (int, float)) and antivirus_age > 7:
+        if (
+            isinstance(antivirus_age, (int, float))
+            and antivirus_age > 7
+            and not passive
+            and not others
+        ):
             findings.append(
                 Finding(
                     title=f"Your antivirus definitions are {int(antivirus_age)} days old",
@@ -120,13 +187,15 @@ class Module(ModuleBase):
                     ["powershell", "-NoProfile", "-Command", ps_command],
                     capture_output=True,
                     text=True,
+                    timeout=120,
+                    stdin=subprocess.DEVNULL,
                 )
                 success = result.returncode == 0
                 error = None if success else (
                     result.stderr.strip()
                     or "PowerShell command failed (may require Administrator privileges)"
                 )
-            except OSError as e:
+            except (OSError, subprocess.SubprocessError) as e:
                 success = False
                 error = str(e)
             actions.append(
@@ -153,16 +222,70 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
+            return result.stdout if result.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             return ""
+
+    def _active_third_party_av(self) -> list[str] | None:
+        """Names of non-Microsoft antivirus products whose scanner is on, per Security Center.
+
+        productState bits 12-15 hold the scanner state (1 = on, 2 = snoozed,
+        3 = expired). Returns [] if none, None if Security Center couldn't be
+        read (for example on Windows Server).
+        """
+        try:
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct "
+                    "-ErrorAction Stop | ForEach-Object { [pscustomobject]@{ "
+                    "name = [string]$_.displayName; "
+                    "scanner = (([int]$_.productState -shr 12) -band 0xF) } } | "
+                    "ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        if not result.stdout.strip():
+            return []
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None
+        names = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if (
+                item.get("scanner") == 1
+                and name
+                and "defender" not in name.lower()
+            ):
+                names.append(name)
+        return names
 
 
 def _parse_defender_status(output: str) -> dict | None:
     if not output or not output.strip():
         return None
     try:
-        return json.loads(output)
+        data = json.loads(output)
     except json.JSONDecodeError:
         return None
+    return data if isinstance(data, dict) else None

@@ -126,7 +126,7 @@ def _fake_run(cmdkey_output, wmic_output):
 
         if cmd[0] == "cmdkey":
             result.stdout = cmdkey_output
-        elif cmd[0] == "wmic":
+        elif cmd[0] in ("wmic", "powershell"):
             result.stdout = wmic_output
         else:
             result.stdout = ""
@@ -170,7 +170,7 @@ def test_credential_sprawl_warning():
     sprawl_warnings = [
         f
         for f in result.findings
-        if f.severity == Severity.WARNING
+        if f.severity == Severity.INFO
         and f.code == "security.win_credential_manager_audit.credential_sprawl"
     ]
     assert len(sprawl_warnings) == 1
@@ -190,7 +190,7 @@ def test_domain_credentials_on_non_domain_joined():
     domain_warnings = [
         f
         for f in result.findings
-        if f.severity == Severity.WARNING
+        if f.severity == Severity.INFO
         and f.code == "security.win_credential_manager_audit.domain_credentials_non_domain_joined"
     ]
     assert len(domain_warnings) == 1
@@ -210,7 +210,7 @@ def test_generic_sensitive_credentials_warning():
     generic_warnings = [
         f
         for f in result.findings
-        if f.severity == Severity.WARNING
+        if f.severity == Severity.INFO
         and f.code == "security.win_credential_manager_audit.generic_credentials_sensitive_services"
     ]
     assert len(generic_warnings) == 1
@@ -227,7 +227,7 @@ def test_info_inventory_summary():
 
     info_findings = [f for f in result.findings if f.severity == Severity.INFO]
     assert len(info_findings) == 1
-    assert "saved windows passwords" in info_findings[0].title.lower()
+    assert "credential manager" in info_findings[0].title.lower()
     assert info_findings[0].data["total_credentials"] == 2
     assert "Domain Password" in info_findings[0].data["by_type"]
     assert "Generic" in info_findings[0].data["by_type"]
@@ -310,7 +310,7 @@ User: OLD\\admin
 def test_empty_credentials_output():
     """Test handling of empty credentials list."""
     mod = _get_module()
-    empty_output = "Currently stored credentials:\n"
+    empty_output = "\nCurrently stored credentials:\n\n* NONE *\n"
     with patch(
         "subprocess.run", side_effect=_fake_run(empty_output, WMIC_DOMAIN_JOINED)
     ):
@@ -332,10 +332,8 @@ def test_subprocess_failure_graceful():
     with patch("subprocess.run", side_effect=fake_run_fail):
         result = mod.check(_make_profile())
 
-    # Should handle gracefully with empty credentials
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert len(info_findings) == 1
-    assert info_findings[0].data["total_credentials"] == 0
+    # cmdkey could not run: not "0 credentials"
+    assert result.supported is False
 
 
 def test_emitted_codes_are_declared():
@@ -343,3 +341,65 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_credential_manager_audit.") for c in declared)
+
+
+# Real cmdkey /list entries Windows creates for itself
+WINDOWS_OWN_CREDS = """
+Currently stored credentials:
+
+    Target: LegacyGeneric:target=MicrosoftAccount:user=name@outlook.com
+    Type: Generic
+    User: name@outlook.com
+    Saved for this logon only
+
+    Target: WindowsLive:target=virtualapp/didlogical
+    Type: Generic
+    User: 02abcdef
+    Local machine persistence
+
+    Target: LegacyGeneric:target=OneDrive Cached Credential Business - Business1
+    Type: Generic
+    User: Business1
+    Local machine persistence
+"""
+
+
+def test_windows_own_generic_credentials_are_not_flagged():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run(WINDOWS_OWN_CREDS, WMIC_DOMAIN_JOINED)):
+        result = mod.check(_make_profile())
+    assert not any(
+        f.code == "security.win_credential_manager_audit.generic_credentials_sensitive_services"
+        for f in result.findings
+    )
+
+
+def test_unknown_domain_state_is_not_called_not_joined():
+    mod = _get_module()
+
+    def fake(cmd, **kw):
+        r = MagicMock()
+        r.stderr = ""
+        if cmd[0] == "cmdkey":
+            r.returncode = 0
+            r.stdout = DOMAIN_CREDS_WITH_MANY
+        else:
+            r.returncode = 1  # wmic / PowerShell unavailable
+            r.stdout = ""
+        return r
+
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(
+        f.code == "security.win_credential_manager_audit.domain_credentials_non_domain_joined"
+        for f in result.findings
+    )
+    inv = next(f for f in result.findings if f.code.endswith("inventory_summary"))
+    assert "could not be read" in inv.description
+
+
+def test_unparseable_output_is_not_zero_credentials():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run("Derzeit gespeicherte Anmeldeinformationen:\n", WMIC_DOMAIN_JOINED)):
+        result = mod.check(_make_profile())
+    assert result.supported is False
