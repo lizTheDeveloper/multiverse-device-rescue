@@ -211,6 +211,34 @@ def test_cache_size_walk_is_time_bounded(tmp_path):
     mod = _get_module()
     with patch("pathlib.Path.home", return_value=tmp_path):
         size, complete = mod._get_icloud_cache_size()
-        assert (size, complete) == (50, True)
+        import os
+        expect = sum(os.stat(tmp_path / 'Library' / 'Mobile Documents' / f'f{i}').st_blocks * 512 for i in range(5))
+        assert (size, complete) == (expect, True)
         size, complete = mod._get_icloud_cache_size(budget_seconds=-1)
         assert complete is False
+
+
+def test_failed_finder_defaults_read_is_not_called_disabled():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["defaults", "read", "MobileMeAccounts"]:
+            return _make_subprocess_result(_MOBILEME_MACOS26)
+        return _make_subprocess_result("", stderr="defaults: timed out", returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run), \
+            patch.object(type(mod), "_count_icloud_placeholder_files", return_value=(0, True)), \
+            patch.object(type(mod), "_get_icloud_cache_size", return_value=(0, True)):
+        result = mod.check(_make_profile())
+    assert not any(f.title == "Desktop & Documents sync is disabled" for f in result.findings)
+    assert any(f.data.get("check") == "sync_unknown" for f in result.findings)
+    # a key that really doesn't exist means off
+    def absent(cmd, **kwargs):
+        if cmd[:3] == ["defaults", "read", "MobileMeAccounts"]:
+            return _make_subprocess_result(_MOBILEME_MACOS26)
+        return _make_subprocess_result("", stderr="The domain/default pair of (a, b) does not exist", returncode=1)
+    with patch("subprocess.run", side_effect=absent), \
+            patch.object(type(mod), "_count_icloud_placeholder_files", return_value=(0, True)), \
+            patch.object(type(mod), "_get_icloud_cache_size", return_value=(0, True)):
+        result = mod.check(_make_profile())
+    assert any(f.title == "Desktop & Documents sync is disabled" for f in result.findings)

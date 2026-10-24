@@ -94,6 +94,19 @@ class Module(ModuleBase):
                               "complete": complete},
                     )
                 )
+        elif desktop_on is None and documents_on is None:
+            findings.append(
+                Finding(
+                    title="Couldn't tell whether Desktop & Documents sync is on",
+                    description=(
+                        "Finder's iCloud settings could not be read, so this was not "
+                        "checked. That is not the same as sync being off."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "sync_unknown"},
+                )
+            )
         else:
             findings.append(
                 Finding(
@@ -245,7 +258,7 @@ class Module(ModuleBase):
 
     def _desktop_documents_sync(self) -> tuple[bool, bool]:
         """(Desktop synced, Documents synced) from Finder's FXICloudDrive* settings."""
-        def flag(key: str) -> bool:
+        def flag(key: str) -> bool | None:
             try:
                 result = subprocess.run(
                     ["defaults", "read", "com.apple.finder", key],
@@ -255,8 +268,11 @@ class Module(ModuleBase):
                     timeout=15,
                 )
             except (OSError, subprocess.SubprocessError):
-                return False
-            return result.returncode == 0 and result.stdout.strip() == "1"
+                return None
+            if result.returncode == 0:
+                return result.stdout.strip() == "1"
+            # An absent key really means the setting is off; any other failure is unknown
+            return False if "does not exist" in (result.stderr or "") else None
 
         return flag("FXICloudDriveDesktop"), flag("FXICloudDriveDocuments")
 
@@ -285,7 +301,8 @@ class Module(ModuleBase):
                 entry = Path(root) / name
                 if is_file_nofollow(entry):
                     try:
-                        total += entry.stat().st_size
+                        st = entry.stat()
+                        total += st.st_blocks * 512  # allocated on disk, not online-only size
                     except (OSError, ValueError):
                         pass
             if time.monotonic() > deadline:

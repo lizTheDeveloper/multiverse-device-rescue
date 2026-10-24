@@ -254,4 +254,5 @@ def _bytes_after(output: str, labels) -> int | None:
 
 
 def _fmt_gb(n: int) -> str:
-    return f"{n / 1024**3:.1f} GB" if n < 1024**4 else f"{n / 1024**4:.1f} TB"
+    # decimal units, as Finder and diskutil show them
+    return f"{n / 1000**3:.1f} GB" if n < 1000**4 else f"{n / 1000**4:.1f} TB"

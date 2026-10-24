@@ -418,7 +418,7 @@ def test_apfs_free_space_is_read_from_container_lines():
     with patch("subprocess.run", side_effect=_run_with(APFS)):
         result = mod.check(_make_profile())
     f = result.findings[0]
-    assert "5.1% (46.8 GB free)" in f.description
+    assert "5.1% (50.3 GB free)" in f.description
     assert "unknown" not in f.description.lower()
 
 
