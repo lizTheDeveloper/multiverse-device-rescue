@@ -1,7 +1,5 @@
 import json
-import os
 import subprocess
-from pathlib import Path
 
 from rescue.models import (
     Action,
@@ -31,6 +29,15 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         login_items = self._get_login_items()
+        if login_items is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't ask macOS for your login items (System Events didn't "
+                    "answer, or this app isn't allowed to ask), so they weren't checked."
+                ),
+            )
         known_bloatware = _load_known_bloatware()
 
         findings = []
@@ -64,7 +71,13 @@ class Module(ModuleBase):
                 findings.append(
                     Finding(
                         title=f"Login item: {item}",
-                        description=f"A login item that launches at startup.",
+                        description=(
+                            "An app in your 'Open at Login' list, which launches when you "
+                            "log in. Apps that start background helpers on their own are "
+                            "listed separately in System Settings > General > Login Items "
+                            "& Extensions, under 'Allow in the Background', and are not "
+                            "included here."
+                        ),
                         severity=Severity.INFO,
                         category=self.category,
                         data={"item_name": item},
@@ -126,11 +139,13 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_login_items(self) -> list[str]:
-        """Get login items from System Events via osascript."""
-        login_items = []
+    def _get_login_items(self) -> list[str] | None:
+        """Login items from System Events, or None if they couldn't be read.
 
-        # Get items from System Events (primary source)
+        This is the 'Open at Login' list only. Background items that apps register
+        for themselves are in the background task database (`sfltool dumpbtm`),
+        which needs administrator rights to read, so it is not used here.
+        """
         try:
             result = subprocess.run(
                 [
@@ -140,24 +155,23 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                # Output is comma-space separated on a single line
-                login_items = [item.strip() for item in result.stdout.strip().split(", ")]
-        except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        # Also check for background items plist (secondary source)
-        btm_path = os.path.expanduser(
-            "~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm"
-        )
-        if Path(btm_path).exists():
-            # Binary plist exists - just note it exists
-            # Don't try to deep-parse; it's an NSKeyedArchiver binary plist
-            pass
-
-        return login_items
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        if not result.stdout.strip():
+            return []
+        # Output is comma-space separated on a single line. The same app can be
+        # listed twice (e.g. added twice), so show each name once.
+        items: list[str] = []
+        for item in result.stdout.strip().split(", "):
+            item = item.strip()
+            if item and item not in items:
+                items.append(item)
+        return items
 
 
 def _load_known_bloatware() -> list[dict]:

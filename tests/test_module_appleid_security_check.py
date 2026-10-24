@@ -428,3 +428,25 @@ def test_all_updates_on_says_enabled(tmp_path):
         result = mod.check(_make_profile())
     summary = next(f for f in result.findings if f.data.get("check") == "appleid_summary")
     assert "Automatic updates: Enabled" in summary.description
+
+
+def test_unreadable_values_are_not_shown_as_off_or_zero(tmp_path):
+    # Real Mac: Private Relay / Mail Privacy keys "do not exist" for `defaults`,
+    # and SPiCloudDataType prints nothing.
+    mod = _get_module()
+    mod.mobileme_plist_path = _write_appleid_plist(tmp_path)
+    def fake_run(cmd, **kwargs):
+        r = MagicMock()
+        r.stdout = ""
+        r.stderr = "The domain/default pair of (x, y) does not exist"
+        r.returncode = 1
+        return r
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "appleid_summary")
+    d = summary.description
+    assert "Private Relay: Couldn't check" in d
+    assert "Mail Privacy Protection: Couldn't check" in d
+    assert "Devices on this account: couldn't check" in d
+    assert "Not active" not in d and "Not enabled" not in d and "account: 0" not in d
+    assert "Two-factor authentication: not checked" in d

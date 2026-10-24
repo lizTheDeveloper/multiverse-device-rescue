@@ -50,7 +50,8 @@ class Module(ModuleBase):
 
         # Check Apple ID sign-in status
         appleid_signed_in = self._check_appleid_signin()
-        twofa_enabled = self._check_two_factor_auth()
+        # Two-factor status isn't stored on the Mac in a place we can read, so it isn't guessed.
+        twofa_enabled = None
         keychain_enabled = self._check_icloud_keychain()
         icloud_devices = self._get_icloud_devices()
         self._autoupdate_security_only = False
@@ -159,14 +160,20 @@ class Module(ModuleBase):
         summary_lines.append(
             f"Apple ID signed in: {'Yes' if appleid_signed_in else 'No'}"
         )
-        summary_lines.append(f"Two-factor authentication: {'Enabled' if twofa_enabled else 'Not verified'}")
         def _say(value, on="Enabled", off="Disabled"):
             return "Couldn't check" if value is None else (on if value else off)
 
+        summary_lines.append(
+            "Two-factor authentication: not checked here (see account.apple.com > Sign-In and Security)"
+        )
+
         summary_lines.append(f"iCloud Keychain: {_say(keychain_enabled)}")
-        summary_lines.append(f"Private Relay: {'Active' if private_relay else 'Not active'}")
-        summary_lines.append(f"Mail Privacy Protection: {'Enabled' if mail_privacy else 'Not enabled'}")
-        summary_lines.append(f"Devices on this account: {len(icloud_devices)}")
+        summary_lines.append(f"Private Relay: {_say(private_relay, 'Active', 'Not active')}")
+        summary_lines.append(f"Mail Privacy Protection: {_say(mail_privacy)}")
+        summary_lines.append(
+            "Devices on this account: "
+            + ("couldn't check (see System Settings > [your name])" if icloud_devices is None else str(len(icloud_devices)))
+        )
         if autoupdate_enabled is True and getattr(self, "_autoupdate_security_only", False):
             # Only CriticalUpdateInstall is on: security responses install, but
             # macOS updates don't.
@@ -188,7 +195,7 @@ class Module(ModuleBase):
                     "keychain_enabled": keychain_enabled,
                     "private_relay": private_relay,
                     "mail_privacy": mail_privacy,
-                    "icloud_devices_count": len(icloud_devices),
+                    "icloud_devices_count": None if icloud_devices is None else len(icloud_devices),
                     "autoupdate_enabled": autoupdate_enabled,
                 },
             )
@@ -350,67 +357,66 @@ class Module(ModuleBase):
                         return bool(enabled)
         return None
 
-    def _check_private_relay(self) -> bool:
-        """Check if iCloud Private Relay is active (Safari privacy feature)."""
+    @staticmethod
+    def _read_flag(args: list[str]) -> bool | None:
+        """`defaults read` as True/False; None if the key is missing or unreadable.
+
+        These preferences usually live in an app's sandbox where `defaults` can't see
+        them, so "not found" means "couldn't tell", never "off".
+        """
         try:
             result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    str(Path.home() / "Library/Preferences/com.apple.Safari"),
-                    "ICloudPrivateRelayEnabled",
-                ],
-                capture_output=True,
-                text=True,
+                args, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
             )
-            if result.returncode == 0:
-                output = result.stdout.strip()
-                return output == "1" or output.lower() == "true"
-            return False
         except Exception:
+            return None
+        if result.returncode != 0:
+            return None
+        out = result.stdout.strip().lower()
+        if out in ("1", "true"):
+            return True
+        if out in ("0", "false"):
             return False
+        return None
 
-    def _check_mail_privacy_protection(self) -> bool:
-        """Check if Mail Privacy Protection is enabled."""
-        try:
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    "com.apple.mail-shared",
-                    "MailPrivacyProtectionEnabled",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                output = result.stdout.strip()
-                return output == "1" or output.lower() == "true"
-            return False
-        except Exception:
-            return False
+    def _check_private_relay(self) -> bool | None:
+        """Is iCloud Private Relay active? None if it couldn't be read."""
+        return self._read_flag([
+            "defaults", "read",
+            str(Path.home() / "Library/Preferences/com.apple.Safari"),
+            "ICloudPrivateRelayEnabled",
+        ])
 
-    def _get_icloud_devices(self) -> list[str]:
-        """Get list of devices signed into the Apple ID via system_profiler."""
+    def _check_mail_privacy_protection(self) -> bool | None:
+        """Is Mail Privacy Protection on? None if it couldn't be read."""
+        return self._read_flag([
+            "defaults", "read", "com.apple.mail-shared", "MailPrivacyProtectionEnabled",
+        ])
+
+    def _get_icloud_devices(self) -> list[str] | None:
+        """Devices signed into the Apple ID via system_profiler; None if it listed none/failed.
+
+        Every Mac has at least itself on the account, so an empty list is not "0 devices".
+        """
         try:
             result = subprocess.run(
                 ["system_profiler", "SPiCloudDataType"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode == 0:
-                # Parse device names from output
-                devices = []
-                for line in result.stdout.split("\n"):
-                    line = line.strip()
-                    if "Device Name:" in line:
-                        device = line.split("Device Name:")[-1].strip()
-                        if device:
-                            devices.append(device)
-                return devices
-            return []
         except Exception:
-            return []
+            return None
+        if result.returncode != 0:
+            return None
+        devices = []
+        for line in result.stdout.split("\n"):
+            if "Device Name:" in line:
+                device = line.split("Device Name:")[-1].strip()
+                if device:
+                    devices.append(device)
+        return devices or None
 
     def _check_autoupdate_enabled(self) -> bool | None:
         """Does the Mac install updates automatically? None if it couldn't tell.

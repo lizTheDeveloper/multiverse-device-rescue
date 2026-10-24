@@ -24,6 +24,8 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["integrity.disk_smart_check.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
@@ -36,15 +38,41 @@ class Module(ModuleBase):
         # Get APFS health if applicable
         apfs_info = self._get_apfs_health()
 
+        model = smart_info.get("drive_model")
+        model_txt = f"{model}" if model else "your main drive"
+        status = smart_info.get("smart_status")
+        # "Not Supported" / "Not Available" means the drive doesn't report health,
+        # which is different from a drive that reports a problem.
+        if status and status.lower().replace("-", " ") in (
+            "not supported", "not available", "unknown", "n/a", "unsupported",
+        ):
+            smart_info = {k: v for k, v in smart_info.items() if k != "smart_status"}
+            status = None
+
+        couldnt = []
+        if not status:
+            couldnt.append("the drive's own health report (SMART) wasn't available")
+        if space_info.get("free_percent") is None:
+            couldnt.append("free storage space couldn't be read")
+        if len(couldnt) == 2 and not smart_info:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read the drive's health or free space from this Mac, "
+                    "so nothing was checked."
+                ),
+            )
+
         # Check SMART status
         if smart_info.get("smart_status") == "Failing":
             findings.append(
                 Finding(
                     title=(
-                        f"Your main drive is failing ({smart_info.get('drive_model', 'Unknown')})"
+                        f"Your main drive is failing ({model})" if model else "Your main drive is failing"
                     ),
                     description=(
-                        f"Your drive, {smart_info.get('drive_model', 'Unknown')}, is reporting "
+                        f"Your drive ({model_txt}) is reporting "
                         "that it is failing. This means the physical hardware is breaking "
                         "down and may stop working soon.\n\n"
                         "What to do: Back up your important files immediately to an external "
@@ -68,7 +96,7 @@ class Module(ModuleBase):
                         f"Your drive health is uncertain ({smart_info.get('smart_status')})"
                     ),
                     description=(
-                        f"Your drive, {smart_info.get('drive_model', 'Unknown')}, reports "
+                        f"Your drive ({model_txt}) reports "
                         f"a status of '{smart_info.get('smart_status')}'. This is not "
                         "a confirmed failure, but it is not fully verified either.\n\n"
                         "What to do: Keep backing up your data regularly. If you notice "
@@ -91,8 +119,9 @@ class Module(ModuleBase):
                 Finding(
                     title="Your drive health check: Good",
                     description=(
-                        f"Drive {smart_info.get('drive_model', 'Unknown')} ({smart_info.get('disk_type', 'Unknown')}) "
-                        "reports SMART status 'Verified'. Drive appears to be in good health."
+                        f"Drive {model_txt}"
+                        + (f" ({smart_info['disk_type']})" if smart_info.get("disk_type") else "")
+                        + " reports SMART status 'Verified'. The drive's own health report shows no problem."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -117,7 +146,7 @@ class Module(ModuleBase):
                         Finding(
                             title=f"Your SSD is wearing out ({wear_percent}% used)",
                             description=(
-                                f"Your solid-state drive, {smart_info.get('drive_model', 'Unknown')}, "
+                                f"Your solid-state drive ({model_txt}) "
                                 f"is at {wear_percent}% wear. SSDs have a limited lifespan, "
                                 "and this level of wear means it may fail in the future.\n\n"
                                 "What to do: Continue backing up your data regularly. "
@@ -137,7 +166,7 @@ class Module(ModuleBase):
                         Finding(
                             title=f"Your SSD wear level: {wear_percent}%",
                             description=(
-                                f"SSD {smart_info.get('drive_model', 'Unknown')} "
+                                f"SSD {model_txt} "
                                 f"reports wear level of {wear_percent}%. "
                                 "Monitor wear level and plan for eventual replacement."
                             ),
@@ -197,6 +226,22 @@ class Module(ModuleBase):
                         "check": "apfs_issues",
                         "container_issues": apfs_info.get("container_issues"),
                     },
+                )
+            )
+
+        if couldnt:
+            findings.append(
+                Finding(
+                    title="Part of the drive check couldn't run",
+                    description=(
+                        "These things weren't checked: " + "; ".join(couldnt) + ". "
+                        "That doesn't mean there is a problem, only that this check "
+                        "can't say."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.disk_smart_check.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": couldnt},
                 )
             )
 
@@ -337,6 +382,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 parsed = _parse_diskutil_info(result.stdout)
@@ -351,6 +398,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 parsed = _parse_storage_profiler_info(result.stdout)
@@ -375,6 +424,8 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                     errors="replace",
+                    timeout=30,
+                    stdin=subprocess.DEVNULL,
                 )
                 if result.returncode == 0:
                     parsed = _parse_nvme_profiler_info(result.stdout)
@@ -385,23 +436,29 @@ class Module(ModuleBase):
         return info
 
     def _get_disk_space(self) -> dict:
-        """Get disk space information."""
-        info = {}
+        """Get free space for the volume holding the person's files.
 
-        try:
-            result = subprocess.run(
-                ["df", "-B1", "/"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-            )
+        On macOS 10.15+ "/" is the small read-only system volume; the user's data
+        (and the container's free space) is reported via /System/Volumes/Data.
+        BSD df has no -B1, so ask for 1024-byte blocks.
+        """
+        for path in ("/System/Volumes/Data", "/"):
+            try:
+                result = subprocess.run(
+                    ["df", "-k", path],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=15,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
             if result.returncode == 0:
                 parsed = _parse_df_output(result.stdout)
-                info.update(parsed)
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        return info
+                if parsed:
+                    return parsed
+        return {}
 
     def _get_apfs_health(self) -> dict:
         """Get APFS container health information."""
@@ -413,6 +470,8 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 errors="replace",
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 parsed = _parse_apfs_list(result.stdout)
@@ -520,7 +579,7 @@ def _parse_nvme_profiler_info(output: str) -> dict:
 
 
 def _parse_df_output(output: str) -> dict:
-    """Parse df -B1 output to get disk space."""
+    """Parse `df -k` output (1024-byte blocks) to get disk space."""
     info = {}
 
     lines = output.strip().split("\n")
@@ -528,12 +587,12 @@ def _parse_df_output(output: str) -> dict:
         parts = lines[1].split()
         if len(parts) >= 4:
             try:
-                total_bytes = int(parts[1])
-                used_bytes = int(parts[2])
-                free_bytes = int(parts[3])
+                total_bytes = int(parts[1]) * 1024
+                used_bytes = int(parts[2]) * 1024
+                free_bytes = int(parts[3]) * 1024
 
-                total_gb = total_bytes / (1024**3)
-                free_gb = free_bytes / (1024**3)
+                total_gb = total_bytes / 1e9  # macOS reports decimal GB
+                free_gb = free_bytes / 1e9
                 free_percent = (free_bytes / total_bytes) * 100 if total_bytes > 0 else 0
 
                 info["total_gb"] = total_gb

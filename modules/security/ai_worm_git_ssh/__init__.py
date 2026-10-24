@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -67,7 +68,8 @@ _COMMON_PROJECT_DIRS = [
     "~/workspace",
 ]
 
-_MAX_SCAN_DIRS = 100
+_MAX_SCAN_DIRS = 600
+_MAX_CHILDREN_PER_BASE = 500
 _SSH_KEY_RECENT_WINDOW_SECONDS = 7 * 24 * 3600
 
 
@@ -214,6 +216,39 @@ class Module(ModuleBase):
             return True
         return False
 
+    _SUSPICIOUS_HOOK = re.compile(
+        r"(curl|wget)[^\n|]*\|\s*(ba|z)?sh\b"
+        r"|base64\s+(-d|--decode)[^\n]*\|\s*(ba|z)?sh\b"
+        r"|/dev/tcp/"
+        r"|\bnc\s+[^\n]*-e\b",
+        re.IGNORECASE,
+    )
+
+    def _inspect_hooks_dir(self, dir_str: str) -> dict:
+        """Look at the scripts in a hooks folder: names, and any that fetch-and-run code.
+
+        Returns {"readable": bool, "files": [...], "suspicious": [...]}.
+        """
+        out = {"readable": False, "files": [], "suspicious": []}
+        try:
+            d = Path(dir_str).expanduser()
+            if not d.is_dir():
+                return out
+            out["readable"] = True
+            for f in sorted(d.iterdir())[:50]:
+                if not f.is_file():
+                    continue
+                out["files"].append(f.name)
+                try:
+                    text = f.read_text(encoding="utf-8", errors="ignore")[:65536]
+                except OSError:
+                    continue
+                if self._SUSPICIOUS_HOOK.search(text):
+                    out["suspicious"].append(f.name)
+        except OSError:
+            pass
+        return out
+
     def _path_matches_ioc(self, path_str: str) -> bool:
         iocs = self._get_iocs()
         if iocs is None:
@@ -223,12 +258,35 @@ class Module(ModuleBase):
                 return True
         return False
 
+    @staticmethod
+    def _hooks_inspection_text(info: dict | None) -> str:
+        if not info or not info["readable"]:
+            return "We could not open that folder, so its scripts were not read."
+        if info["suspicious"]:
+            return (
+                "These scripts contain commands that download and run code from the "
+                f"internet: {', '.join(info['suspicious'])}. That is a serious security "
+                "risk unless you put them there."
+            )
+        names = ", ".join(info["files"]) or "no scripts"
+        return (
+            f"We looked inside it: {names}. None of them download and run code from "
+            "the internet. We did not check what else each script does, so if you "
+            "do not recognise them, treat that as a reason to look closer."
+        )
+
     def _check_git_global_config(self) -> list[Finding]:
         findings = []
 
         hooks_path = self._run_git_config("core.hooksPath")
+        hooks_inspection = None
         if hooks_path:
-            if self._looks_legitimate_hooks_path(hooks_path):
+            hooks_inspection = self._inspect_hooks_dir(hooks_path)
+            if hooks_inspection["suspicious"]:
+                confidence = "high"
+                severity = Severity.CRITICAL
+                title = "Git core.hooksPath runs scripts that download and run code"
+            elif self._looks_legitimate_hooks_path(hooks_path):
                 confidence = "low"
                 severity = Severity.INFO
                 title = "Git core.hooksPath set (likely legitimate)"
@@ -242,10 +300,11 @@ class Module(ModuleBase):
                     description=(
                         f"Your global git settings are set to look for scripts in {hooks_path}. "
                         "Normally, git looks for scripts in each project's own folder. "
-                        "Pointing it to a different location can allow hidden code to "
-                        "run every time you use git.\n\n"
-                        "If you did not set this up intentionally, it is a serious security "
-                        "risk.\n\n"
+                        "Pointing it to a different location is how some tools (secret "
+                        "scanners, git-lfs) work, but it can also be used to run hidden "
+                        "code every time you use git.\n\n"
+                        + self._hooks_inspection_text(hooks_inspection)
+                        + "\n\n"
                         "What to do: Open a terminal and run: git config --global --unset "
                         "core.hooksPath"
                     ),
@@ -383,7 +442,7 @@ class Module(ModuleBase):
                 continue
             dirs.append(base_path)
             try:
-                for child in sorted(base_path.iterdir())[:20]:
+                for child in sorted(base_path.iterdir())[:_MAX_CHILDREN_PER_BASE]:
                     if len(dirs) >= _MAX_SCAN_DIRS:
                         break
                     if child.is_dir() and not child.name.startswith("."):

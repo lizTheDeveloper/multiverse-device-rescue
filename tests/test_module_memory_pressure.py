@@ -290,3 +290,65 @@ def test_memory_pressure_report():
         check = mod.check(_make_profile())
         report = mod.report(check)
     assert "memory_pressure" in report
+
+
+# --- Real figures from a 64 GB Apple Silicon Mac: 7.8 GB of old swap, macOS pressure level 1 ---
+_REAL_VM_STAT = (
+    "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+    "Pages free:                              303091.\n"
+    "Pages active:                           1078211.\n"
+    "Pages inactive:                         1167728.\n"
+    "Pages speculative:                       193265.\n"
+    "Pages throttled:                              0.\n"
+    "Pages wired down:                        356320.\n"
+    "Pages purgeable:                          23568.\n"
+    "Pages stored in compressor:             2848160.\n"
+    "Pages occupied by compressor:           1038008.\n"
+)
+
+
+def _real_mac(level="1", swap_used="7823.75M", memsize=68719476736, vm=_REAL_VM_STAT, level_rc=0):
+    def fake_run(cmd, **kwargs):
+        s = " ".join(cmd)
+        if "hw.memsize" in s:
+            return _make_subprocess_result(f"hw.memsize: {memsize}\n")
+        if cmd[0] == "vm_stat":
+            return _make_subprocess_result(vm, returncode=0 if vm else 1)
+        if "vm.swapusage" in s:
+            return _make_subprocess_result(f"vm.swapusage: total = 9216.00M  used = {swap_used}  free = 1392.25M  (encrypted)\n")
+        if "memorystatus_vm_pressure_level" in s:
+            return _make_subprocess_result(f"kern.memorystatus_vm_pressure_level: {level}\n", returncode=level_rc)
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_old_swap_with_normal_pressure_is_not_a_warning():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_mac()):
+        result = mod.check(_make_profile())
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)
+    assert not any("memory is full" in f.description for f in result.findings)
+    swap = next(f for f in result.findings if f.data.get("check") == "swap_usage")
+    assert swap.severity == Severity.INFO
+
+
+def test_swap_with_pressure_warning_is_still_warned():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_mac(level="2")):
+        result = mod.check(_make_profile())
+    assert any(f.severity == Severity.WARNING and f.data.get("check") == "swap_usage" for f in result.findings)
+
+
+def test_compressor_memory_is_read_from_real_vm_stat():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_mac()):
+        result = mod.check(_make_profile())
+    c = next(f for f in result.findings if f.data.get("check") == "compressed_memory")
+    assert 15000 < c.data["compressed_mb"] < 17000  # 1038008 pages x 16 KB
+
+
+def test_unreadable_memory_is_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_real_mac(vm="")):
+        result = mod.check(_make_profile())
+    assert result.supported is False and result.unsupported_reason

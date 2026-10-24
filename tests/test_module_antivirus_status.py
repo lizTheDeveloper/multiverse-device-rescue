@@ -26,6 +26,16 @@ def _get_module():
     return next(m for m in modules if m.name == "antivirus_status")
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_real_applications_folder():
+    # Keep results independent of whatever is installed on the machine running the tests.
+    with patch.object(_get_module().__class__, "_application_dirs", staticmethod(lambda: [])):
+        yield
+
+
 def _make_subprocess_result(stdout="", stderr="", returncode=0):
     result = MagicMock()
     result.stdout = stdout
@@ -238,3 +248,27 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.antivirus_status.") for c in declared)
+
+
+def test_real_macos13_plus_locations_are_found():
+    # Real: XProtect.app (v170) hosts the Remediator; MRT.app lives under /Library/Apple (v1.93).
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        s = " ".join(cmd)
+        if cmd[0] == "defaults" and "/Library/Apple/System/Library/CoreServices/XProtect.app/" in s:
+            return _make_subprocess_result(stdout="170\n")
+        if cmd[0] == "defaults" and "/Library/Apple/System/Library/CoreServices/MRT.app/" in s:
+            return _make_subprocess_result(stdout="1.93\n")
+        if cmd[0] in ("mdfind", "pgrep"):
+            return _make_subprocess_result(returncode=1)
+        return _make_subprocess_result(returncode=1)
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    xp = next(f for f in result.findings if f.data.get("check") == "xprotect_remediator")
+    mrt = next(f for f in result.findings if f.data.get("check") == "mrt")
+    assert xp.data["version"] == "170" and mrt.data["version"] == "1.93"
+    assert "not found" not in xp.title and "not found" not in mrt.title
+    none = next(f for f in result.findings if f.data.get("check") == "no_third_party_av")
+    assert "are active" not in none.description

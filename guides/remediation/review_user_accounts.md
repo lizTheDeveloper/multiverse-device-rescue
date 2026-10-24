@@ -6,10 +6,14 @@ remediates:
   - security.user_account_audit.guest_enabled
   - security.user_account_audit.auto_login
   - security.user_account_audit.admin_accounts
+  - security.user_account_audit.hidden_admin
+  - security.user_account_audit.couldnt_check
 steps_for:
   security.user_account_audit.guest_enabled: [1]
   security.user_account_audit.auto_login: [2]
   security.user_account_audit.admin_accounts: [3]
+  security.user_account_audit.hidden_admin: [3]
+  security.user_account_audit.couldnt_check: [3]
 automatable_steps: []
 human_only_steps: [1, 2, 3]
 monitoring_risk: true
@@ -63,5 +67,11 @@ confirming each one is still needed.
    touching it — do not delete an unfamiliar account without confirming
    with whoever manages this Mac first, since deleting an account can
    remove its home directory and data.
+   An admin account whose name starts with an underscore (like `_name`)
+   looks like a macOS system account and does not show in System Settings.
+   macOS itself only ships `root` and `_mbsetupuser` there, so treat any
+   other one as unexplained unless your IT department manages this Mac.
+   If you think someone is monitoring you, read the safety note before
+   removing anything, because removal can alert them.
 4. Re-run the scan to confirm only the expected accounts remain flagged (or
    the finding clears if you're down to one admin).

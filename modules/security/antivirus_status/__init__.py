@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 from datetime import datetime, timedelta
 
 from rescue.models import (
@@ -26,8 +27,16 @@ THIRD_PARTY_AV_APPS = {
 
 # XProtect and MRT plist paths
 XPROTECT_INFO_PLIST = "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
-XPROTECT_REMEDIATOR_INFO_PLIST = "/Library/Apple/System/Library/CoreServices/XProtect Remediator.bundle/Contents/Info.plist"
-MRT_INFO_PLIST = "/System/Library/CoreServices/MRT.app/Contents/Info.plist"
+# Where these live on macOS 13+ (the Remediator scanners are inside XProtect.app; MRT.app
+# moved under /Library/Apple). The older locations are tried as a fallback.
+XPROTECT_REMEDIATOR_INFO_PLISTS = [
+    "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist",
+    "/Library/Apple/System/Library/CoreServices/XProtect Remediator.bundle/Contents/Info.plist",
+]
+MRT_INFO_PLISTS = [
+    "/Library/Apple/System/Library/CoreServices/MRT.app/Contents/Info.plist",
+    "/System/Library/CoreServices/MRT.app/Contents/Info.plist",
+]
 
 
 class Module(ModuleBase):
@@ -60,7 +69,7 @@ class Module(ModuleBase):
                 description=(
                     f"XProtect Remediator (malware remediation tool) is "
                     f"{'installed' if xprotect_remediator_version else 'not detected'}. "
-                    f"Version: {xprotect_remediator_version or 'Unknown'}"
+                    f"{'Version: ' + xprotect_remediator_version if xprotect_remediator_version else 'Not found at the usual locations.'}"
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -79,7 +88,7 @@ class Module(ModuleBase):
                 description=(
                     f"MRT is Apple's Malware Removal Tool, a background process that "
                     f"{'is installed' if mrt_version else 'was not detected'}. "
-                    f"Version: {mrt_version or 'Unknown'}"
+                    f"{'Version: ' + mrt_version if mrt_version else 'Not found at the usual locations.'}"
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -133,7 +142,8 @@ class Module(ModuleBase):
                     title="No extra antivirus software found",
                     description=(
                         "No common third-party antivirus applications were detected. "
-                        "macOS built-in protections (XProtect, MRT) are active."
+                        "macOS has its own built-in protection (XProtect); this check does not "
+                        "test whether it is running."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -163,49 +173,30 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
+    @staticmethod
+    def _read_bundle_version(plists: list[str]) -> str | None:
+        """First CFBundleShortVersionString found among the given Info.plist paths."""
+        for plist in plists:
+            try:
+                result = subprocess.run(
+                    ["defaults", "read", plist, "CFBundleShortVersionString"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            version = result.stdout.strip() if result.returncode == 0 else ""
+            if version:
+                return version
+        return None
+
     def _get_xprotect_remediator_version(self) -> str | None:
-        """
-        Retrieve XProtect Remediator version from its Info.plist.
-        Returns the version string, or None if not found.
-        """
-        try:
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    XPROTECT_REMEDIATOR_INFO_PLIST,
-                    "CFBundleShortVersionString",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return None
-            return result.stdout.strip()
-        except OSError:
-            return None
+        return self._read_bundle_version(XPROTECT_REMEDIATOR_INFO_PLISTS)
 
     def _get_mrt_version(self) -> str | None:
-        """
-        Retrieve MRT (Malware Removal Tool) version from its Info.plist.
-        Returns the version string, or None if not found.
-        """
-        try:
-            result = subprocess.run(
-                [
-                    "defaults",
-                    "read",
-                    MRT_INFO_PLIST,
-                    "CFBundleShortVersionString",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                return None
-            return result.stdout.strip()
-        except OSError:
-            return None
+        return self._read_bundle_version(MRT_INFO_PLISTS)
 
     def _detect_third_party_av(self) -> dict[str, dict]:
         """
@@ -218,10 +209,24 @@ class Module(ModuleBase):
                 detected[av_name] = av_info
         return detected
 
+    @staticmethod
+    def _application_dirs() -> list[Path]:
+        return [Path("/Applications"), Path.home() / "Applications"]
+
     def _is_app_installed(self, app_name: str) -> bool:
         """
         Check if an application is installed in /Applications or ~/Applications.
         """
+        # Spotlight can be off or incomplete, so also look in the Applications folders.
+        for apps in self._application_dirs():
+            try:
+                if any(
+                    p.name.lower().startswith(app_name.lower()) and p.suffix == ".app"
+                    for p in apps.iterdir()
+                ):
+                    return True
+            except OSError:
+                pass
         try:
             # Use mdfind to search for the application
             result = subprocess.run(

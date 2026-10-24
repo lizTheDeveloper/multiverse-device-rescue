@@ -99,7 +99,7 @@ def test_temp_file_scanner_finds_large_caches(tmp_path):
     # Should have finding for total waste and caches
     assert len(result.findings) >= 2
     assert any("caches" in f.title.lower() for f in result.findings)
-    assert any("reclaimable" in f.title.lower() for f in result.findings)
+    assert any(f.data.get("type") == "total_waste" for f in result.findings)
 
 
 def test_temp_file_scanner_finds_large_logs(tmp_path):
@@ -125,7 +125,7 @@ def test_temp_file_scanner_finds_large_logs(tmp_path):
             result = mod.check(profile)
 
     assert result.has_issues
-    log_findings = [f for f in result.findings if "logs" in f.title.lower()]
+    log_findings = [f for f in result.findings if f.data.get("type") == "logs"]
     assert len(log_findings) > 0
     # Note: count_old_files is called twice (system logs + user logs), so total is 84
     assert log_findings[0].data.get("old_files_count") == 84
@@ -253,7 +253,8 @@ def test_temp_file_scanner_get_directory_size(tmp_path):
     (subdir / "file3.txt").write_text("c" * 3000)  # 3000 bytes
 
     size = mod._get_directory_size(test_dir)
-    assert size == 6000  # Total bytes
+    # allocated size: at least the bytes written, in whole blocks
+    assert size >= 6000 and size % 512 == 0
 
 
 def test_temp_file_scanner_get_directory_size_nonexistent():
@@ -368,3 +369,39 @@ def test_temp_file_scanner_actions_include_instructions(tmp_path):
 
     # Should mention ways to clean
     assert "brew cleanup" in all_desc or "rm -rf" in all_desc
+
+
+def test_sparse_file_is_not_counted_at_apparent_size(tmp_path):
+    mod = next(m for m in discover_modules(Path(__file__).parent.parent / "modules") if m.name == "temp_file_scanner")
+    d = tmp_path / "t"
+    d.mkdir()
+    with open(d / "sparse", "wb") as fh:
+        fh.truncate(5 * 1024**3)
+    assert mod._get_directory_size(d) < 10 * 1024 * 1024
+
+
+def test_homebrew_cache_is_not_counted_twice(tmp_path):
+    mod = next(m for m in discover_modules(Path(__file__).parent.parent / "modules") if m.name == "temp_file_scanner")
+    mb = 1024 * 1024
+    def size(path):
+        p = str(path)
+        if p.endswith("Library/Caches/Homebrew"):
+            return 300 * mb
+        if p == str(Path.home() / "Library/Caches"):
+            return 400 * mb  # includes the Homebrew 300
+        return 0
+    with patch.object(mod, "_get_directory_size", side_effect=size), patch.object(mod, "_count_old_files", return_value=0):
+        result = mod.check(_make_test_profile())
+    total = next(f for f in result.findings if f.data.get("type") == "total_waste")
+    assert total.data["size_bytes"] == 400 * mb
+    assert total.severity == Severity.INFO
+
+
+def test_time_budget_exhaustion_is_reported(tmp_path):
+    import sys
+    mod = next(m for m in discover_modules(Path(__file__).parent.parent / "modules") if m.name == "temp_file_scanner")
+    with patch.object(sys.modules[type(mod).__module__], "SCAN_BUDGET_SECONDS", -1), \
+         patch.object(Path, "home", return_value=tmp_path):
+        (tmp_path / "Library" / "Caches").mkdir(parents=True)
+        result = mod.check(_make_test_profile())
+    assert any(f.code == "performance.temp_file_scanner.couldnt_check" for f in result.findings)

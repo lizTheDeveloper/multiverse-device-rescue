@@ -26,6 +26,9 @@ def _get_module():
     return next(m for m in modules if m.name == "accessibility_check")
 
 
+_DNE = "\nThe domain/default pair of ({d}, {k}) does not exist\n"
+
+
 def _fake_defaults_run(
     zoom_enabled=False,
     voiceover_enabled=False,
@@ -38,72 +41,52 @@ def _fake_defaults_run(
     trackpad_double_click=None,
     mouse_double_click=None,
     error=None,
+    denied=(),
 ):
-    """Mock subprocess.run for defaults read calls."""
+    """Mock subprocess.run using the REAL key names on macOS 26.
+
+    `defaults read` prints "... does not exist" on stderr (rc 1) for a key that was
+    never changed from its default; the real toggles are:
+      com.apple.universalaccess: closeViewZoomedIn, stickyKey, slowKey
+      com.apple.Accessibility:   ReduceMotionEnabled, DarkenSystemColors
+    VoiceOver is "running" if `pgrep -x VoiceOver` finds it.
+    """
+    values = {
+        ("com.apple.universalaccess", "closeViewZoomedIn"): zoom_enabled,
+        ("com.apple.universalaccess", "stickyKey"): sticky_keys,
+        ("com.apple.universalaccess", "slowKey"): slow_keys,
+        ("com.apple.Accessibility", "ReduceMotionEnabled"): reduce_motion,
+        ("com.apple.Accessibility", "DarkenSystemColors"): increase_contrast,
+        ("-g", "AppleFontSmoothing"): font_smoothing,
+        ("-g", "com.apple.trackpad.scaling"): mouse_tracking_speed,
+        ("-g", "com.apple.trackpad.doubleClickThreshold"): trackpad_double_click,
+        ("-g", "com.apple.mouse.doubleClickThreshold"): mouse_double_click,
+    }
 
     def fake_run(cmd, **kwargs):
         if error:
             raise error
-
         result = MagicMock()
         result.returncode = 0
-
-        # Handle defaults read commands
-        if len(cmd) >= 3 and cmd[0] == "defaults" and cmd[1] == "read":
-            if cmd[2] == "com.apple.universalaccess":
-                if len(cmd) > 3:
-                    key = cmd[3]
-                    if key == "closeViewScaleMode":
-                        result.stdout = "1" if zoom_enabled else "0"
-                    elif key == "voiceOverOnOffKey":
-                        result.stdout = "1" if voiceover_enabled else "0"
-                    elif key == "reduceMotionEnabled":
-                        result.stdout = "1" if reduce_motion else "0"
-                    elif key == "increaseContrast":
-                        result.stdout = "1" if increase_contrast else "0"
-                    elif key == "stickyKeys":
-                        result.stdout = "1" if sticky_keys else "0"
-                    elif key == "slowKeys":
-                        result.stdout = "1" if slow_keys else "0"
-                    else:
-                        result.returncode = 1
-                        result.stdout = ""
-            elif cmd[2] == "-g":
-                if len(cmd) > 3:
-                    key = cmd[3]
-                    if key == "AppleFontSmoothing":
-                        if font_smoothing is not None:
-                            result.stdout = str(font_smoothing)
-                        else:
-                            result.returncode = 1
-                            result.stdout = ""
-                    elif key == "com.apple.trackpad.scaling":
-                        if mouse_tracking_speed is not None:
-                            result.stdout = str(mouse_tracking_speed)
-                        else:
-                            result.returncode = 1
-                            result.stdout = ""
-                    elif key == "com.apple.trackpad.doubleClickThreshold":
-                        if trackpad_double_click is not None:
-                            result.stdout = str(trackpad_double_click)
-                        else:
-                            result.returncode = 1
-                            result.stdout = ""
-                    elif key == "com.apple.mouse.doubleClickThreshold":
-                        if mouse_double_click is not None:
-                            result.stdout = str(mouse_double_click)
-                        else:
-                            result.returncode = 1
-                            result.stdout = ""
-                    else:
-                        result.returncode = 1
-                        result.stdout = ""
-            else:
-                result.returncode = 1
-                result.stdout = ""
+        result.stderr = ""
+        result.stdout = ""
+        if cmd[0] == "pgrep":
+            result.returncode = 0 if voiceover_enabled else 1
+            return result
+        assert cmd[:2] == ["defaults", "read"], cmd
+        domain, key = cmd[2], cmd[3]
+        if domain in denied:
+            result.returncode = 1
+            result.stderr = "Operation not permitted"
+            return result
+        v = values.get((domain, key))
+        if v is None:
+            result.returncode = 1
+            result.stderr = _DNE.format(d=domain, k=key)
+        elif isinstance(v, bool):
+            result.stdout = "1\n" if v else "0\n"
         else:
-            raise AssertionError(f"unexpected command {cmd}")
-
+            result.stdout = f"{v}\n"
         return result
 
     return fake_run
@@ -235,8 +218,8 @@ def test_accessibility_check_subprocess_error():
     ):
         result = mod.check(_make_profile())
 
-    # Should not crash, should report default values (False/None)
-    assert result.has_issues
+    # Couldn't read anything is not "everything is off"
+    assert result.supported is False and result.unsupported_reason
 
 
 def test_accessibility_check_all_enabled():
@@ -276,3 +259,26 @@ def test_accessibility_check_fix_is_informational():
             "settings" in action.title.lower()
             or "consider" in action.title.lower()
         )
+
+
+def test_accessibility_check_real_toggles_are_reported_as_on():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_defaults_run(
+        reduce_motion=True, sticky_keys=True, slow_keys=True, increase_contrast=True,
+        zoom_enabled=True, voiceover_enabled=True,
+    )):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "accessibility_info")
+    for label in ("Reduce Motion", "Sticky Keys", "Slow Keys", "Increase Contrast", "Display Zoom", "VoiceOver"):
+        assert f"{label}: ENABLED" in summary.description
+    assert not any(f.data.get("check", "").startswith("suggest_") for f in result.findings)
+
+
+def test_accessibility_check_unreadable_setting_is_not_called_off():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_defaults_run(denied=("com.apple.Accessibility",))):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data.get("check") == "accessibility_info")
+    assert "Reduce Motion: couldn't be read" in summary.description
+    assert "Reduce Motion: off" not in summary.description
+    assert not any(f.data.get("check") == "suggest_reduce_motion" for f in result.findings)

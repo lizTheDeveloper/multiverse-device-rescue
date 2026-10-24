@@ -1,3 +1,4 @@
+import re
 import subprocess
 from typing import Optional
 from collections import Counter
@@ -25,8 +26,12 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "5s"
 
-    # Path to macOS airport utility
-    AIRPORT_PATH = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
+    # Channels that don't overlap each other, per band, to suggest from.
+    # (The old `airport` tool was removed in macOS 14.4; system_profiler is used instead.)
+    CLEAN_CHANNELS = {
+        "2GHz": [1, 6, 11],
+        "5GHz": [36, 40, 44, 48, 149, 153, 157, 161],
+    }
 
     # SNR threshold (Signal-to-Noise Ratio in dB)
     SNR_POOR_THRESHOLD = 25  # Below this is considered poor
@@ -37,10 +42,26 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get current Wi-Fi connection info
-        current_wifi = self._get_current_wifi_info()
+        profiler = self._read_profiler()
+        if profiler is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's Wi-Fi details (system_profiler gave "
+                    "no answer), so Wi-Fi wasn't checked."
+                ),
+            )
+        wifi = self._parse_profiler(profiler)
+        if wifi["status"] is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason="This Mac has no Wi-Fi adapter to check.",
+            )
 
-        if current_wifi is None:
+        current_wifi = wifi["current"]
+        if wifi["status"] != "Connected":
             findings.append(
                 Finding(
                     title="Wi-Fi not connected",
@@ -52,49 +73,49 @@ class Module(ModuleBase):
             )
             return CheckResult(module_name=self.name, findings=findings)
 
-        # Scan nearby networks
-        nearby_networks = self._scan_networks()
+        if current_wifi is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Wi-Fi is connected, but macOS didn't list the details of the "
+                    "network, so channel and signal weren't checked."
+                ),
+            )
 
+        nearby_networks = wifi["others"]
         if nearby_networks is None:
             findings.append(
                 Finding(
                     title="Could not scan nearby Wi-Fi networks",
                     description=(
-                        "We tried to look at the Wi-Fi networks around you, but the tool "
-                        "needed to do that wasn't available on this Mac, so this part of "
-                        "the checkup didn't run.\n\n"
-                        "What to do: Nothing right now. If your internet is working normally, "
-                        "you can ignore this. If you are having Wi-Fi problems, try restarting "
-                        "your router."
+                        "macOS didn't list the Wi-Fi networks around you, so channel "
+                        "crowding wasn't checked. Signal strength below still was.\n\n"
+                        "What to do: Nothing. If your internet is working normally you "
+                        "can ignore this."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "scan_failed"},
                 )
             )
-            return CheckResult(module_name=self.name, findings=findings)
+            nearby_networks = []
 
         # Extract current channel
         current_channel = current_wifi.get("channel")
-        current_ssid = current_wifi.get("ssid")
+        current_band = current_wifi.get("band")
 
-        # Count networks per channel
+        # Count networks per channel (channel numbers repeat across bands)
         channel_counts = Counter()
         for network in nearby_networks:
-            channel = network.get("channel")
-            if channel:
-                channel_counts[channel] += 1
+            if network.get("channel"):
+                channel_counts[(network.get("band"), network["channel"])] += 1
 
-        # Remove current network from congestion count (looking for other networks)
-        if current_channel and current_ssid:
-            # We count "other networks" on the same channel
-            networks_on_current = [
-                n for n in nearby_networks
-                if n.get("channel") == current_channel and n.get("ssid") != current_ssid
-            ]
-            other_networks_count = len(networks_on_current)
-        else:
-            other_networks_count = 0
+        # Other networks (the one we are on is listed separately) on our channel
+        other_networks_count = sum(
+            1 for n in nearby_networks
+            if n.get("channel") == current_channel and n.get("band") == current_band
+        )
 
         # Check SNR (Signal-to-Noise Ratio)
         snr = current_wifi.get("snr")
@@ -108,16 +129,16 @@ class Module(ModuleBase):
                         f"Your Wi-Fi channel is busy ({other_networks_count} other networks)"
                     ),
                     description=(
-                        f"Your Wi-Fi is on channel {current_channel}, and there are {other_networks_count} "
+                        f"Your Wi-Fi is on channel {current_channel} ({current_band}), and there are {other_networks_count} "
                         "other networks using that same channel nearby. When too many "
                         "networks share a channel, they can interfere with each other, "
                         "which might make your internet feel slower or less stable.\n\n"
-                        "What to do: If your internet is slow, ask the person who manages "
-                        "your home Wi-Fi router to change it to a less crowded channel. "
-                        "You can usually do this by logging into your router's settings "
-                        "page."
+                        "What to do: Only worth acting on if your internet is slow. The "
+                        "channel is chosen by your router, not your Mac: ask whoever "
+                        "manages it to pick a less crowded channel in the router's "
+                        "settings, or set it to Auto."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "channel_congestion",
@@ -148,34 +169,39 @@ class Module(ModuleBase):
 
         # Generate channel congestion map and recommendations
         if channel_counts:
-            # Find least congested channels
-            sorted_channels = sorted(channel_counts.items(), key=lambda x: x[1])
-            least_congested = sorted_channels[:3]  # Top 3 least congested
-
             congestion_map = ", ".join(
-                f"Ch{ch}: {count} networks" for ch, count in sorted(channel_counts.items())
+                f"{band} ch{ch}: {count}"
+                for (band, ch), count in sorted(channel_counts.items(), key=lambda x: (str(x[0][0]), x[0][1]))
             )
 
+            # Suggest the quietest non-overlapping channels in our own band
+            candidates = self.CLEAN_CHANNELS.get(current_band, [])
+            ranked = sorted(
+                ((ch, channel_counts.get((current_band, ch), 0)) for ch in candidates),
+                key=lambda x: x[1],
+            )[:3]
             recommendations = ", ".join(
-                f"Channel {ch} ({count} networks)"
-                for ch, count in least_congested
+                f"channel {ch} ({count} other network{'s' if count != 1 else ''} seen)"
+                for ch, count in ranked
             )
 
+            description = (
+                f"Current channel: {current_channel} ({current_band})\n"
+                f"Other networks seen, by channel: {congestion_map}"
+            )
+            if recommendations:
+                description += f"\nQuietest channels in your band: {recommendations}"
             findings.append(
                 Finding(
                     title="Wi-Fi channel congestion map",
-                    description=(
-                        f"Current channel: {current_channel}\n"
-                        f"Channel congestion: {congestion_map}\n"
-                        f"Recommended alternatives: {recommendations}"
-                    ),
+                    description=description,
                     severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "channel_map",
                         "current_channel": current_channel,
-                        "channel_counts": dict(channel_counts),
-                        "recommendations": [ch for ch, _ in least_congested],
+                        "channel_counts": {f"{b} ch{c}": n for (b, c), n in channel_counts.items()},
+                        "recommendations": [ch for ch, _ in ranked],
                     },
                 )
             )
@@ -203,11 +229,10 @@ class Module(ModuleBase):
             elif check_type == "scan_failed":
                 actions.append(
                     Action(
-                        title="Airport utility unavailable",
+                        title="Nearby networks could not be listed",
                         description=(
-                            "The airport utility could not be accessed. "
-                            "This is typically not a user-fixable issue. "
-                            "If Wi-Fi is working normally, you can ignore this warning."
+                            "macOS did not list nearby networks. This is not something "
+                            "you can fix. If Wi-Fi is working normally, you can ignore it."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -226,12 +251,10 @@ class Module(ModuleBase):
                         title=f"Switch from channel {current_channel} to reduce congestion",
                         description=(
                             f"Your current channel ({current_channel}) has many other networks nearby. "
-                            f"To improve your Wi-Fi speed: "
-                            f"1. Open System Settings > Wi-Fi > Options "
-                            f"2. Look for 'Preferred Networks' "
-                            f"3. Edit your network and try forcing it to use preferred channels "
-                            f"4. Recommended channels: {rec_str} "
-                            f"Note: Not all routers allow manual channel selection. Check your router settings."
+                            f"A Mac can't choose its Wi-Fi channel; the router does. If your "
+                            f"internet is slow, open your router's settings and set the channel "
+                            f"to Auto or pick a quieter one (for example: {rec_str}). "
+                            f"Not all routers allow choosing a channel."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -257,142 +280,80 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_current_wifi_info(self) -> Optional[dict]:
-        """Get current Wi-Fi connection info using airport -I command.
-
-        Returns dict with keys: ssid, channel, rssi, noise, snr
-        Returns None if not connected or airport command fails.
-        """
+    def _read_profiler(self) -> Optional[str]:
         try:
             result = subprocess.run(
-                [self.AIRPORT_PATH, "-I"],
+                ["system_profiler", "SPAirPortDataType"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=45,
+                stdin=subprocess.DEVNULL,
             )
-
-            if result.returncode != 0:
-                return None
-
-            output = result.stdout
-            if not output or not output.strip():
-                return None
-
-            return self._parse_airport_info(output)
-
-        except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+        except (subprocess.SubprocessError, OSError):
             return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return result.stdout
 
-    def _scan_networks(self) -> Optional[list]:
-        """Scan nearby Wi-Fi networks using airport -s command.
+    @staticmethod
+    def _split_channel(value: str) -> tuple[Optional[int], Optional[str]]:
+        """'149 (5GHz, 80MHz)' -> (149, '5GHz')."""
+        m = re.match(r"\s*(\d+)\s*(?:\(\s*([0-9.]+GHz))?", value)
+        if not m:
+            return None, None
+        return int(m.group(1)), m.group(2)
 
-        Returns list of dicts with keys: ssid, channel, rssi, security
-        Returns None if airport command fails.
+    def _parse_profiler(self, output: str) -> dict:
+        """Parse `system_profiler SPAirPortDataType` for the first Wi-Fi interface.
+
+        Returns {"status": str|None, "current": dict|None, "others": list|None}.
+        Network names are shown as <redacted> by macOS, so they aren't used.
         """
-        try:
-            result = subprocess.run(
-                [self.AIRPORT_PATH, "-s"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+        lines = output.split("\n")
 
-            if result.returncode != 0:
-                return None
+        def indent(line: str) -> int:
+            return len(line) - len(line.lstrip())
 
-            output = result.stdout
-            if not output or not output.strip():
-                return None
-
-            return self._parse_airport_scan(output)
-
-        except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+        def section(title: str) -> Optional[list[tuple[str, dict]]]:
+            for i, line in enumerate(lines):
+                if line.strip() == title:
+                    base = indent(line)
+                    entries: list[tuple[str, dict]] = []
+                    for ln in lines[i + 1:]:
+                        if not ln.strip():
+                            continue
+                        if indent(ln) <= base:
+                            break
+                        text = ln.strip()
+                        if text.endswith(":") and indent(ln) == base + 2:
+                            entries.append((text[:-1], {}))
+                        elif ": " in text and entries:
+                            k, v = text.split(": ", 1)
+                            entries[-1][1][k.strip()] = v.strip()
+                    return entries
             return None
 
-    def _parse_airport_info(self, output: str) -> dict:
-        """Parse airport -I output and extract Wi-Fi information."""
-        info = {
-            "ssid": None,
-            "channel": None,
-            "rssi": None,
-            "noise": None,
-            "snr": None,
-        }
-
-        lines = output.split("\n")
+        status = None
         for line in lines:
-            line = line.strip()
-            if not line:
-                continue
+            if line.strip().startswith("Status:"):
+                status = line.split(":", 1)[1].strip()
+                break
 
-            if line.startswith("SSID:"):
-                info["ssid"] = line.split(":", 1)[1].strip()
-            elif line.startswith("channel:"):
-                channel = line.split(":", 1)[1].strip()
-                # Format: "149,80" means channel 149 with 80MHz width
-                if "," in channel:
-                    channel = channel.split(",")[0]
-                try:
-                    info["channel"] = int(channel)
-                except ValueError:
-                    pass
-            elif line.startswith("agrctlrssi:"):
-                try:
-                    rssi = int(line.split(":", 1)[1].strip())
-                    info["rssi"] = rssi
-                except ValueError:
-                    pass
-            elif line.startswith("agrctlnoise:"):
-                try:
-                    noise = int(line.split(":", 1)[1].strip())
-                    info["noise"] = noise
-                except ValueError:
-                    pass
+        def network(props: dict) -> dict:
+            ch, band = self._split_channel(props.get("Channel", ""))
+            net = {"channel": ch, "band": band}
+            m = re.match(r"(-?\d+)\s*dBm\s*/\s*(-?\d+)\s*dBm", props.get("Signal / Noise", ""))
+            if m:
+                net["rssi"], net["noise"] = int(m.group(1)), int(m.group(2))
+                net["snr"] = net["rssi"] - net["noise"]
+            return net
 
-        # Calculate SNR if we have both RSSI and noise
-        if info["rssi"] is not None and info["noise"] is not None:
-            # SNR = RSSI - Noise (in dB)
-            info["snr"] = info["rssi"] - info["noise"]
-
-        return info
-
-    def _parse_airport_scan(self, output: str) -> list:
-        """Parse airport -s output and extract nearby network information."""
-        networks = []
-
-        lines = output.split("\n")
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-
-            # Skip header line
-            if "SSID" in line and "BSSID" in line:
-                continue
-
-            # Parse network line: SSID BSSID RSSI CHANNEL HT CC SECURITY
-            # Example: MyNetwork 00:11:22:33:44:55 -45 6 Y -- WPA2(PSK/FT/AES/AES)
-            parts = line.split()
-            if len(parts) < 7:
-                continue
-
-            try:
-                # SSID is parts[0], BSSID is parts[1], RSSI is parts[2], Channel is parts[3]
-                ssid = parts[0]
-                bssid = parts[1]
-                rssi = int(parts[2])
-                channel = int(parts[3])
-
-                networks.append(
-                    {
-                        "ssid": ssid,
-                        "bssid": bssid,
-                        "rssi": rssi,
-                        "channel": channel,
-                    }
-                )
-            except (ValueError, IndexError):
-                # Skip lines that don't parse correctly
-                continue
-
-        return networks
+        cur = section("Current Network Information:")
+        current = network(cur[0][1]) if cur else None
+        if current is not None and current.get("channel") is None:
+            current = None
+        others_raw = section("Other Local Wi-Fi Networks:")
+        others = None
+        if others_raw is not None:
+            others = [n for n in (network(p) for _, p in others_raw) if n.get("channel")]
+        return {"status": status, "current": current, "others": others}

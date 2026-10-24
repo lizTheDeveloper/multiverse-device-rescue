@@ -34,9 +34,12 @@ class Module(ModuleBase):
         # Add model information finding
         findings.append(
             Finding(
-                title=f"Mac model: {model_info.get('model', 'Unknown')}",
+                title=(
+                    f"Mac model: {model_info['model']}" if model_info.get("model")
+                    else "Mac model couldn't be read"
+                ),
                 description=(
-                    f"Detected hardware: {model_info.get('hardware_name', 'Unknown')}. "
+                    f"Detected hardware: {model_info.get('hardware_name') or 'could not be read'}. "
                     f"Architecture: {'Apple Silicon' if is_apple_silicon else 'Intel'}."
                 ),
                 severity=Severity.INFO,
@@ -202,37 +205,30 @@ class Module(ModuleBase):
         """Check for symptoms that suggest SMC reset might help."""
         symptoms = []
 
-        # Try to check fan speed via powermetrics
-        try:
-            result = subprocess.run(
-                ["powermetrics", "--samplers", "smc", "-n", "1"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            output = result.stdout
-            # Look for high fan speeds
-            if re.search(r"Fan\s+\d+\s+speed:\s*(\d+)\s*rpm", output):
-                matches = re.findall(r"Fan\s+\d+\s+speed:\s*(\d+)\s*rpm", output)
-                if matches:
-                    speeds = [int(m) for m in matches]
-                    # If any fan is running at very high speed (>5000 RPM is unusual)
-                    if any(s > 5000 for s in speeds):
-                        symptoms.append("fans running at high speed")
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            pass
-
-        # Check battery charging status if available
+        # Battery stuck not charging while on AC power, from SPPowerDataType.
+        # (Fan speed is not checked: powermetrics' smc sampler doesn't exist on Apple
+        # silicon and needs administrator rights elsewhere.)
+        # A full battery reports "Charging: No" too, and Optimized Battery Charging
+        # deliberately pauses around 80%, so only a clearly low charge counts.
         try:
             result = subprocess.run(
                 ["system_profiler", "SPPowerDataType"],
                 capture_output=True,
                 text=True,
+                timeout=30,
+                stdin=subprocess.DEVNULL,
             )
             output = result.stdout
-            # Look for "Not Charging" or "Not Charging" even when plugged in
-            if "Battery Installed: Yes" in output and "Charging: No" in output:
-                if "Connected: Yes" in output:
+            charge = re.search(r"Charge Information:\n(.*?)(?:\n\s*\n|\Z)", output, re.S)
+            if charge and re.search(r"AC Charger Information:\s*\n\s*\n\s*Connected: Yes", output):
+                block = charge.group(1)
+                soc = re.search(r"State of Charge \(%\):\s*(\d+)", block)
+                if (
+                    re.search(r"Fully Charged: No", block)
+                    and re.search(r"Charging: No", block)
+                    and soc
+                    and int(soc.group(1)) < 70
+                ):
                     symptoms.append("battery not charging despite AC power")
         except (OSError, subprocess.SubprocessError):
             pass
@@ -396,12 +392,6 @@ class Module(ModuleBase):
             "Symptoms detected that may benefit from SMC reset:\n"
         ]
 
-        if "fans running at high speed" in symptoms:
-            guidance_lines.append(
-                "- Fans running at high speed: SMC reset can resolve unnecessary fan "
-                "spin-up. This is often caused by SMC miscalculation of thermal conditions."
-            )
-
         if "battery not charging despite AC power" in symptoms:
             guidance_lines.append(
                 "- Battery not charging: SMC controls charging behavior. A reset often "
@@ -414,7 +404,7 @@ class Module(ModuleBase):
                 "problems, especially on external displays."
             )
 
-        if not any(s in symptoms for s in ["fans running at high speed", "battery not charging despite AC power", "display detection issues"]):
+        if not any(s in symptoms for s in ["battery not charging despite AC power", "display detection issues"]):
             for symptom in symptoms:
                 guidance_lines.append(f"- {symptom}")
 

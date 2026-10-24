@@ -129,8 +129,8 @@ def test_login_items_osascript_failure():
     with patch("subprocess.run", side_effect=fake_run_failure):
         with patch("pathlib.Path.exists", return_value=False):
             result = mod.check(_make_profile())
-    # Should not crash, just return no findings
-    assert not result.has_issues
+    # Couldn't read is not "no login items"
+    assert result.supported is False and result.unsupported_reason
 
 
 def test_login_items_btm_file_exists():
@@ -165,3 +165,34 @@ def test_login_items_fix_handles_too_many_items():
     # Should have action for "Review and reduce login items"
     review_actions = [a for a in fix.actions if "Review" in a.title]
     assert len(review_actions) >= 1
+
+
+# Real output on macOS 26: the same app listed twice, comma-space separated.
+OSASCRIPT_REAL_DUPLICATE = "Amical, Amical, Dropbox, PacketTunnelMacex, Speedify"
+
+
+def test_login_items_duplicate_names_listed_once():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_factory(OSASCRIPT_REAL_DUPLICATE)):
+        result = mod.check(_make_profile())
+    names = [f.data["item_name"] for f in result.findings]
+    assert names.count("Amical") == 1 and len(names) == 4
+
+
+def test_login_items_nonzero_exit_is_couldnt_check():
+    mod = _get_module()
+    def fake(cmd, **kwargs):
+        r = MagicMock(); r.returncode = 1; r.stdout = ""
+        r.stderr = "execution error: Not authorized to send Apple events to System Events. (-1743)"
+        return r
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+
+
+def test_login_items_timeout_is_couldnt_check():
+    import subprocess as sp
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=sp.TimeoutExpired("osascript", 15)):
+        result = mod.check(_make_profile())
+    assert result.supported is False

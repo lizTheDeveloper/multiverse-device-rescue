@@ -27,6 +27,8 @@ class Module(ModuleBase):
         "security.user_account_audit.guest_enabled",
         "security.user_account_audit.auto_login",
         "security.user_account_audit.admin_accounts",
+        "security.user_account_audit.hidden_admin",
+        "security.user_account_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -41,7 +43,22 @@ class Module(ModuleBase):
         # Get admin group members
         try:
             admin_users = self._get_admin_users()
-        except Exception as e:
+        except Exception:
+            admin_users = None
+        if admin_users is None:
+            findings.append(
+                Finding(
+                    title="Couldn't list the admin accounts",
+                    description=(
+                        "macOS didn't answer when asked which accounts are administrators, "
+                        "so that wasn't checked. See System Settings > Users & Groups."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.user_account_audit.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
             admin_users = []
 
         # Check if Guest account is enabled
@@ -92,15 +109,42 @@ class Module(ModuleBase):
         except Exception as e:
             pass
 
+        # An admin account named like a system account ("_something") that Apple
+        # doesn't ship is a known way to keep hidden access.
+        hidden = [u for u in admin_users if u.startswith("_")]
+        if hidden:
+            findings.append(
+                Finding(
+                    title="A hidden administrator account is on this Mac",
+                    description=(
+                        f"These accounts can administer this Mac and have names that "
+                        f"look like macOS system accounts: {', '.join(hidden)}. macOS "
+                        "does not ship administrator accounts with names like that, and "
+                        "such accounts do not show in System Settings. Someone may have "
+                        "created it to keep access. It could also come from software "
+                        "you installed on purpose, such as an IT management tool.\n\n"
+                        "What to do: If you did not set this up, or your IT department "
+                        "does not manage this Mac, do not delete anything yourself. Get "
+                        "help from someone you trust, and if you think someone is "
+                        "monitoring you, read the safety note first."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.user_account_audit.hidden_admin",
+                    data={"check": "hidden_admin", "users": hidden},
+                )
+            )
+
         # Report admin users (informational)
         if admin_users and len(admin_users) > 1:
             admin_list = ", ".join(admin_users)
             findings.append(
                 Finding(
-                    title=f"Multiple admin accounts found",
+                    title="Multiple admin accounts found",
                     description=(
-                        f"The following accounts have admin privileges: {admin_list}. "
-                        "Review to ensure only necessary users have elevated access."
+                        f"The following accounts can administer this Mac: {admin_list}. "
+                        "(macOS's own built-in accounts, like root, are not counted.) "
+                        "Check that you recognise each one and that it needs that access."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -143,6 +187,21 @@ class Module(ModuleBase):
                         error=None,
                     )
                 )
+            elif check == "hidden_admin":
+                actions.append(
+                    Action(
+                        title="Check the hidden administrator account",
+                        description=(
+                            f"{', '.join(finding.data.get('users', []))} can administer "
+                            "this Mac but does not show in System Settings. Don't remove "
+                            "it yourself. Ask whoever manages this Mac whether it is theirs; "
+                            "if nobody should have it, get help from someone you trust first."
+                        ),
+                        risk_level=RiskLevel.SAFE,
+                        success=True,
+                        error=None,
+                    )
+                )
             elif check == "admin_accounts":
                 users = finding.data.get("users", [])
                 user_list = ", ".join(users)
@@ -151,8 +210,10 @@ class Module(ModuleBase):
                         title="Review admin accounts",
                         description=(
                             f"The following accounts have admin privileges: {user_list}. "
-                            "To remove admin access from a user, run:\n"
-                            "sudo dscl . -delete /Groups/admin GroupMembers <username>"
+                            "To remove admin access from one you don't recognise or don't "
+                            "need to be an admin: open System Settings > Users & Groups, "
+                            "click the info button next to the account and turn off "
+                            "'Allow this user to administer this computer'."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -173,24 +234,34 @@ class Module(ModuleBase):
         # Filter out system accounts (starting with _)
         return [u for u in users if not u.startswith("_")]
 
-    def _get_admin_users(self) -> list[str]:
-        """Get list of users in the admin group."""
+    # Members Apple itself puts in the admin group: root, and the Setup Assistant
+    # account. Any other member, including one that starts with "_", is reported.
+    _APPLE_ADMIN_MEMBERS = frozenset({"root", "_mbsetupuser"})
+
+    def _get_admin_users(self) -> list[str] | None:
+        """People who are administrators; None if macOS didn't answer.
+
+        The admin group also lists built-in accounts (root, and _mbsetupuser, the
+        setup-assistant account), which every Mac has and which aren't people.
+        """
         try:
             result = subprocess.run(
                 ["dscl", ".", "-read", "/Groups/admin", "GroupMembership"],
                 capture_output=True,
                 text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return []
-            # Parse "GroupMembership: user1 user2 user3"
-            line = result.stdout.strip()
-            if line.startswith("GroupMembership:"):
-                admin_users = line.replace("GroupMembership:", "").strip().split()
-                return admin_users
-            return []
-        except Exception as e:
-            return []
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        # Parse "GroupMembership: user1 user2 user3"
+        line = result.stdout.strip()
+        if not line.startswith("GroupMembership:"):
+            return None
+        members = line.replace("GroupMembership:", "").strip().split()
+        return [m for m in members if m not in self._APPLE_ADMIN_MEMBERS]
 
     def _is_guest_enabled(self) -> bool:
         """Check if the Guest account is enabled."""

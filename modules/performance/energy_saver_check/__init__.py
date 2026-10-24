@@ -27,173 +27,137 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get current power settings
-        pmset_output = self._run_pmset()
-        settings = _parse_pmset(pmset_output)
+        # `pmset -g custom` lists the settings for each power source. (`pmset -g` only
+        # shows the one in use right now, which is usually AC when this runs.)
+        custom_output = self._run_pmset(["pmset", "-g", "custom"])
+        if not custom_output or not custom_output.strip():
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's power settings (pmset gave no answer), "
+                    "so they weren't checked."
+                ),
+            )
+        sections = _parse_pmset_custom(custom_output)
 
-        # Get scheduled wake/sleep events
-        sched_output = self._run_pmset_sched()
+        batt_output = self._run_pmset(["pmset", "-g", "batt"])
+        has_battery = "InternalBattery" in batt_output
+        # What matters for battery drain is the Battery Power profile; on a desktop
+        # there is only the power-adapter profile.
+        active = sections.get("battery") if has_battery else (sections.get("ac") or sections.get("battery"))
+        if not active:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't find this Mac's power profile in the pmset output, "
+                    "so power settings weren't checked."
+                ),
+            )
+        ac = sections.get("ac") or {}
+        where = "when running on battery" if has_battery else "on this Mac"
+        # On a laptop, "never" only matters for battery life when it is the battery profile.
+        never_sev = Severity.WARNING if has_battery else Severity.INFO
+
+        sched_output = self._run_pmset(["pmset", "-g", "sched"])
         scheduled_events = _parse_pmset_sched(sched_output)
 
-        # Check if on battery power
-        is_on_battery = settings.get("is_on_battery", False)
-
-        # Flag if display sleep is disabled (never sleeps)
-        display_sleep = settings.get("display_sleep_minutes")
-        if display_sleep == 0:
+        if active.get("display_sleep_minutes") == 0:
             findings.append(
                 Finding(
-                    title="Your screen is set to never turn off",
+                    title="Your screen is set to never turn off" + (" on battery" if has_battery else ""),
                     description=(
-                        "Your Mac is set to keep the screen on even when you are not using "
-                        "it. This is a common setting, but it uses a lot of battery power "
-                        "on laptops.\n\n"
-                        "What to do: Open System Settings > Lock Screen and set 'Turn "
+                        f"Your Mac keeps the screen on even when you are not using it {where}. "
+                        + ("That uses a lot of battery power.\n\n" if has_battery else "\n\n")
+                        + "What to do: Open System Settings > Lock Screen and set 'Turn "
                         "display off when inactive' to a few minutes."
                     ),
-                    severity=Severity.WARNING,
+                    severity=never_sev,
                     category=self.category,
-                    data={
-                        "check": "display_sleep_disabled",
-                        "setting": "displaysleep",
-                        "value": "0",
-                    },
+                    data={"check": "display_sleep_disabled", "setting": "displaysleep", "value": "0"},
                 )
             )
 
-        # Check if computer/system sleep is disabled
-        computer_sleep = settings.get("computer_sleep_minutes")
-        if computer_sleep == 0:
+        if active.get("computer_sleep_minutes") == 0:
             findings.append(
                 Finding(
-                    title="Your Mac is set to never sleep",
+                    title="Your Mac is set to never sleep" + (" on battery" if has_battery else ""),
                     description=(
-                        "Your Mac is set to stay fully awake even when you are not using "
-                        "it. This prevents it from entering low-power mode, which drains "
-                        "the battery faster on laptops.\n\n"
-                        "What to do: Open System Settings > Battery > Options and turn off "
-                        "'Prevent automatic sleeping on power adapter when the display is "
-                        "off'."
+                        f"Your Mac stays fully awake even when you are not using it {where}. "
+                        + ("This drains the battery faster.\n\n" if has_battery else "\n\n")
+                        + "What to do: Open System Settings > Battery > Options (or Energy) "
+                        "and allow your Mac to sleep when the display is off."
                     ),
-                    severity=Severity.WARNING,
+                    severity=never_sev,
                     category=self.category,
-                    data={
-                        "check": "computer_sleep_disabled",
-                        "setting": "sleep",
-                        "value": "0",
-                    },
+                    data={"check": "computer_sleep_disabled", "setting": "sleep", "value": "0"},
                 )
             )
 
-        # Check if disk sleep is disabled
-        disk_sleep = settings.get("disk_sleep_minutes")
-        if disk_sleep == 0:
+        # Power Nap
+        if has_battery and active.get("powernap") == 1:
             findings.append(
                 Finding(
-                    title="Hard drive sleep is turned off",
+                    title="Power Nap is on while using battery",
                     description=(
-                        "Disk sleep is disabled, so the hard drive will not spin down "
-                        "during idle periods, increasing energy consumption."
+                        "Power Nap lets your Mac do background tasks (like checking "
+                        "email) while it is asleep. This is fine when plugged in, "
+                        "but it uses battery when you are not.\n\n"
+                        "What to do: Open System Settings > Battery > Options and "
+                        "turn off 'Enable Power Nap' if you want to save battery life."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
-                    data={
-                        "check": "disk_sleep_disabled",
-                        "setting": "disksleep",
-                        "value": "0",
-                    },
+                    data={"check": "power_nap_on_battery", "setting": "powernap", "value": "1", "is_battery": True},
+                )
+            )
+        elif (ac if has_battery else active).get("powernap") == 1:
+            findings.append(
+                Finding(
+                    title="Background tasks run while plugged in",
+                    description=(
+                        "Power Nap is enabled. While on AC power this is fine, "
+                        "it allows background tasks during sleep."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "power_nap_enabled", "setting": "powernap", "value": "1", "is_battery": False},
                 )
             )
 
-        # Check Power Nap status
-        powernap = settings.get("powernap")
-        if powernap == 1:
-            if is_on_battery:
-                findings.append(
-                    Finding(
-                        title="Power Nap is on while using battery",
-                        description=(
-                            "Power Nap lets your Mac do background tasks (like checking "
-                            "email) while it is asleep. This is fine when plugged in, "
-                            "but it drains the battery when you are using battery power.\n\n"
-                            "What to do: Open System Settings > Battery > Options and "
-                            "turn off 'Enable Power Nap' if you want to save battery life."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={
-                            "check": "power_nap_on_battery",
-                            "setting": "powernap",
-                            "value": "1",
-                            "is_battery": True,
-                        },
-                    )
+        # Wake for network access (pmset calls it womp)
+        if has_battery and active.get("wakeonlan") == 1:
+            findings.append(
+                Finding(
+                    title="Wake for network access is on on battery",
+                    description=(
+                        "This setting lets your Mac wake up from sleep if it receives "
+                        "a network signal. It can use extra battery.\n\n"
+                        "What to do: Open System Settings > Battery > Options and "
+                        "set 'Wake for network access' to Never if you want to save battery "
+                        "life."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "wake_on_lan_battery", "setting": "womp", "value": "1", "is_battery": True},
                 )
-            else:
-                findings.append(
-                    Finding(
-                        title="Background tasks run while plugged in",
-                        description=(
-                            "Power Nap is enabled. While on AC power this is fine, "
-                            "it allows background tasks during sleep."
-                        ),
-                        severity=Severity.INFO,
-                        category=self.category,
-                        data={
-                            "check": "power_nap_enabled",
-                            "setting": "powernap",
-                            "value": "1",
-                            "is_battery": False,
-                        },
-                    )
+            )
+        elif (ac if has_battery else active).get("wakeonlan") == 1:
+            findings.append(
+                Finding(
+                    title="Mac wakes up for network activity",
+                    description=(
+                        "Wake for network access is enabled. This allows the Mac to wake "
+                        "from sleep when receiving network traffic."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    data={"check": "wake_on_lan_enabled", "setting": "womp", "value": "1", "is_battery": False},
                 )
+            )
 
-        # Check Wake for network access (wake on LAN / WiFi)
-        wake_on_lan = settings.get("wakeonlan")
-        if wake_on_lan == 1:
-            if is_on_battery:
-                findings.append(
-                    Finding(
-                        title="Wake for network access is on on battery",
-                        description=(
-                            "This setting lets your Mac wake up from sleep if it receives "
-                            "a network signal. It can drain the battery on laptops.\n\n"
-                            "What to do: Open System Settings > Battery > Options and "
-                            "turn off 'Wake for network access' if you want to save battery "
-                            "life."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={
-                            "check": "wake_on_lan_battery",
-                            "setting": "wakeonlan",
-                            "value": "1",
-                            "is_battery": True,
-                        },
-                    )
-                )
-            else:
-                findings.append(
-                    Finding(
-                        title="Mac wakes up for network activity",
-                        description=(
-                            "Wake for network access is enabled. This allows the Mac to wake "
-                            "from sleep when receiving network traffic."
-                        ),
-                        severity=Severity.INFO,
-                        category=self.category,
-                        data={
-                            "check": "wake_on_lan_enabled",
-                            "setting": "wakeonlan",
-                            "value": "1",
-                            "is_battery": False,
-                        },
-                    )
-                )
-
-        # Check if prevent sleep when display is off
-        prevent_sleep_display_off = settings.get("disablesleep")
-        if prevent_sleep_display_off == 1:
+        if active.get("disablesleep") == 1 or ac.get("disablesleep") == 1:
             findings.append(
                 Finding(
                     title="Mac stays awake when screen is off",
@@ -203,16 +167,11 @@ class Module(ModuleBase):
                     ),
                     severity=Severity.INFO,
                     category=self.category,
-                    data={
-                        "check": "prevent_sleep_display_off",
-                        "setting": "disablesleep",
-                        "value": "1",
-                    },
+                    data={"check": "prevent_sleep_display_off", "setting": "disablesleep", "value": "1"},
                 )
             )
 
-        # Check hibernation mode
-        hibernation_mode = settings.get("hibernatemode")
+        hibernation_mode = active.get("hibernatemode")
         if hibernation_mode is not None:
             findings.append(
                 Finding(
@@ -223,15 +182,10 @@ class Module(ModuleBase):
                     ),
                     severity=Severity.INFO,
                     category=self.category,
-                    data={
-                        "check": "hibernation_mode",
-                        "setting": "hibernatemode",
-                        "value": hibernation_mode,
-                    },
+                    data={"check": "hibernation_mode", "setting": "hibernatemode", "value": hibernation_mode},
                 )
             )
 
-        # Report scheduled wake/sleep events
         if scheduled_events:
             findings.append(
                 Finding(
@@ -243,22 +197,17 @@ class Module(ModuleBase):
                     ),
                     severity=Severity.INFO,
                     category=self.category,
-                    data={
-                        "check": "scheduled_events",
-                        "event_count": len(scheduled_events),
-                        "events": scheduled_events,
-                    },
+                    data={"check": "scheduled_events", "event_count": len(scheduled_events), "events": scheduled_events},
                 )
             )
 
-        # Report current configuration if no warnings
         if not any(f.severity == Severity.WARNING for f in findings):
             findings.append(
                 Finding(
                     title="Power settings look normal",
                     description=(
-                        "Power management settings appear to be properly configured. "
-                        "Your Mac should sleep correctly and manage energy efficiently."
+                        "Nothing in your power settings stands out. Your Mac should "
+                        "sleep and manage energy normally."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -439,46 +388,44 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _run_pmset(self) -> str:
-        """Run pmset -g and return output."""
+    def _run_pmset(self, cmd: list[str]) -> str:
+        """Run a pmset command; "" if it failed or didn't answer."""
         try:
             result = subprocess.run(
-                ["pmset", "-g"],
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
-            return result.stdout
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError):
             return ""
+        return result.stdout if result.returncode == 0 else ""
 
-    def _run_pmset_sched(self) -> str:
-        """Run pmset -g sched and return output."""
-        try:
-            result = subprocess.run(
-                ["pmset", "-g", "sched"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            return result.stdout
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return ""
+
+def _parse_pmset_custom(output: str) -> dict:
+    """Split `pmset -g custom` into {"battery": {...}, "ac": {...}} setting dicts."""
+    sections: dict[str, list[str]] = {}
+    current = None
+    for line in output.split("\n"):
+        head = line.strip()
+        if head == "Battery Power:":
+            current = "battery"
+            sections[current] = []
+        elif head == "AC Power:":
+            current = "ac"
+            sections[current] = []
+        elif current and head:
+            sections[current].append(line)
+    return {name: _parse_pmset("\n".join(lines)) for name, lines in sections.items()}
 
 
 def _parse_pmset(output: str) -> dict:
     """Parse pmset -g output and extract power settings."""
     settings = {}
 
-    # Check if on battery power
-    if "Currently in use:" in output:
-        if "Battery Power" in output:
-            settings["is_on_battery"] = True
-        else:
-            settings["is_on_battery"] = False
-
     # Parse display sleep (displaysleep)
-    display_match = re.search(r"displaysleep\s+(\d+)", output)
+    display_match = re.search(r"^\s*displaysleep\s+(\d+)", output, re.MULTILINE)
     if display_match:
         settings["display_sleep_minutes"] = int(display_match.group(1))
 
@@ -498,7 +445,7 @@ def _parse_pmset(output: str) -> dict:
         settings["powernap"] = int(powernap_match.group(1))
 
     # Parse Wake on LAN (wakeonlan)
-    wakeonlan_match = re.search(r"wakeonlan\s+(\d+)", output)
+    wakeonlan_match = re.search(r"^\s*(?:womp|wakeonlan)\s+(\d+)", output, re.MULTILINE)
     if wakeonlan_match:
         settings["wakeonlan"] = int(wakeonlan_match.group(1))
 

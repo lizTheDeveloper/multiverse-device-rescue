@@ -1,3 +1,4 @@
+import re
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,7 @@ class Module(ModuleBase):
         "security.safari_extensions.extension_bloat",
         "security.safari_extensions.content_blockers_enabled",
         "security.safari_extensions.content_blockers_disabled",
+        "security.safari_extensions.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -57,15 +59,53 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for Safari app extensions via pluginkit
-        app_extensions = self._check_safari_app_extensions()
+        # Check for Safari app and web extensions via pluginkit
+        failed_queries = []
+        ext_entries = []
+        for kind in ("com.apple.Safari.extension", "com.apple.Safari.web-extension"):
+            entries = self._pluginkit(kind)
+            if entries is None:
+                failed_queries.append(kind)
+            else:
+                ext_entries.extend(entries)
+        blocker_entries = self._pluginkit("com.apple.Safari.content-blocker")
+        if blocker_entries is None:
+            failed_queries.append("com.apple.Safari.content-blocker")
+
+        if len(failed_queries) == 3:
+            return CheckResult(
+                module_name=self.name,
+                findings=findings,
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't ask macOS for the list of Safari extensions "
+                    "(pluginkit didn't answer), so extensions weren't checked."
+                ),
+            )
+        if failed_queries:
+            findings.append(
+                Finding(
+                    title="Part of the Safari extension check couldn't run",
+                    description=(
+                        "macOS didn't answer when asked for some kinds of Safari "
+                        "extensions, so the list below may be incomplete."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.safari_extensions.couldnt_check",
+                    data={"check": "couldnt_check", "failed": failed_queries},
+                )
+            )
+
+        app_extensions = sorted({name for _flag, name in ext_entries})
+        active_extensions = {name for flag, name in ext_entries if flag != "-"}
         if app_extensions:
             findings.append(
                 Finding(
                     title=f"Safari add-ons installed: {len(app_extensions)}",
                     description=(
                         f"Found {len(app_extensions)} Safari extension(s): "
-                        f"{', '.join(sorted(app_extensions))}. "
+                        f"{', '.join(app_extensions)}. "
                         "Review these extensions regularly to ensure they are trusted "
                         "and necessary. Malicious extensions can cause popups, redirects, and slowness."
                     ),
@@ -76,13 +116,13 @@ class Module(ModuleBase):
                 )
             )
 
-            # Flag WARNING if too many extensions (>5)
-            if len(app_extensions) > 5:
+            # Flag WARNING if too many extensions are switched on (>5)
+            if len(active_extensions) > 5:
                 findings.append(
                     Finding(
-                        title=f"Many Safari extensions installed: {len(app_extensions)}",
+                        title=f"Many Safari extensions installed: {len(active_extensions)}",
                         description=(
-                            f"You have {len(app_extensions)} Safari extensions installed. "
+                            f"You have {len(active_extensions)} Safari extensions switched on. "
                             "Having many extensions can slow down your browser and increase "
                             "the chance that one of them is causing problems.\n\n"
                             "What to do: Open Safari, go to Settings > Extensions, and "
@@ -91,12 +131,14 @@ class Module(ModuleBase):
                         severity=Severity.WARNING,
                         category=self.category,
                         code="security.safari_extensions.extension_bloat",
-                        data={"check": "extension_bloat", "count": len(app_extensions)},
+                        data={"check": "extension_bloat", "count": len(active_extensions)},
                     )
                 )
 
         # Check if Safari content blockers are enabled
-        content_blockers_enabled = self._check_content_blockers_enabled()
+        content_blockers_enabled = None
+        if blocker_entries:
+            content_blockers_enabled = any(flag != "-" for flag, _ in blocker_entries)
         if content_blockers_enabled:
             findings.append(
                 Finding(
@@ -116,15 +158,13 @@ class Module(ModuleBase):
                 Finding(
                     title="Safari content blockers are off",
                     description=(
-                        "Safari's built-in content blockers are currently turned off. "
-                        "These blockers help protect your privacy by stopping ads and "
-                        "tracking scripts, and they can also make pages load faster. Turning "
-                        "them on is a simple way to improve your browsing experience.\n\n"
-                        "What to do: Open Safari, go to Settings > Extensions, and look "
-                        "for a content blocker app. If you have one installed, turn it "
-                        "on. If not, you can ignore this."
+                        "Content blocker apps are installed but all of them are switched "
+                        "off. Content blockers stop ads and tracking scripts. This is your "
+                        "choice to make and is not a problem.\n\n"
+                        "What to do: If you want one on, open Safari, go to Settings > "
+                        "Extensions and turn it on. Otherwise you can ignore this."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.safari_extensions.content_blockers_disabled",
                     data={"check": "content_blockers", "enabled": False},
@@ -232,65 +272,30 @@ class Module(ModuleBase):
         except Exception:
             return []
 
-    def _check_safari_app_extensions(self) -> list[str]:
-        """Check Safari app extensions via pluginkit.
+    _LINE_RE = re.compile(r"^([+\-!?]?)\s*([A-Za-z0-9._-]+)\(")
 
-        Returns list of extension bundle identifiers.
-        Returns [] on any error.
+    def _pluginkit(self, kind: str) -> list[tuple[str, str]] | None:
+        """Run `pluginkit -mAD -p <kind>`.
+
+        Returns (flag, bundle id) pairs, where flag "-" means switched off, or
+        None if pluginkit didn't answer. Real output looks like
+        "     org.example.App.Extension(5.0.1)" (empty when there are none).
         """
         try:
             result = subprocess.run(
-                ["pluginkit", "-mAD", "-p", "com.apple.Safari.extension"],
+                ["pluginkit", "-mAD", "-p", kind],
                 capture_output=True,
                 text=True,
+                timeout=20,
+                stdin=subprocess.DEVNULL,
             )
-            if result.returncode != 0:
-                return []
-
-            extensions = []
-            for line in result.stdout.strip().split("\n"):
-                if not line:
-                    continue
-                # pluginkit output format: "/path/to/bundle - (extension description)"
-                # We extract just the bundle identifier/name
-                # Typical format: "/path/com.example.extension - com.apple.Safari.extension"
-                if line.startswith("/"):
-                    # Extract the last path component or relevant name
-                    parts = line.split()
-                    if parts:
-                        # Take the full path and extract just the bundle name
-                        path_part = parts[0]
-                        # Get the last component of the path (usually the bundle name)
-                        bundle_name = path_part.split("/")[-1]
-                        if bundle_name:
-                            extensions.append(bundle_name)
-
-            return extensions
-        except OSError:
-            return []
-        except Exception:
-            return []
-
-    def _check_content_blockers_enabled(self) -> bool | None:
-        """Check if Safari content blockers are enabled.
-
-        Returns True if at least one content blocker extension is found and active.
-        Returns None if unable to determine (no extensions found or error).
-        """
-        try:
-            result = subprocess.run(
-                ["pluginkit", "-mAD", "-p", "com.apple.Safari.content-blocker"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                # Non-zero return typically means nothing found or error
-                return None
-
-            # If there's any output with extensions, content blockers exist
-            has_content_blockers = bool(result.stdout.strip())
-            return has_content_blockers if has_content_blockers else None
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
-        except Exception:
+        if result.returncode != 0:
             return None
+        entries = []
+        for line in result.stdout.splitlines():
+            m = self._LINE_RE.match(line)
+            if m:
+                entries.append((m.group(1), m.group(2)))
+        return entries
