@@ -369,9 +369,9 @@ def test_readable_sudoers_has_no_couldnt_check():
     assert not any(f.code.endswith(".couldnt_check") for f in result.findings)
 
 
-def test_password_required_is_the_normal_answer_not_a_failure():
-    """Real macOS 26: `sudo -n -l` -> "sudo: a password is required" (exit 1) when no
-    NOPASSWD rule applies. That is evidence of no password-free rule, not a gap."""
+def test_password_required_is_not_proof_of_a_clean_config():
+    """Real macOS 26: `sudo -n -l` -> "sudo: a password is required" (exit 1). That
+    only means the rules can't be listed without a password."""
     mod = _get_module()
 
     def fake_run(cmd, **kwargs):
@@ -383,11 +383,31 @@ def test_password_required_is_the_normal_answer_not_a_failure():
 
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
-    c = [f for f in result.findings if f.code.endswith(".couldnt_check")]
-    assert c and "sudoers" not in c[0].description.lower().split("could not read")[1].split("not the same")[0]
-    assert "admin password stays valid" in c[0].description
-    assert "needs an administrator password" not in c[0].description
+    c = next(f for f in result.findings if f.code.endswith(".couldnt_check"))
+    assert "/etc/sudoers.d" in c.description
+    assert "not the same as a clean result" in c.description
     assert not any(f.severity != Severity.INFO for f in result.findings)
+
+
+def _listing(timeout):
+    return ("Matching Defaults entries for me on host:\n    !visiblepw, "
+            f"timestamp_timeout={timeout}\n\nUser me may run the following commands on host:\n    (ALL) ALL\n")
+
+
+def test_negative_timestamp_timeout_is_the_most_severe_case():
+    mod = _get_module()
+    for value, sev in (("-1", Severity.WARNING), ("0", Severity.INFO), ("15", Severity.INFO),
+                       ("30", Severity.INFO), ("45", Severity.WARNING)):
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["sudo", "-n", "-l"]:
+                return _make_subprocess_result(stdout=_listing(value))
+            return _make_subprocess_result(returncode=1)
+        with patch("subprocess.run", side_effect=fake_run):
+            result = mod.check(_make_profile())
+        f = next(f for f in result.findings if f.data.get("check_type") in ("timestamp_long", "timestamp_ok"))
+        assert f.severity == sev, value
+        if value == "-1":
+            assert "never" in f.title and "expires" in f.title
 
 
 def test_nopasswd_all_found_via_sudo_l_including_sudoers_d():

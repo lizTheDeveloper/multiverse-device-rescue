@@ -231,6 +231,15 @@ class Module(ModuleBase):
         try:
             # Read sudoers file
             sudoers_content = self._sudo_rules_text()
+            if self._list_state == "password":
+                # "a password is required" only means this account's rules can't be
+                # listed without one; it does not show what /etc/sudoers contains.
+                self._not_checked.append(
+                    "the sudo rules in /etc/sudoers and /etc/sudoers.d (macOS only "
+                    "lists them to an administrator, so any password-free rules could "
+                    "not be ruled in or out)"
+                )
+                return findings
             if sudoers_content is None:
                 self._not_checked.append(
                     "the list of commands that run without a password (sudo's answer was unclear)"
@@ -331,12 +340,30 @@ class Module(ModuleBase):
                 m = re.search(r"timestamp_timeout=(-?[\d.]+)", line)
                 if m:
                     timeout_value = float(m.group(1))
-                    return self._timeout_finding(int(timeout_value))
+                    return self._timeout_finding(int(timeout_value) if timeout_value >= 0 else -1)
             return None
         except Exception:
             return None
 
     def _timeout_finding(self, timeout: int) -> Finding:
+        if timeout < 0:
+            return Finding(
+                title="Your admin password never expires once entered",
+                description=(
+                    "Your sudo settings say a negative timeout, which means that after "
+                    "you enter your admin password once, your Mac never asks for it "
+                    "again in that Terminal session until you log out. Anyone or "
+                    "anything using that session can then run admin commands without "
+                    "a password.\n\n"
+                    "What to do: If you didn't set this yourself, ask a trusted "
+                    "tech-savvy person to look at the 'timestamp_timeout' line in "
+                    "your sudo settings (sudo visudo)."
+                ),
+                severity=Severity.WARNING,
+                category=self.category,
+                code="security.sudo_config_audit.timestamp_long",
+                data={"check_type": "timestamp_long", "timeout_minutes": timeout},
+            )
         if timeout > 30:
             return Finding(
                 title=(
