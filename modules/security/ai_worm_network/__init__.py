@@ -130,7 +130,7 @@ class Module(ModuleBase):
 
         familiar_hits = []
         unreadable = []
-        for hit in self._check_beaconing(profile):
+        for hit in self._merge_by_program(self._check_beaconing(profile)):
             if hit.get("familiar"):
                 familiar_hits.append(hit)
                 continue
@@ -146,7 +146,7 @@ class Module(ModuleBase):
                     Finding(
                         title=f"{name} is running, but its program file is gone",
                         description=(
-                            f"{name} is still running and has a connection open to "
+                            f"{name} is still running and has connection(s) open to "
                             f"{hit.get('dest')}, but its program file is no longer on disk. "
                             "This usually happens when an app updates itself while it is "
                             "open; restarting it clears this. If you don't recognise "
@@ -167,6 +167,8 @@ class Module(ModuleBase):
                             "pid": hit.get("pid"),
                             "process": name,
                             "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
                             "binary": None,
                             "program_deleted": True,
                             "interval_seconds": hit.get("interval_seconds"),
@@ -213,6 +215,8 @@ class Module(ModuleBase):
                             "pid": hit.get("pid"),
                             "process": hit.get("process"),
                             "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
                         },
@@ -224,8 +228,8 @@ class Module(ModuleBase):
                     Finding(
                         title=f"Steady connection: {hit.get('process')} to {hit.get('dest')}",
                         description=(
-                            f"Process {hit.get('process')} (pid {hit.get('pid')}) kept a "
-                            f"connection to {hit.get('dest')} open between two checks "
+                            f"Process {hit.get('process')} (pid {', '.join(str(p) for p in hit.get('pids') or [hit.get('pid')])}) kept "
+                            f"connection(s) to {hit.get('dest')} open between two checks "
                             f"~{hit.get('interval_seconds')}s apart. Developer tools, "
                             f"AI coding assistants and many apps do this routinely. "
                             f"{where}"
@@ -241,6 +245,8 @@ class Module(ModuleBase):
                             "pid": hit.get("pid"),
                             "process": hit.get("process"),
                             "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
                         },
@@ -597,6 +603,31 @@ class Module(ModuleBase):
         "/node_modules/.bin/",
     )
 
+    @staticmethod
+    def _merge_by_program(hits: list[dict]) -> list[dict]:
+        """One entry per program: connections of the same program (same name and
+        location state) are merged, keeping every destination and pid."""
+        merged: dict[tuple, dict] = {}
+        for h in hits:
+            if h.get("familiar"):
+                key = ("familiar", h.get("process"), h.get("pid"), h.get("dest"))
+            else:
+                key = (
+                    h.get("process"), h.get("binary"), h.get("odd_location"),
+                    h.get("location_unknown"), h.get("program_deleted"),
+                )
+            if key not in merged:
+                merged[key] = {**h, "dests": [], "pids": []}
+            m = merged[key]
+            if h.get("dest") and h["dest"] not in m["dests"]:
+                m["dests"].append(h["dest"])
+            if h.get("pid") is not None and h["pid"] not in m["pids"]:
+                m["pids"].append(h["pid"])
+        for m in merged.values():
+            if m["dests"]:
+                m["dest"] = ", ".join(m["dests"])
+        return list(merged.values())
+
     def _resolve_binary_path(self, pid: int) -> str | None:
         """Executable path as reported by the kernel, with symlinks resolved.
 
@@ -606,6 +637,9 @@ class Module(ModuleBase):
         try:
             exe = f"/proc/{int(pid)}/exe"
             if os.path.islink(exe):
+                target = os.readlink(exe)
+                if target.endswith(" (deleted)"):
+                    return None  # the file is gone; _missing_binary_state says "deleted"
                 return os.path.realpath(exe)
         except (OSError, ValueError):
             pass

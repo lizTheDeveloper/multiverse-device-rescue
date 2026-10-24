@@ -352,3 +352,46 @@ def test_beacon_binary_in_tmp_stays_warning():
         result = mod.check(_make_profile())
     f = [x for x in result.findings if x.data.get("check") == "beaconing_detected"]
     assert f[0].severity == Severity.WARNING
+
+
+def test_linux_proc_exe_deleted_suffix_is_a_deleted_program_not_a_path():
+    # On Linux /proc/<pid>/exe points at "/path (deleted)" when the file was removed.
+    mod = _get_module()
+    target = "/home/me/.claude/bin/claude (deleted)"
+    with patch("os.path.islink", return_value=True), \
+         patch("os.readlink", return_value=target):
+        assert mod._resolve_binary_path(4242) is None
+        with patch("os.kill"):
+            assert mod._missing_binary_state(4242) == "deleted"
+
+
+def test_linux_deleted_allowlisted_name_is_warning_not_familiar_info():
+    mod = _get_module()
+    target = "/usr/local/bin/git (deleted)"
+    with patch.object(mod, "_get_connection_records", return_value=[_rec("git", 7, "5.78.101.158")]), \
+         patch("time.sleep"), patch("os.path.islink", return_value=True), \
+         patch("os.readlink", return_value=target), patch("os.kill"):
+        hits = mod._check_beaconing(_make_profile())
+    assert hits[0]["program_deleted"] is True and hits[0]["familiar"] is False
+    f = _beacon_findings(hits, mod)
+    assert f[0].severity == Severity.WARNING
+
+
+def test_one_finding_per_program_lists_all_its_destinations():
+    mod = _get_module()
+    hits = [
+        {"process": "2.1.301", "pid": 1, "dest": "160.79.104.10:443", "binary": None,
+         "odd_location": False, "location_unknown": False, "program_deleted": True,
+         "familiar": False, "interval_seconds": 5},
+        {"process": "2.1.301", "pid": 1, "dest": "34.149.66.165:443", "binary": None,
+         "odd_location": False, "location_unknown": False, "program_deleted": True,
+         "familiar": False, "interval_seconds": 5},
+        {"process": "2.1.301", "pid": 2, "dest": "160.79.104.10:443", "binary": None,
+         "odd_location": False, "location_unknown": False, "program_deleted": True,
+         "familiar": False, "interval_seconds": 5},
+    ]
+    f = _beacon_findings(hits, mod)
+    assert len(f) == 1
+    assert "160.79.104.10:443" in f[0].description and "34.149.66.165:443" in f[0].description
+    assert f[0].data["dests"] == ["160.79.104.10:443", "34.149.66.165:443"]
+    assert f[0].data["pids"] == [1, 2]
