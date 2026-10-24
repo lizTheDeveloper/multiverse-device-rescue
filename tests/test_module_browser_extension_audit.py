@@ -267,3 +267,29 @@ def test_failed_pluginkit_is_reported_not_silent(tmp_path):
             patch("subprocess.run", return_value=_make_subprocess_result(returncode=1)):
         result = mod.check(_make_profile())
     assert any(f.code == "security.browser_extension_audit.couldnt_check" for f in result.findings)
+
+
+def test_dollar_placeholders_in_names_are_filled_from_locales(tmp_path):
+    """Real Web Scraper: message "$webScraper$ - Free Web Scraping", placeholder content "Web Scraper"."""
+    _chromium_ext(tmp_path, "Google/Chrome", "Default", "w" * 32,
+                  {"name": "__MSG_extName__", "default_locale": "en"},
+                  locales={"en": {"extName": {"message": "$webScraper$ - Free Web Scraping",
+                                              "placeholders": {"webScraper": {"content": "Web Scraper"}}}}})
+    _chromium_ext(tmp_path, "Google/Chrome", "Default", "v" * 32,
+                  {"name": "__MSG_extName__", "default_locale": "en"},
+                  locales={"en": {"extName": {"message": "$missing$ tool"}}})
+    mod = _get_module()
+    with patch.object(Path, "home", return_value=tmp_path):
+        found = mod._scan_chrome_extensions()
+    assert found["w" * 32]["name"] == "Web Scraper - Free Web Scraping"
+    assert "$" not in found["v" * 32]["name"]
+
+
+def test_highest_version_folder_is_read_numerically(tmp_path):
+    base = tmp_path / "Library/Application Support/Google/Chrome/Default/Extensions" / ("z" * 32)
+    for ver, name in (("9.1.0_0", "Old Name"), ("10.0.0_0", "New Name")):
+        (base / ver).mkdir(parents=True)
+        (base / ver / "manifest.json").write_text(_json.dumps({"name": name}))
+    mod = _get_module()
+    with patch.object(Path, "home", return_value=tmp_path):
+        assert mod._scan_chrome_extensions()["z" * 32]["name"] == "New Name"

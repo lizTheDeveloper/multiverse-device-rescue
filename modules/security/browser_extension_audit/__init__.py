@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -428,7 +429,7 @@ class Module(ModuleBase):
         ext_id = ext_dir.name
         try:
             version_dirs = sorted(
-                (d for d in ext_dir.iterdir() if d.is_dir()), key=lambda d: d.name
+                (d for d in ext_dir.iterdir() if d.is_dir()), key=lambda d: _version_key(d.name)
             )
         except OSError:
             return None
@@ -469,7 +470,18 @@ class Module(ModuleBase):
                 )
                 for k, v in messages.items():
                     if k.lower() == key and isinstance(v, dict) and v.get("message"):
-                        return str(v["message"])
+                        text = str(v["message"])
+                        placeholders = v.get("placeholders") or {}
+
+                        def fill(m):
+                            ph = placeholders.get(m.group(1)) or {}
+                            for pk, pv in placeholders.items():
+                                if pk.lower() == m.group(1).lower():
+                                    ph = pv
+                            return str(ph.get("content", m.group(0))) if isinstance(ph, dict) else m.group(0)
+
+                        text = re.sub(r"\$([A-Za-z0-9_@]+)\$", fill, text)
+                        return text if "$" not in text else ext_id
             except (OSError, ValueError, AttributeError):
                 continue
         return ext_id
@@ -628,3 +640,8 @@ class Module(ModuleBase):
             ),
         }
         return instructions.get(browser, "Go to your browser's extension/add-ons settings and remove the extension.")
+
+
+def _version_key(name: str):
+    """Sort '9.1.0_0' before '10.0.0_0' by comparing numbers, not text."""
+    return tuple(int(n) for n in re.findall(r"\d+", name))
