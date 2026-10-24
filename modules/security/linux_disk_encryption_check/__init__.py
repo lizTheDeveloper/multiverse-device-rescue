@@ -15,6 +15,7 @@ using them is not wrongly reported as unencrypted.
 The check never asks for, stores, or displays a passphrase or recovery key.
 """
 
+import re
 from pathlib import Path
 
 from rescue.command import run
@@ -212,18 +213,43 @@ class Module(ModuleBase):
         The second element distinguishes "asked, found none" from "could not
         ask" — the difference between a real answer and no answer.
         """
-        result = run(["lsblk", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINT", "-P"], timeout=_TIMEOUT)
+        result = run(
+            ["lsblk", "-o", "NAME,KNAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT", "-P"], timeout=_TIMEOUT
+        )
         if result.error is None and result.returncode == 0 and result.stdout.strip():
-            encrypted: set[str] = set()
+            rows = []
             for line in result.stdout.splitlines():
-                fields = dict(
-                    part.split("=", 1) for part in line.split() if "=" in part
-                )
-                name = fields.get("NAME", "").strip('"')
-                fstype = fields.get("FSTYPE", "").strip('"')
-                type_ = fields.get("TYPE", "").strip('"')
-                if fstype.startswith("crypto_LUKS") or type_ == "crypt":
-                    encrypted.add(name)
+                # lsblk -P prints KEY="value" pairs; values may contain spaces
+                fields = {k: v for k, v in re.findall(r'(\w+)="([^"]*)"', line)}
+                if fields:
+                    rows.append(fields)
+            by_kname = {r.get("KNAME") or r.get("NAME", ""): r for r in rows}
+
+            def is_crypt(row: dict) -> bool:
+                return row.get("FSTYPE", "").startswith("crypto_LUKS") or row.get("TYPE") == "crypt"
+
+            def on_encrypted_layer(row: dict) -> bool:
+                """Encrypted itself, or stacked on an encrypted device (LVM or a
+                partition on LUKS: root is /dev/mapper/vg-root, whose parent is
+                the crypt device, so the name alone says nothing)."""
+                seen = set()
+                while row is not None:
+                    if is_crypt(row):
+                        return True
+                    parent = row.get("PKNAME", "")
+                    if not parent or parent in seen:
+                        return False
+                    seen.add(parent)
+                    row = by_kname.get(parent)
+                return False
+
+            encrypted: set[str] = set()
+            for row in rows:
+                if on_encrypted_layer(row):
+                    encrypted.add(row.get("NAME", ""))
+                    if row.get("KNAME"):
+                        encrypted.add(row["KNAME"])
+            encrypted.discard("")
             return encrypted, True
 
         # Fallback: a mounted LUKS volume always appears under /dev/mapper.
