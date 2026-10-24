@@ -77,16 +77,28 @@ _WIN_EXTENSION_DIRS = [
 
 
 # Ports from here up are picked fresh by the operating system each time a
-# program starts (Apple's rapportd and symptomsd, for instance), so a different
-# one each run is normal and is recorded as a single "high port" entry.
+# program starts, so the same program shows a different one each run. A
+# listener there is recorded by program name ("<host>.(high port) rapportd"),
+# so a new program listening on a high port is still new. When the program is
+# unknown (it runs as another account), the raw port is kept and a new one is
+# reported at info level only, since those change on every boot.
 _EPHEMERAL_PORT_START = 49152
 
 
-def _normalise_listener(token: str) -> str:
-    """'*.52703' / '0.0.0.0:52703' -> '<host>.(high port)' for OS-chosen ports."""
-    port = re.split(r"[.:]", token)[-1]
-    if port.isdigit() and int(port) >= _EPHEMERAL_PORT_START:
-        return f"{token[: -len(port) - 1]}.(high port)"
+def _port_of(token: str) -> str:
+    return re.split(r"[.:]", token)[-1]
+
+
+def _is_high_port(token: str) -> bool:
+    port = _port_of(token)
+    return port.isdigit() and int(port) >= _EPHEMERAL_PORT_START
+
+
+def _normalise_listener(token: str, programs: dict | None = None) -> str:
+    """'*.52703' -> '*.(high port) rapportd' when the program is known."""
+    port = _port_of(token)
+    if _is_high_port(token) and programs and port in programs:
+        return f"{token[: -len(port) - 1]}.(high port) {programs[port]}"
     return token
 
 
@@ -347,6 +359,7 @@ class Module(ModuleBase):
         if not result.ok:
             return []
 
+        programs = self._listener_programs()
         ports = set()
         for line in result.stdout.splitlines():
             parts = line.split()
@@ -359,9 +372,27 @@ class Module(ModuleBase):
                 continue
             for token in parts[1:]:
                 if (":" in token or "." in token) and any(c.isdigit() for c in token):
-                    ports.add(_normalise_listener(token))
+                    ports.add(_normalise_listener(token, programs))
                     break
         return sorted(ports)
+
+    def _listener_programs(self) -> dict:
+        """port -> program name for listeners this account can see (lsof shows
+        only the person's own programs without admin rights)."""
+        result = run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=_COMMAND_TIMEOUT
+        )
+        programs: dict = {}
+        if not result.ok:
+            return programs
+        for line in result.stdout.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 9 or "(LISTEN)" not in line:
+                continue
+            name = parts[8]
+            if ":" in name:
+                programs[name.rsplit(":", 1)[1]] = parts[0].replace("\\x20", " ")
+        return programs
 
     def _extension_dirs(self, profile: SystemProfile) -> list[str]:
         if self.extension_dirs is not None:
@@ -492,11 +523,39 @@ class Module(ModuleBase):
                 # raw entries; compare both sides in the same form. A program
                 # listening only on this computer (localhost) cannot be reached
                 # from the network, so a new one is not reported here.
-                before = {_normalise_listener(p) for p in before}
-                after = {
-                    _normalise_listener(p) for p in after if not _is_loopback_listener(p)
+                after = {p for p in after if not _is_loopback_listener(p)}
+                # Baselines saved when every high port was one "(high port)"
+                # entry cover named high-port listeners on that host.
+                legacy = {p for p in before if p.endswith(".(high port)")}
+                before = before | {
+                    a for a in after
+                    if "(high port)" in a and a.split(".(high port)")[0] + ".(high port)" in legacy
                 }
             added = sorted(after - before)
+            unattributed = []
+            if key == "listening_ports":
+                unattributed = [a for a in added if " " not in a and _is_high_port(a)]
+                added = [a for a in added if a not in unattributed]
+                if unattributed:
+                    findings.append(
+                        Finding(
+                            title=f"{len(unattributed)} new high-numbered port(s) since {when}",
+                            description=(
+                                "These ports are open on a program this check could not "
+                                "name (it runs under another account). High-numbered "
+                                "ports change every restart, so this is usually normal:\n\n"
+                                + "\n".join(f"  {item}" for item in unattributed)
+                            ),
+                            severity=Severity.INFO,
+                            category=self.category,
+                            code=code,
+                            data={
+                                "check": "new_listening_port_unattributed",
+                                "added": unattributed,
+                                "baseline_captured_at": when,
+                            },
+                        )
+                    )
             if not added:
                 continue
             findings.append(

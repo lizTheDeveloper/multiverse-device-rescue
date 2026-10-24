@@ -309,38 +309,55 @@ Address          Type   Recv-Q Send-Q            Inode             Conn         
 """
 
 
-def test_listening_ports_ignore_unix_sockets_and_collapse_ephemeral_ports(mod):
+def _run_ports(netstat, lsof=""):
     def run(args, **kw):
         if args[0] == "netstat":
-            return _Result(ok=True, stdout=_NETSTAT_MAC)
+            return _Result(ok=True, stdout=netstat)
+        if args[0] == "lsof":
+            return _Result(ok=bool(lsof), stdout=lsof)
         return _Result(ok=False)
+    return run
 
-    with patch.object(_module_object(mod), "run", side_effect=run):
+
+_LSOF = (
+    "COMMAND     PID  USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+    "rapportd    620 me    4u  IPv4 0x1      0t0  TCP *:62628 (LISTEN)\n"
+    "node        100 me   10u  IPv6 0x2      0t0  TCP *:8765 (LISTEN)\n"
+)
+
+
+def test_listening_ports_ignore_unix_sockets_and_key_high_ports_by_program(mod):
+    with patch.object(_module_object(mod), "run", side_effect=_run_ports(_NETSTAT_MAC, _LSOF)):
         ports = mod._capture_listening_ports(_make_profile())
     assert not any("Listeners" in p or "launchd" in p for p in ports)
     assert "*.8765" in ports
-    # Ports above 49151 are picked fresh by the OS at each launch.
-    assert not any(p.endswith(".62628") or p.endswith(".52703") for p in ports)
-    assert len([p for p in ports if "high port" in p]) == 1
+    assert "*.(high port) rapportd" in ports
+    assert "*.62628" not in ports
+    # the one with no visible program keeps its raw port
+    assert "*.52703" in ports
 
 
-def test_new_ephemeral_or_localhost_listener_is_not_a_new_port_finding(mod):
-    def before(args, **kw):
-        if args[0] == "netstat":
-            return _Result(ok=True, stdout="tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.52703 *.* LISTEN\n")
-        return _Result(ok=False)
+def test_new_program_on_a_high_port_is_reported_next_to_an_existing_one(mod):
+    before = "tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.52703 *.* LISTEN\n"
+    after = before + "tcp4 0 0 *.55555 *.* LISTEN\n"
+    lsof_before = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nrapportd 6 me 4u IPv4 0x1 0t0 TCP *:52703 (LISTEN)\n"
+    lsof_after = lsof_before + "backdoor 7 me 4u IPv4 0x2 0t0 TCP *:55555 (LISTEN)\n"
+    _check(mod, _run_ports(before, lsof_before))
+    result = _check(mod, _run_ports(after, lsof_after))
+    finding = _finding(result, "new_listening_port")
+    assert finding is not None and finding.severity == Severity.WARNING
+    assert "*.(high port) backdoor" in finding.data["added"]
 
-    def after(args, **kw):
-        if args[0] == "netstat":
-            return _Result(
-                ok=True,
-                stdout=(
-                    "tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.61111 *.* LISTEN\n"
-                    "tcp4 0 0 127.0.0.1.3000 *.* LISTEN\n"
-                ),
-            )
-        return _Result(ok=False)
 
-    _check(mod, before)
-    result = _check(mod, after)
+def test_unattributed_new_high_port_is_info_not_warning(mod):
+    _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\n"))
+    result = _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\ntcp6 0 0 *.61111 *.* LISTEN\n"))
+    assert _finding(result, "new_listening_port") is None
+    info = _finding(result, "new_listening_port_unattributed")
+    assert info is not None and info.severity == Severity.INFO
+
+
+def test_localhost_listener_is_not_a_new_port_finding(mod):
+    _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\n"))
+    result = _check(mod, _run_ports("tcp46 0 0 *.8765 *.* LISTEN\ntcp4 0 0 127.0.0.1.3000 *.* LISTEN\n"))
     assert _finding(result, "new_listening_port") is None
