@@ -34,22 +34,28 @@ class Module(ModuleBase):
 
         findings = []
 
-        # If no pagefile data, try to get at least basic info
-        if not pagefile_info.get("settings") and not pagefile_info.get("usage"):
-            return CheckResult(module_name=self.name, findings=findings)
+        if pagefile_info is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows did not report its paging file settings, so the pagefile "
+                    "was not checked."
+                ),
+            )
 
         pagefile_settings = pagefile_info.get("settings", {})
         pagefile_usage = pagefile_info.get("usage", {})
 
-        # Check if pagefile is disabled
+        # No paging file in use at all
         if pagefile_settings.get("disabled", False):
             findings.append(
                 Finding(
                     title="Your computer's extra memory (pagefile) is turned off",
                     description=(
                         "Your computer uses a file on your hard drive as extra memory "
-                        "when your physical RAM runs out. This file is currently turned "
-                        "off.\n\n"
+                        "when your physical RAM runs out. Windows reports no such file "
+                        "in use right now.\n\n"
                         "This means that if you open too many programs at once, your computer "
                         "might freeze or crash because it runs out of memory.\n\n"
                         "What to do: Type 'Advanced system settings' in the Start menu, "
@@ -63,35 +69,39 @@ class Module(ModuleBase):
                 )
             )
         else:
-            # Get pagefile size in MB
+            # Current size of the paging file in MB (what Windows has allocated)
             pagefile_size_mb = pagefile_settings.get("size_mb", 0)
             pagefile_location = pagefile_settings.get("location", "Unknown")
+            manual_max_mb = pagefile_settings.get("manual_max_mb")
 
-            # Check if pagefile is too small for machines with <8GB RAM
-            if total_ram_mb < 8192 and pagefile_size_mb < total_ram_mb:
+            # A system-managed pagefile (the default) sizes itself, so only a
+            # manually set maximum below RAM on a small machine is worth a note.
+            if (
+                total_ram_mb < 8192
+                and manual_max_mb is not None
+                and 0 < manual_max_mb < total_ram_mb
+            ):
                 findings.append(
                     Finding(
                         title=(
-                            f"Your extra memory file is smaller than your RAM ({pagefile_size_mb}MB "
+                            f"Your extra memory file is set smaller than your RAM ({manual_max_mb}MB "
                             f"vs {total_ram_mb}MB)"
                         ),
                         description=(
                             f"Your computer has {total_ram_mb}MB of physical memory, but "
-                            f"the file it uses for extra memory is only {pagefile_size_mb}MB.\n\n"
-                            "On computers with less than 8GB of RAM, this file should "
-                            "usually be at least as big as your physical memory. If it's "
-                            "too small, your computer might crash when you try to do "
-                            "heavy tasks.\n\n"
+                            f"someone set the maximum size of its extra memory file to {manual_max_mb}MB.\n\n"
+                            "On computers with less than 8GB of RAM, a small fixed limit "
+                            "can make programs crash when memory runs low.\n\n"
                             "What to do: Type 'Advanced system settings' in the Start menu, "
-                        "then choose Performance Settings > Advanced > Virtual memory > "
-                        "Change, and tick 'Automatically manage paging file size for all "
-                        "drives'."
+                            "then choose Performance Settings > Advanced > Virtual memory > "
+                            "Change, and tick 'Automatically manage paging file size for all "
+                            "drives'."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "type": "pagefile_too_small",
-                            "pagefile_mb": pagefile_size_mb,
+                            "pagefile_mb": manual_max_mb,
                             "ram_mb": total_ram_mb,
                         },
                     )
@@ -227,130 +237,94 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_pagefile_info(self) -> dict:
-        """Get pagefile settings, usage, and drive info via PowerShell."""
-        info = {
-            "settings": {},
-            "usage": {},
+    def _get_pagefile_info(self) -> dict | None:
+        """Paging file facts from one PowerShell query; None if Windows didn't answer.
+
+        Win32_PageFileUsage has a row per paging file in use (size = AllocatedBaseSize,
+        in MB). Win32_PageFileSetting only has rows for manually configured files, so
+        its absence is the normal system-managed state, not "size 0".
+        """
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$cs = Get-CimInstance Win32_ComputerSystem; "
+            "$set = @(Get-CimInstance Win32_PageFileSetting); "
+            "$use = @(Get-CimInstance Win32_PageFileUsage); "
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([pscustomobject]@{ "
+            "Auto = [bool]$cs.AutomaticManagedPagefile; "
+            "Settings = @($set | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; "
+            "InitialSize = [int]$_.InitialSize; MaximumSize = [int]$_.MaximumSize } }); "
+            "Usage = @($use | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; "
+            "CurrentUsage = [int]$_.CurrentUsage; AllocatedBaseSize = [int]$_.AllocatedBaseSize } }) })"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                return None
+            data = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        usage_rows = data.get("Usage") or []
+        setting_rows = data.get("Settings") or []
+        if isinstance(usage_rows, dict):
+            usage_rows = [usage_rows]
+        if isinstance(setting_rows, dict):
+            setting_rows = [setting_rows]
+
+        info = {"settings": {}, "usage": {}}
+        if not usage_rows:
+            info["settings"] = {"disabled": True}
+            return info
+
+        first = usage_rows[0]
+        allocated = int(first.get("AllocatedBaseSize") or 0)
+        current = int(first.get("CurrentUsage") or 0)
+        location = first.get("Name") or "Unknown"
+        info["settings"] = {
+            "disabled": False,
+            "location": location,
+            "size_mb": allocated,
+            "system_managed": bool(data.get("Auto")),
+            "manual_max_mb": None,
+        }
+        if not data.get("Auto") and setting_rows:
+            maximum = int(setting_rows[0].get("MaximumSize") or 0)
+            initial = int(setting_rows[0].get("InitialSize") or 0)
+            # A configured size of 0 means "let Windows choose", not a size of 0 MB.
+            info["settings"]["manual_max_mb"] = maximum or initial or None
+        info["usage"] = {
+            "usage_percent": int(current / allocated * 100) if allocated > 0 else 0,
         }
 
-        try:
-            # Get pagefile settings
-            settings_script = (
-                "Get-WmiObject Win32_PageFileSetting | "
-                "Select-Object Name, InitialSize, MaximumSize | ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", settings_script],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                settings_data = self._parse_pagefile_settings(result.stdout)
-                info["settings"] = settings_data
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        try:
-            # Get pagefile usage
-            usage_script = (
-                "Get-WmiObject Win32_PageFileUsage | "
-                "Select-Object Name, CurrentUsage, AllocatedBaseSize | ConvertTo-Json"
-            )
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", usage_script],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                usage_data = self._parse_pagefile_usage(result.stdout)
-                info["usage"] = usage_data
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-        # Merge settings and usage, and check drive space if pagefile exists
-        if info["settings"]:
-            pagefile_location = info["settings"].get("location", "")
-            if pagefile_location:
-                # Try to get drive free space
-                drive_letter = pagefile_location.split(":")[0] if ":" in pagefile_location else ""
-                if drive_letter:
-                    try:
-                        drive_script = (
-                            f"Get-Volume -DriveLetter {drive_letter} | "
-                            "Select-Object SizeRemaining, Size | ConvertTo-Json"
-                        )
-                        result = subprocess.run(
-                            ["powershell", "-NoProfile", "-Command", drive_script],
-                            capture_output=True,
-                            text=True,
-                        )
-                        if result.returncode == 0 and result.stdout.strip():
-                            drive_info = json.loads(result.stdout.strip())
-                            if isinstance(drive_info, dict):
-                                size_remaining = drive_info.get("SizeRemaining")
-                                total_size = drive_info.get("Size")
-                                if size_remaining and total_size and total_size > 0:
-                                    free_percent = int(
-                                        (size_remaining / total_size) * 100
-                                    )
-                                    info["settings"][
-                                        "drive_free_percent"
-                                    ] = free_percent
-                    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-                        pass
-
+        drive_letter = location.split(":")[0] if ":" in location else ""
+        if drive_letter.isalpha() and len(drive_letter) == 1:
+            try:
+                drv = subprocess.run(
+                    [
+                        "powershell", "-NoProfile", "-Command",
+                        f"Get-Volume -DriveLetter {drive_letter} | "
+                        "Select-Object SizeRemaining, Size | ConvertTo-Json -Compress",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                )
+                if drv.returncode == 0 and drv.stdout.strip():
+                    drive_info = json.loads(drv.stdout.strip())
+                    if isinstance(drive_info, dict):
+                        remaining = drive_info.get("SizeRemaining")
+                        total = drive_info.get("Size")
+                        if remaining is not None and total and total > 0:
+                            info["settings"]["drive_free_percent"] = int(remaining / total * 100)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+                pass
         return info
-
-    def _parse_pagefile_settings(self, json_output: str) -> dict:
-        """Parse PowerShell pagefile settings JSON output."""
-        try:
-            data = json.loads(json_output.strip())
-            # Handle both single object and array
-            if isinstance(data, list) and data:
-                data = data[0]
-            if isinstance(data, dict):
-                # Check if pagefile is disabled (Name is null or empty)
-                if not data.get("Name"):
-                    return {"disabled": True}
-
-                name = data.get("Name", "")
-                initial_size = int(data.get("InitialSize", 0))
-                maximum_size = int(data.get("MaximumSize", 0))
-
-                # Use maximum size as the pagefile size, fall back to initial if max is 0
-                pagefile_size_mb = maximum_size if maximum_size > 0 else initial_size
-
-                return {
-                    "disabled": False,
-                    "location": name,
-                    "size_mb": pagefile_size_mb,
-                }
-        except (json.JSONDecodeError, ValueError, TypeError):
-            pass
-
-        return {"disabled": False}
-
-    def _parse_pagefile_usage(self, json_output: str) -> dict:
-        """Parse PowerShell pagefile usage JSON output."""
-        try:
-            data = json.loads(json_output.strip())
-            # Handle both single object and array
-            if isinstance(data, list) and data:
-                data = data[0]
-            if isinstance(data, dict):
-                current_usage = int(data.get("CurrentUsage", 0))
-                allocated_base_size = int(data.get("AllocatedBaseSize", 0))
-
-                if allocated_base_size > 0:
-                    usage_percent = int((current_usage / allocated_base_size) * 100)
-                else:
-                    usage_percent = 0
-
-                return {
-                    "usage_percent": usage_percent,
-                }
-        except (json.JSONDecodeError, ValueError, TypeError):
-            pass
-
-        return {"usage_percent": 0}
