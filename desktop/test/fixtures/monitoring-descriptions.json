@@ -941,6 +941,11 @@
  },
  {
   "module": "mvt_spyware_scan",
+  "code": "security.mvt_spyware_scan.couldnt_check",
+  "description": "ExampleApp This is not the same as a clean result."
+ },
+ {
+  "module": "mvt_spyware_scan",
   "code": "security.mvt_spyware_scan.mvt_requires_wsl",
   "description": "Amnesty International's Mobile Verification Toolkit (MVT) does not run natively on Windows. Install the Windows Subsystem for Linux (WSL), then install MVT inside the WSL environment (`pip install mvt`) to scan iOS/Android backups for spyware indicators."
  },
@@ -977,17 +982,17 @@
  {
   "module": "keylogger_indicators",
   "code": "security.keylogger_indicators.input_monitoring_access",
-  "description": "ExampleApp app(s) have been granted Input Monitoring access: ExampleApp. Input Monitoring allows apps to capture keyboard and mouse input. Review to ensure only trusted apps have this access."
+  "description": "ExampleApp app(s) have been granted Input Monitoring access: ExampleApp. Input Monitoring allows apps to capture keyboard and mouse input. Review to ensure only trusted apps have this access.ExampleApp"
+ },
+ {
+  "module": "keylogger_indicators",
+  "code": "security.keylogger_indicators.accessibility_access",
+  "description": "ExampleApp app(s) have been granted Accessibility access: ExampleApp. Accessibility access lets an app see and control other apps, and it can also be used to watch what you type. Many ordinary tools (screen recorders, window managers, dictation and password tools) ask for it. If you don't recognize one, turn it off in System Settings > Privacy & Security > Accessibility."
  },
  {
   "module": "keylogger_indicators",
   "code": "security.keylogger_indicators.known_keyloggers",
-  "description": "We found ExampleApp app(s) with keyboard access that match known spyware: ExampleApp. These apps can secretly record everything you type, including passwords and private messages. This is a serious sign that someone may be spying on you.\n\nIf you think a partner, ex, or family member set this up to monitor you, removing it can alert them. Talk to an advocate first (US National Domestic Violence Hotline: 1-800-799-7233, or text START to 88788).\n\nWhat to do: If you are safe to proceed, go to System Settings > Privacy & Security > Input Monitoring and turn off access for these apps. Then, move the app folders to a safe location to keep as evidence."
- },
- {
-  "module": "keylogger_indicators",
-  "code": "security.keylogger_indicators.suspicious_input_monitoring",
-  "description": "These app(s) have Input Monitoring access and use the name of a familiar company or app: ExampleApp. This tool has not verified who actually made them, because an app can pick any name. If you don't remember installing one, turn its access off in System Settings > Privacy & Security > Input Monitoring."
+  "description": "We found ExampleApp app(s) with keyboard access (Input Monitoring or Accessibility) that match known spyware: ExampleApp. These apps can secretly record everything you type, including passwords and private messages. This is a serious sign that someone may be spying on you.\n\nIf you think a partner, ex, or family member set this up to monitor you, removing it can alert them. Talk to an advocate first (US National Domestic Violence Hotline: 1-800-799-7233, or text START to 88788).\n\nWhat to do: If you are safe to proceed, go to System Settings > Privacy & Security > ExampleApp and turn off access for these apps. Then, move the app folders to a safe location to keep as evidence."
  },
  {
   "module": "keylogger_indicators",
@@ -998,5 +1003,10 @@
   "module": "keylogger_indicators",
   "code": "security.keylogger_indicators.cgeventtap_usage",
   "description": "ExampleApp running process(es) are currently using a system tool to capture your keyboard and mouse: ExampleApp. This means these programs are actively listening to your input right now. While some legitimate tools do this, it is a common method for spyware to steal passwords.\n\nIf you think someone close to you set this up to monitor you, removing it can alert them. Talk to an advocate first (US National Domestic Violence Hotline: 1-800-799-7233, or text START to 88788).\n\nWhat to do: Check if you recognize these names. If not, go to System Settings > Privacy & Security > Input Monitoring and turn off access for the corresponding apps to stop the capture."
+ },
+ {
+  "module": "keylogger_indicators",
+  "code": "security.keylogger_indicators.couldnt_check",
+  "description": "Not checked: ExampleApp. The results above cover only what could be read, so an empty list here does not mean nothing has keyboard access."
  }
 ]

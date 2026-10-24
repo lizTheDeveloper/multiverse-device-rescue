@@ -117,7 +117,7 @@ Whether the machine's own subsystems are healthy and intact: disks, updates, bac
 | `network_interfaces_check` | macOS | safe | 5s | — |
 | `network_proxy_detect` | macOS | safe | 2s | — |
 | `network_speed_test` | macOS | safe | 15s | — |
-| `notifications_config` | macOS | safe | 5s | — |
+| `notifications_config` | macOS | safe | 1s | — |
 | `photos_library_check` | macOS | safe | 5s | — |
 | `pram_nvram_check` | macOS | safe | 5s | — |
 | `printer_diagnostics` | macOS | safe | 10s | — |
@@ -134,7 +134,7 @@ Whether the machine's own subsystems are healthy and intact: disks, updates, bac
 | `software_inventory` | macOS | safe | 30s | — |
 | `system_age_check` | macOS | safe | 5s | — |
 | `system_extensions_check` | macOS | safe | 5s | — |
-| `system_log_errors` | macOS | safe | 5s | — |
+| `system_log_errors` | macOS | safe | 30s | — |
 | `time_machine_check` | macOS | safe | 5s | — |
 | `time_machine_exclusions` | macOS | safe | 5s | — |
 | `time_machine_health` | macOS | safe | 15s | — |

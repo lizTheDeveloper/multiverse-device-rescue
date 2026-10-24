@@ -77,14 +77,15 @@ powershell -Command 'Get-AppxPackage | Select-Object Name, Publisher | ConvertTo
 ### `accessibility_check`
 
 ```text
-defaults read -g …
 defaults read …
+pgrep -x VoiceOver
 ```
 
 ### `airport_wifi_scan`
 
-
-Plus 2 command(s) built at runtime.
+```text
+system_profiler SPAirPortDataType
+```
 
 ### `app_crash_analyzer`
 
@@ -94,7 +95,8 @@ Runs no external commands; reads files and system APIs only.
 
 ```text
 arch -x86_64 /usr/bin/true
-system_profiler SPApplicationsDataType
+file -b …
+system_profiler SPApplicationsDataType -json
 ```
 
 ### `application_crash_report`
@@ -104,18 +106,14 @@ Runs no external commands; reads files and system APIs only.
 ### `audio_config`
 
 ```text
-defaults read -g com.apple.sound.beep.muted
-defaults read -g com.apple.sound.default.output
-osascript -e 'output volume of (get volume settings)'
+osascript -e 'get volume settings'
 system_profiler SPAudioDataType
 ```
 
 ### `audio_troubleshoot`
 
 ```text
-defaults read -g com.apple.sound.beep.muted
-defaults read -g com.apple.sound.default.input
-defaults read -g com.apple.sound.default.output
+osascript -e 'output muted of (get volume settings)'
 osascript -e 'output volume of (get volume settings)'
 system_profiler SPAudioDataType
 ```
@@ -149,7 +147,6 @@ Plus 1 command(s) built at runtime.
 ### `coreaudio_reset`
 
 ```text
-defaults read -g com.apple.sound.default.output
 pgrep -x coreaudiod
 system_profiler SPAudioDataType
 ```
@@ -185,7 +182,7 @@ stat -f %Su …
 ### `disk_smart_check`
 
 ```text
-df -B1 /
+df -k …
 diskutil apfs list
 diskutil info /
 system_profiler SPNVMeDataType
@@ -202,24 +199,19 @@ diskutil verifyVolume /
 ### `display_config`
 
 ```text
-defaults read com.apple.AppleDisplayBrightness
-defaults read com.apple.CoreBrightness
-defaults read com.apple.CoreBrightness CBUser
 system_profiler SPDisplaysDataType
 ```
 
 ### `display_issues`
 
 ```text
-defaults read com.apple.CoreBrightness
-defaults read com.apple.CoreBrightness CBUser
-defaults read com.apple.windowserver DisplayResolutionEnabled
 system_profiler SPDisplaysDataType
 ```
 
 ### `dns_config`
 
 ```text
+netstat -rn
 networksetup -getdnsservers …
 scutil --dns
 ```
@@ -243,7 +235,6 @@ find … -type f '(' -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' -o -name '*
 ### `gpu_health`
 
 ```text
-log show --predicate 'eventMessage contains "GPU"' --last 7d --style compact
 system_profiler SPDisplaysDataType
 ```
 
@@ -260,11 +251,10 @@ system_profiler SPBluetoothDataType
 ### `homebrew_health`
 
 ```text
-brew doctor
-brew list --json=v1
-brew outdated --json=v1
 which brew
 ```
+
+Plus 1 command(s) built at runtime.
 
 ### `hostname_check`
 
@@ -275,19 +265,13 @@ scutil --get …
 ### `icloud_status`
 
 ```text
-defaults read '~/Library/Preferences/com.apple.iCloud.plist' ForceSyncEnabled
 defaults read MobileMeAccounts Accounts
-defaults read com.apple.iCloud.plist Enabled
-defaults read com.apple.iCloud.plist iCloudDrive
+defaults read com.apple.finder …
 ```
 
 ### `icloud_storage`
 
-```text
-defaults read com.apple.iCloud.plist DesktopAndDocumentsManagedByiCloud
-defaults read com.apple.iCloud.plist MobileMeAccounts
-defaults read com.apple.iCloud.plist iCloudDriveEnabled
-```
+Runs no external commands; reads files and system APIs only.
 
 ### `icloud_storage_check`
 
@@ -298,6 +282,7 @@ brctl status
 ### `input_devices`
 
 ```text
+defaults read -g com.apple.swipescrolldirection
 defaults read -g …
 defaults read …
 system_profiler SPBluetoothDataType
@@ -319,7 +304,8 @@ security show-keychain-info …
 ### `linux_journal_errors`
 
 ```text
-journalctl --priority=0..4 … --no-pager --quiet
+journalctl --priority=0..4 … --no-pager
+journalctl -k … --no-pager --quiet …
 ```
 
 ### `linux_package_updates`
@@ -338,8 +324,9 @@ zypper --quiet list-updates
 ```text
 systemctl is-active …
 systemctl list-units --failed --no-legend --plain --no-pager
-systemctl list-units --type=service --state=running --no-legend --plain --no-pager
-systemctl show … --property=NRestarts
+systemctl list-units --type=service --state=running,activating --no-legend --plain --no-pager
+systemctl show … --property=NRestarts,SubState,ActiveEnterTimestamp
+timedatectl show --property=NTPSynchronized --value
 ```
 
 ### `login_keychain_repair`
@@ -379,8 +366,9 @@ defaults read com.apple.mail PollInterval
 
 ```text
 ifconfig
-ping -c 1 -W 1 8.8.8.8
-ping -c 1 -W 1 …
+netstat -rn -f inet
+ping -c 1 -t 3 …
+route -n get default
 scutil --dns
 ```
 
@@ -395,6 +383,7 @@ networksetup -listnetworkserviceorder
 ### `network_interfaces_check`
 
 ```text
+networksetup -getMTU …
 networksetup -getdnsservers …
 networksetup -getinfo …
 networksetup -getipv6 …
@@ -423,20 +412,12 @@ system_profiler SPAirPortDataType
 
 ### `notifications_config`
 
-```text
-defaults read com.apple.controlcenter 'NSStatusItem Visible FocusModes'
-defaults read com.apple.ncprefs doNotDisturb
-defaults read com.apple.ncprefs focusSchedules
-defaults read com.apple.ncprefs show_in_lockscreen
-defaults read …
-```
+Runs no external commands; reads files and system APIs only.
 
 ### `photos_library_check`
 
 ```text
-defaults read com.apple.photolibraryd CloudPhotoLibraryDownloadOriginalEnabled
-defaults read com.apple.photolibraryd CloudPhotoLibraryOptimizeStorageEnabled
-defaults read com.apple.photolibraryd PQLCloudEnabled
+defaults read com.apple.photolibraryd …
 ```
 
 ### `pram_nvram_check`
@@ -500,7 +481,6 @@ sysctl -n kern.safeboot
 ### `screen_time_password`
 
 ```text
-defaults read com.apple.ScreenTimeAgent ScreenTimePasscodeSet
 defaults read com.apple.applicationaccess
 defaults read …
 dscl . -list /Users
@@ -538,7 +518,6 @@ system_profiler SPPowerDataType
 ### `smcreset_guide`
 
 ```text
-powermetrics --samplers smc -n 1
 sysctl hw.model
 system_profiler SPDisplaysDataType
 system_profiler SPHardwareDataType
@@ -585,12 +564,14 @@ tmutil status
 
 ```text
 defaults read /Library/Preferences/com.apple.TimeMachine ExcludeByPath
+tmutil destinationinfo
 tmutil isexcluded …
 ```
 
 ### `time_machine_health`
 
 ```text
+defaults read /Library/Preferences/com.apple.TimeMachine Destinations
 log show --predicate 'subsystem == "com.apple.TimeMachine"' --last 24h --style compact
 tmutil destinationinfo
 tmutil latestbackup
@@ -616,7 +597,7 @@ softwareupdate -l
 ### `usb_devices_check`
 
 ```text
-system_profiler SPUSBDataType
+system_profiler …
 ```
 
 ### `user_account_health`
@@ -639,10 +620,10 @@ Plus 1 command(s) built at runtime.
 ### `wifi_password_recovery`
 
 ```text
-networksetup -listpreferredwirelessnetworks en0
+networksetup -getairportnetwork …
+networksetup -listallhardwareports
+networksetup -listpreferredwirelessnetworks …
 ```
-
-Plus 1 command(s) built at runtime.
 
 ### `win_activation`
 
@@ -681,9 +662,9 @@ sc query bthserv
 bcdedit /enum
 bcdedit /enum '{bootmgr}'
 bcdedit /enum '{current}'
-powershell -NoProfile -Command Confirm-SecureBootUEFI
 powershell -NoProfile -Command …
 reagentc /info
+reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' /v UEFISecureBootEnabled
 reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' /v HiberbootEnabled
 ```
 
@@ -702,9 +683,7 @@ powershell -NoProfile -Command …
 ### `win_dism_health`
 
 ```text
-Dism.exe /Online /Cleanup-Image /AnalyzeComponentStore
-Dism.exe /Online /Cleanup-Image /CheckHealth
-powershell -NoProfile -Command …
+Dism.exe /Online /Cleanup-Image …
 ```
 
 ### `win_display_check`
@@ -716,9 +695,9 @@ powershell -NoProfile -Command …
 ### `win_dns_config`
 
 ```text
+powershell -NoProfile -Command "Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses.Count -gt 0 -and (Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue).Status -eq 'Up' } | ForEach-Object { $_.ServerAddresses }"
 powershell -NoProfile -Command 'Get-DnsClientCache | Measure-Object | Select-Object -ExpandProperty Count'
-powershell -NoProfile -Command 'Get-DnsClientServerAddress -AddressFamily IPv4 | Select-Object -ExpandProperty ServerAddresses'
-powershell -NoProfile -Command 'Measure-Command { Resolve-DnsName google.com } | Select-Object -ExpandProperty TotalMilliseconds'
+powershell -NoProfile -Command 'Resolve-DnsName localhost -ErrorAction SilentlyContinue | Out-Null; (Measure-Command { Resolve-DnsName microsoft.com -ErrorAction Stop | Out-Null }).TotalMilliseconds.ToString([cultureinfo]::InvariantCulture)'
 ```
 
 ### `win_driver_check`
@@ -731,8 +710,9 @@ powershell -NoProfile -Command …
 
 ### `win_event_errors`
 
-
-Plus 2 command(s) built at runtime.
+```text
+powershell -NoProfile -Command …
+```
 
 ### `win_event_log_health`
 
@@ -776,6 +756,8 @@ reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\Winsock2\\Parameters\\Prot
 
 ```text
 powershell -NoProfile -Command …
+reg query 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Printers' /v RegisterSpoolerRemoteRpcEndPoint
+reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers'
 sc query Spooler
 ```
 
@@ -800,21 +782,21 @@ powershell -NoProfile -Command 'Get-Service Spooler | Select-Object Status'
 ```text
 powershell -NoProfile -Command …
 reagentc /info
-vssadmin list shadows
+vssadmin list shadowstorage
 ```
 
 ### `win_restore_points`
 
 ```text
 powershell -NoProfile -Command …
-vssadmin list shadows
+vssadmin list shadowstorage
 ```
 
 ### `win_safe_mode_check`
 
 ```text
 bcdedit /enum '{current}'
-bcdedit /enum bootmgr
+powershell -NoProfile -Command "Write-Output ('SAFEBOOT=' + $env:SAFEBOOT_OPTION)"
 powershell -NoProfile -Command …
 ```
 
@@ -828,7 +810,6 @@ reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager' /v Pending
 ### `win_shadow_copies_check`
 
 ```text
-reg query 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore' /v RPSessionInterval
 sc qc VSS
 sc query VSS
 vssadmin list shadows
@@ -841,7 +822,6 @@ vssadmin list shadowstorage
 bcdedit /enum
 bcdedit /enum '{bootmgr}'
 bcdedit /enum '{current}'
-bcdedit /enum '{recoverysequence}'
 powershell -NoProfile -Command …
 ```
 
@@ -849,14 +829,14 @@ powershell -NoProfile -Command …
 
 ```text
 powershell -NoProfile -Command …
-sc query wuauserv
+sc qc wuauserv
 ```
 
 ### `win_updates`
 
 ```text
-powershell -NoProfile -Command 'Get-Service -Name wuauserv | ConvertTo-Json'
-powershell -NoProfile -Command 'Start-Service -Name wuauserv'
+powershell -NoProfile -Command 'Get-Service -Name wuauserv | ForEach-Object { [pscustomobject]@{ Name = [string]$_.Name; Status = [string]$_.Status; StartType = [string]$_.StartType } } | ConvertTo-Json -Compress'
+powershell -NoProfile -Command 'Set-Service -Name wuauserv -StartupType Manual; Start-Service -Name wuauserv'
 ```
 
 ### `win_wifi_diagnostics`
@@ -899,6 +879,7 @@ arp -a -n
 arp -an
 ip neigh show
 ip route show default
+netstat -rn -f inet
 route -n get default
 route print -4
 ```
@@ -925,7 +906,7 @@ scutil --dns
 
 ```text
 ifconfig …
-netstat -i
+netstat -I …
 networksetup -listallhardwareports
 system_profiler SPEthernetDataType
 ```
@@ -938,6 +919,7 @@ arp -a -n
 arp -an
 ip neigh show
 ip route show default
+netstat -rn -f inet
 route -n get default
 route print -4
 ```
@@ -950,9 +932,12 @@ arp -a -n
 arp -an
 ip neigh show
 ip route show default
+netstat -rn -f inet
 route -n get default
 route print -4
 ```
+
+Plus 1 command(s) built at runtime.
 
 ### `network_proxy_check`
 
@@ -973,6 +958,7 @@ arp -a -n
 arp -an
 ip neigh show
 ip route show default
+netstat -rn -f inet
 route -n get default
 route print -4
 ```
@@ -982,7 +968,7 @@ Also opens network connections directly from Python (sockets), without an extern
 ### `vpn_leak_check`
 
 ```text
-netstat -rn
+netstat -rn -f inet
 scutil --dns
 scutil --nc list
 scutil --nc status …
@@ -991,9 +977,8 @@ scutil --nc status …
 ### `wifi_security_audit`
 
 ```text
-networksetup -getairportnetwork en0
 networksetup -listpreferredwirelessnetworks en0
-system_profiler SPAirPortDataType
+system_profiler -json SPAirPortDataType
 ```
 
 ## Performance
@@ -1012,17 +997,15 @@ system_profiler SPDisplaysDataType
 ### `disk_fragmentation_check`
 
 ```text
-df -b /
+df -k …
 diskutil info /
 ```
 
 ### `disk_io_health`
 
 ```text
-iostat -d 1 2
-system_profiler SPNVMeDataType
-system_profiler SPSerialATADataType
 system_profiler SPStorageDataType
+system_profiler …
 ```
 
 ### `disk_space`
@@ -1041,35 +1024,33 @@ which docker
 ### `energy_saver_check`
 
 ```text
-pmset -g
+pmset -g batt
+pmset -g custom
 pmset -g sched
 ```
 
 ### `energy_settings`
 
 ```text
-pmset -g
+pmset -g custom
 ```
 
 ### `font_cache`
 
 ```text
-pgrep -f atsutil
+pgrep -x fontd
 ```
 
 ### `font_cache_repair`
 
 ```text
-atsutil databases -list
 atsutil server -ping
-find /private/var/folders -name com.apple.ATS -type d
-system_profiler SPFontsDataType
+getconf DARWIN_USER_CACHE_DIR
 ```
 
 ### `large_files_finder`
 
-
-Plus 1 command(s) built at runtime.
+Runs no external commands; reads files and system APIs only.
 
 ### `library_cache_cleanup`
 
@@ -1081,8 +1062,10 @@ Runs no external commands; reads files and system APIs only.
 
 ### `login_items_cleanup`
 
-
-Plus 1 command(s) built at runtime.
+```text
+launchctl list
+osascript -e 'tell application "System Events" to get the path of every login item'
+```
 
 ### `macos_user_cleanup`
 
@@ -1090,7 +1073,7 @@ Plus 1 command(s) built at runtime.
 dscl . -list /Users UniqueID
 dscl . -read … NFSHomeDirectory
 du -sk …
-last -t yyyymmddHHmmss …
+last …
 ```
 
 ### `mail_attachment_cleanup`
@@ -1101,6 +1084,7 @@ Runs no external commands; reads files and system APIs only.
 
 ```text
 sysctl hw.memsize
+sysctl kern.memorystatus_vm_pressure_level
 sysctl vm.swapusage
 vm_stat
 ```
@@ -1108,10 +1092,8 @@ vm_stat
 ### `memory_pressure_check`
 
 ```text
-memory_pressure
+sysctl -n kern.memorystatus_vm_pressure_level
 sysctl hw.memsize
-sysctl hw.pagesize
-sysctl vm.compressor_mode
 sysctl vm.swapusage
 vm_stat
 ```
@@ -1119,14 +1101,14 @@ vm_stat
 ### `network_quality`
 
 ```text
-networkQuality -s -v
+networkQuality -c -s -M 20
 ping -c 4 -W 2000 8.8.8.8
 ```
 
 ### `notification_center_check`
 
 ```text
-defaults read …
+defaults export … -
 ```
 
 ### `power_settings`
@@ -1210,8 +1192,8 @@ sysctl hw.cpufrequency_max
 ```text
 ioreg -r -n AppleSMC
 ioreg -r -n AppleSMCFan
-pmset -g thermlog
-sudo powermetrics --samplers smc -n 1 -i 100
+pmset -g therm
+powermetrics --samplers smc -n 1 -i 100
 sysctl hw.cpufrequency
 sysctl hw.cpufrequency_max
 ```
@@ -1229,15 +1211,17 @@ du -sk …
 ### `win_boot_time`
 
 ```text
-powershell -NoProfile -Command "$event = Get-WinEvent -FilterHashtable @{LogName='System'; ID=12} -MaxEvents 1 -ErrorAction SilentlyContinue; if ($event) { $event.Properties[0].Value } else { 'N/A' }"
-powershell -NoProfile -Command '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime'
+powershell -NoProfile -Command "$e = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; Id=100} -MaxEvents 1 -ErrorAction SilentlyContinue; if ($e) { ([xml]$e.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'BootTime' } | ForEach-Object { $_.'#text' } } else { 'N/A' }"
+powershell -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('s') + 'Z'"
 reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' /v HiberbootEnabled
 ```
 
 ### `win_disk_cleanup`
 
-
-Plus 3 command(s) built at runtime.
+```text
+dism.exe /Online /Cleanup-Image /AnalyzeComponentStore
+powershell -NoProfile -Command …
+```
 
 ### `win_disk_space`
 
@@ -1277,11 +1261,9 @@ powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE
 ### `win_search_index`
 
 ```text
-powershell -Command '(Get-ItemProperty "HKLM:\\SOFTWARE\\Microsoft\\Windows Search" -Name DataDirectory -ErrorAction SilentlyContinue).DataDirectory'
-powershell -Command '(Get-ItemProperty "HKLM:\\SOFTWARE\\Microsoft\\Windows Search\\CrawlScopeManager\\Windows\\SystemIndex" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ItemCount)'
-powershell -Command '(Get-Process SearchIndexer -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CPU)'
-powershell -Command 'Get-Service WSearch | Select-Object -ExpandProperty Status'
-powershell -Command …
+powershell -NoProfile -Command '(Get-ItemProperty "HKLM:\\SOFTWARE\\Microsoft\\Windows Search" -Name DataDirectory -ErrorAction SilentlyContinue).DataDirectory'
+powershell -NoProfile -Command 'Get-Service WSearch | Select-Object -ExpandProperty Status'
+powershell -NoProfile -Command …
 ```
 
 ### `win_startup`
@@ -1311,8 +1293,9 @@ Plus 2 command(s) built at runtime.
 
 ### `win_temp_files_cleanup`
 
-
-Plus 6 command(s) built at runtime.
+```text
+powershell -Command …
+```
 
 ### `win_user_profiles`
 
@@ -1336,6 +1319,9 @@ Runs no external commands; reads files and system APIs only.
 ### `accessibility_permissions`
 
 ```text
+codesign --verify …
+codesign -dv --verbose=2 …
+mdfind …
 sqlite3 … "SELECT client FROM access WHERE service='kTCCServiceAccessibility' AND auth_value=2"
 ```
 
@@ -1450,9 +1436,7 @@ defaults read …
 ### `bluetooth_audit`
 
 ```text
-defaults read /Library/Preferences/com.apple.Bluetooth ControllerPowerState
-defaults read /Library/Preferences/com.apple.Bluetooth DiscoverableState
-system_profiler SPBluetoothDataType
+system_profiler -json SPBluetoothDataType
 ```
 
 ### `browser_cryptojacking_check`
@@ -1462,32 +1446,29 @@ Runs no external commands; reads files and system APIs only.
 ### `browser_extension_audit`
 
 ```text
-pluginkit -mAD -p com.apple.Safari.extension
+pluginkit -mAD -p …
 ```
 
 ### `browser_hijack_check`
 
 ```text
-defaults read com.apple.Safari HomePage
-defaults read com.apple.Safari SearchProviderIdentifier
+defaults read com.apple.Safari …
 ```
 
 ### `browser_privacy_check`
 
 ```text
 defaults read com.apple.Safari
-security find-internet-password -l ''
 ```
 
 ### `certificate_audit`
 
 ```text
-openssl x509 -noout -enddate
-openssl x509 -noout -issuer -subject
-security find-certificate -a -c '' -Z /Library/Keychains/System.keychain
-security find-certificate -a -c '' -Z /Library/Keychains/login.keychain-db
-security find-certificate -c … -p /Library/Keychains/System.keychain
-security find-certificate -c … -p /Library/Keychains/login.keychain-db
+openssl x509 -noout -enddate -issuer -subject
+security dump-trust-settings
+security find-certificate -a -p …
+security login-keychain
+security show-keychain-info …
 ```
 
 ### `certificate_trust_audit`
@@ -1624,6 +1605,7 @@ system_profiler SPHardwareDataType
 ```text
 /usr/bin/uname -m
 /usr/libexec/firmwarepasswd -check
+/usr/sbin/sysctl -n hw.optional.arm64
 ```
 
 ### `gatekeeper_quarantine_check`
@@ -1659,13 +1641,14 @@ kmutil showloaded
 ```text
 find … -name '*.kext' -type d
 kextstat
+systemextensionsctl list
 ```
 
 ### `keylogger_indicators`
 
 ```text
-log show --last 1h --predicate "eventMessage CONTAINS 'CGEventTap' AND processImagePath != '/usr/bin/log'" --style compact
-sqlite3 … "SELECT client FROM access WHERE service='kTCCServiceListenEvent' AND auth_value=2"
+/usr/bin/log show --last 1h --predicate "eventMessage CONTAINS 'CGEventTap' AND processImagePath != '/usr/bin/log'" --style compact
+sqlite3 -readonly -separator '|' …
 ```
 
 ### `launch_agent_audit`
@@ -1737,8 +1720,10 @@ sysadminctl -screenLock status
 defaults -currentHost read …
 defaults read …
 dscl . -read …
-systemsetup …
+sysadminctl -screenLock status
 ```
+
+Also opens network connections directly from Python (sockets), without an external command.
 
 ### `login_window_settings`
 
@@ -1754,6 +1739,7 @@ defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser
 defaults read … Label
 find … -name '*.plist' -type f
 mdfind …
+mdutil -s /
 ```
 
 ### `mdm_enrollment`
@@ -1768,9 +1754,8 @@ mdfind …
 
 ```text
 profiles list -verbose
-profiles status -type bootstraptoken
 profiles status -type enrollment
-sudo profiles list -verbose
+sudo -n profiles list -verbose
 ```
 
 ### `mvt_spyware_scan`
@@ -1796,6 +1781,7 @@ networksetup -getproxyautodiscovery …
 networksetup -getsecurewebproxy …
 networksetup -getsocksfirewallproxy …
 networksetup -getwebproxy …
+networksetup -listallnetworkservices
 ```
 
 ### `open_ports_scan`
@@ -1812,6 +1798,7 @@ ss -tunapH
 
 ```text
 defaults read …
+plutil -extract AutoSubmit raw -o - …
 ```
 
 ### `privacy_permissions_audit`
@@ -1835,18 +1822,15 @@ systemsetup -getremotelogin
 ### `rootkit_check`
 
 ```text
-/bin/ps -eo pid
 /usr/bin/codesign -v …
 /usr/bin/csrutil status
 /usr/sbin/kextstat
-/usr/sbin/sysctl kern.proc.all
 ```
 
 ### `safari_extensions`
 
 ```text
-pluginkit -mAD -p com.apple.Safari.content-blocker
-pluginkit -mAD -p com.apple.Safari.extension
+pluginkit -mAD -p …
 ```
 
 ### `scheduled_tasks_audit`
@@ -1858,6 +1842,7 @@ Runs no external commands; reads files and system APIs only.
 ```text
 defaults -currentHost read …
 defaults read …
+sysadminctl -screenLock status
 ```
 
 ### `screen_time_audit`
@@ -1865,7 +1850,6 @@ defaults read …
 ```text
 defaults read com.apple.ScreenTimeAgent AppLimits
 defaults read com.apple.ScreenTimeAgent CommunicationLimits
-defaults read com.apple.ScreenTimeAgent ScreenTimePasscodeSet
 defaults read …
 ```
 
@@ -1877,9 +1861,6 @@ defaults read com.apple.ScreenTimeAgent AskToBuyEnabled
 defaults read com.apple.ScreenTimeAgent CommunicationLimits
 defaults read com.apple.ScreenTimeAgent ScreenTimePasscodeSet
 defaults read …
-dscl . -list /Users
-dscl . -read … GeneratedUID
-dscl . -read … dsAttrTypeNative:isHiddenUser
 ```
 
 ### `security_baseline_diff`
@@ -1888,6 +1869,7 @@ dscl . -read … dsAttrTypeNative:isHiddenUser
 /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
 csrutil status
 fdesetup status
+lsof -nP -iTCP -sTCP:LISTEN
 netstat -an
 powershell -NoProfile -Command '(Get-MpComputerStatus).RealTimeProtectionEnabled'
 schtasks /query /fo csv
@@ -1899,6 +1881,8 @@ schtasks /query /fo csv
 cmdkey /list
 defaults read MobileMeAccounts Accounts
 ```
+
+Also opens network connections directly from Python (sockets), without an external command.
 
 ### `sharing_preferences_audit`
 
@@ -1953,13 +1937,13 @@ reg query … /s /v DisplayName
 ```text
 cat …
 dscl . -read /Users/root AuthenticationAuthority
-sudo -V
-sudo cat …
+sudo -n -l
 ```
 
 ### `sudo_touchid`
 
 ```text
+bioutil -c
 bioutil -rs
 defaults read com.apple.ApplePay ApplePayEnabled
 system_profiler SPiBridgeDataType
@@ -1978,7 +1962,8 @@ ss -tunapH
 ### `suspicious_processes`
 
 ```text
-defaults read … CFBundleIdentifier
+codesign --verify …
+codesign -dv …
 ps aux
 ```
 
@@ -1991,7 +1976,8 @@ systemextensionsctl list
 ### `usb_device_audit`
 
 ```text
-system_profiler SPUSBDataType
+ioreg -r -c IOUSBHostDevice -l -w0
+system_profiler …
 ```
 
 ### `user_account_audit`
@@ -2014,7 +2000,7 @@ systemextensionsctl list
 ### `win_antivirus_status`
 
 ```text
-powershell -NoProfile -Command 'Get-MpComputerStatus | Select-Object AntivirusSignatureLastUpdated | ConvertTo-Json'
+powershell -NoProfile -Command 'Get-MpComputerStatus | Select-Object AntivirusSignatureAge | ConvertTo-Json -Compress'
 powershell -NoProfile -Command …
 ```
 
@@ -2027,8 +2013,8 @@ reg query … /v …
 ### `win_autoruns_audit`
 
 ```text
-powershell -Command …
-reg query … /v '*'
+powershell -NoProfile -Command …
+reg query …
 ```
 
 ### `win_bitlocker`
@@ -2062,7 +2048,7 @@ reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard' /v EnableVirtu
 
 ```text
 cmdkey /list
-wmic computersystem get partofdomain
+powershell -NoProfile -Command '(Get-CimInstance Win32_ComputerSystem).PartOfDomain'
 ```
 
 ### `win_crypto_miner_detect`
@@ -2075,6 +2061,7 @@ powershell -NoProfile -NonInteractive -Command …
 ### `win_defender`
 
 ```text
+powershell -NoProfile -Command 'Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ name = [string]$_.displayName; scanner = (([int]$_.productState -shr 12) -band 0xF) } } | ConvertTo-Json -Compress'
 powershell -NoProfile -Command 'Get-MpComputerStatus | ConvertTo-Json'
 powershell -NoProfile -Command …
 ```
@@ -2082,8 +2069,9 @@ powershell -NoProfile -Command …
 ### `win_defender_deep_check`
 
 ```text
-powershell -NoProfile -Command 'Get-MpComputerStatus | ConvertTo-Json'
-powershell -NoProfile -Command 'Get-MpPreference | ConvertTo-Json'
+powershell -NoProfile -Command "Get-MpComputerStatus | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, @{n='FullScanEndTime';e={ if ($_.FullScanEndTime) { $_.FullScanEndTime.ToUniversalTime().ToString('s') + 'Z' } }} | ConvertTo-Json -Compress"
+powershell -NoProfile -Command 'Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ name = [string]$_.displayName; scanner = (([int]$_.productState -shr 12) -band 0xF) } } | ConvertTo-Json -Compress'
+powershell -NoProfile -Command 'Get-MpPreference | Select-Object DisableRealtimeMonitoring, MAPSReporting, PUAProtection, EnableControlledFolderAccess, ExclusionPath, ExclusionExtension, ExclusionProcess | ConvertTo-Json -Compress'
 ```
 
 ### `win_firewall`
@@ -2091,13 +2079,13 @@ powershell -NoProfile -Command 'Get-MpPreference | ConvertTo-Json'
 ```text
 netsh advfirewall set … state on
 netsh advfirewall show allprofiles
+powershell -NoProfile -Command 'ConvertTo-Json -Compress -InputObject @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ name = [string]$_.displayName; on = ((([int]$_.productState -shr 12) -band 0xF) -eq 1) } })'
 ```
 
 ### `win_firewall_rules_audit`
 
 ```text
-powershell -NoProfile -Command 'Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | ConvertTo-Json'
-powershell -NoProfile -Command 'Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Select-Object DisplayName, Profile, Program | ConvertTo-Json'
+powershell -NoProfile -Command …
 ```
 
 ### `win_group_policy_audit`
@@ -2145,9 +2133,7 @@ reg query …
 ### `win_network_shares_audit`
 
 ```text
-net share
-powershell -Command 'Get-SmbServerConfiguration | Select-Object -ExpandProperty EnableSMB1Protocol'
-powershell -Command …
+powershell -NoProfile -NonInteractive -Command …
 ```
 
 ### `win_proxy_detect`
@@ -2182,12 +2168,9 @@ tasklist
 
 ```text
 bcdedit /enum
-bcdedit /enum '{current}'
-powershell -NoProfile -Command "$drivers = @(); driverquery /v 2>$null | Select-Object -Skip 1 | ForEach-Object {   if ($_ -match 'No.*System32') {     $name = ($_ -split '\\s+')[0];     $drivers += $name   } }; ConvertTo-Json $drivers -AsArray"
-powershell -NoProfile -Command "$files = @(); Get-Item 'C:\\Windows\\System32\\*.exe' -Stream * -ErrorAction SilentlyContinue | Where-Object {$_.Stream -ne ':$DATA'} | Select-Object -ExpandProperty FileName -Unique | ForEach-Object { $files += [System.IO.Path]::GetFileName($_) }; ConvertTo-Json $files -AsArray"
-powershell -NoProfile -Command 'Confirm-SecureBootUEFI -ErrorAction SilentlyContinue'
-powershell -NoProfile -Command 'Get-Service -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | ConvertTo-Json'
-sc query state= all
+driverquery /si /fo csv
+powershell -NoProfile -Command "$files = @(Get-Item -Path 'C:\\Windows\\System32\\*.exe' -Stream * -ErrorAction SilentlyContinue | Where-Object { $_.Stream -ne ':$DATA' -and $_.Stream -ne 'Zone.Identifier' } | ForEach-Object { [System.IO.Path]::GetFileName($_.FileName) } | Sort-Object -Unique); ConvertTo-Json -InputObject $files -Compress"
+reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' /v UEFISecureBootEnabled
 ```
 
 ### `win_scheduled_tasks`
@@ -2216,8 +2199,11 @@ powershell -Command 'Get-WmiObject Win32_Service | Select-Object Name, DisplayNa
 
 ### `win_suspicious_processes`
 
+```text
+powershell -NoProfile -Command …
+```
 
-Plus 2 command(s) built at runtime.
+Plus 1 command(s) built at runtime.
 
 ### `win_uac_check`
 
