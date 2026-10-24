@@ -22,6 +22,7 @@ class Module(ModuleBase):
     risk_level = RiskLevel.SAFE
     priority = 50
     depends_on = []
+    emits_codes = ["integrity.win_printer_issues.couldnt_check"]
     estimated_duration = "15s"
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -250,13 +251,21 @@ class Module(ModuleBase):
         return None
 
     def _check_stuck_print_jobs(self) -> Optional[Finding]:
-        """Check for stuck print jobs."""
+        """Check for stuck print jobs (waiting more than 10 minutes)."""
         try:
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "Get-PrintJob | Measure-Object | Select-Object Count"],
+                [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    # Get-PrintJob needs a printer name, so ask per printer. Only jobs
+                    # waiting more than 10 minutes count; a job printing now is normal.
+                    "@(Get-Printer -ErrorAction Stop | ForEach-Object { "
+                    "Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue } | "
+                    "Where-Object { $_.SubmittedTime -lt (Get-Date).AddMinutes(-10) }).Count",
+                ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 output = result.stdout.strip()
@@ -292,7 +301,25 @@ class Module(ModuleBase):
                                 )
                 except (ValueError, IndexError):
                     pass
+                else:
+                    if not any(l.strip().isdigit() for l in output.split("\n")):
+                        return self._jobs_unchecked()
+            else:
+                return self._jobs_unchecked()
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            return self._jobs_unchecked()
 
         return None
+
+    def _jobs_unchecked(self) -> Finding:
+        return Finding(
+            title="We couldn't check your print queue",
+            description=(
+                "The list of waiting print jobs could not be read, so it was not "
+                "checked. That is not the same as the queue being empty."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="integrity.win_printer_issues.couldnt_check",
+            data={"check_type": "print_queue_unchecked"},
+        )
