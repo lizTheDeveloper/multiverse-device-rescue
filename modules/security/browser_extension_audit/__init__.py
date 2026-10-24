@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -32,7 +33,18 @@ class Module(ModuleBase):
         "security.browser_extension_audit.excessive_permissions",
         "security.browser_extension_audit.extension_bloat",
         "security.browser_extension_audit.installed_extensions",
+        "security.browser_extension_audit.couldnt_check",
     ]
+
+    # Chromium-family browsers: label -> folder under ~/Library/Application Support.
+    # Each holds a "Default" profile and any number of "Profile N" folders.
+    CHROMIUM_BROWSERS = {
+        "Chrome": "Google/Chrome",
+        "Brave": "BraveSoftware/Brave-Browser",
+        "Edge": "Microsoft Edge",
+        "Arc": "Arc/User Data",
+        "Chromium": "Chromium",
+    }
 
     # Known malicious extensions (flag as CRITICAL)
     MALICIOUS_EXTENSIONS = {
@@ -68,17 +80,16 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._not_checked = []
 
         # Scan all browsers
-        chrome_exts = self._scan_chrome_extensions()
-        firefox_exts = self._scan_firefox_extensions()
-        safari_exts = self._scan_safari_extensions()
-
         all_extensions = {
-            "Chrome": chrome_exts,
-            "Firefox": firefox_exts,
-            "Safari": safari_exts,
+            browser: exts
+            for browser, exts in self._scan_chromium_extensions().items()
         }
+        all_extensions["Firefox"] = self._scan_firefox_extensions()
+        all_extensions["Safari"] = self._scan_safari_extensions()
+        all_extensions = {b: e for b, e in all_extensions.items() if e}
 
         total_count = sum(len(exts) for exts in all_extensions.values())
 
@@ -147,7 +158,10 @@ class Module(ModuleBase):
         for browser, exts in all_extensions.items():
             for ext_id, ext_data in exts.items():
                 permissions = ext_data.get("permissions", [])
-                dangerous_perms = [p for p in permissions if p in self.DANGEROUS_PERMISSIONS]
+                dangerous_perms = [
+                    p for p in permissions
+                    if isinstance(p, str) and p in self.DANGEROUS_PERMISSIONS
+                ]
 
                 # A password manager needs this access to fill in passwords;
                 # it's the tool the person should be using, not a risk.
@@ -239,6 +253,23 @@ class Module(ModuleBase):
                         "extensions": extension_info,
                         "count": total_count,
                     },
+                )
+            )
+
+        if self._not_checked:
+            findings.append(
+                Finding(
+                    title="Couldn't check some browser extensions",
+                    description=(
+                        "This check could not read: "
+                        + "; ".join(self._not_checked)
+                        + ". That is not the same as a clean result for those "
+                        "items; the other findings cover only what could be read."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.browser_extension_audit.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": list(self._not_checked)},
                 )
             )
 
@@ -348,62 +379,112 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
+    def _note(self, text: str) -> None:
+        self.__dict__.setdefault("_not_checked", []).append(text)
+
     def _scan_chrome_extensions(self) -> dict:
-        """Scan Chrome extensions directory and return extension data.
+        """Chrome's extensions across all of its profiles (id -> {name, permissions})."""
+        return self._scan_chromium_extensions().get("Chrome", {})
 
-        Returns dict mapping extension_id -> {name, permissions}.
-        Returns {} if directory doesn't exist or on any error.
+    def _scan_chromium_extensions(self) -> dict:
+        """Scan every profile of every Chromium-family browser.
+
+        Returns {browser: {extension_id: {name, permissions, update_url}}} with
+        only browsers that have at least one extension. An extension installed in
+        several profiles is listed once.
         """
+        found = {}
+        base = Path.home() / "Library" / "Application Support"
+        for browser, rel in self.CHROMIUM_BROWSERS.items():
+            root = base / rel
+            try:
+                if not root.exists():
+                    continue
+                profiles = sorted(
+                    d for d in root.iterdir()
+                    if d.is_dir() and (d.name == "Default" or d.name.startswith("Profile "))
+                )
+            except OSError:
+                self._note(f"the {browser} profiles folder")
+                continue
+            for profile_dir in profiles:
+                ext_root = profile_dir / "Extensions"
+                try:
+                    if not ext_root.exists():
+                        continue
+                    ext_dirs = sorted(d for d in ext_root.iterdir() if d.is_dir())
+                except OSError:
+                    self._note(f"the {browser} extensions in {profile_dir.name}")
+                    continue
+                for ext_dir in ext_dirs:
+                    if ext_dir.name in found.get(browser, {}):
+                        continue
+                    data = self._read_chromium_extension(ext_dir)
+                    if data is not None:
+                        found.setdefault(browser, {})[ext_dir.name] = data
+        return found
+
+    def _read_chromium_extension(self, ext_dir: Path) -> dict | None:
+        """Read the newest version's manifest; None for folders that aren't extensions."""
+        ext_id = ext_dir.name
         try:
-            extensions_dir = (
-                Path.home()
-                / "Library"
-                / "Application Support"
-                / "Google"
-                / "Chrome"
-                / "Default"
-                / "Extensions"
+            version_dirs = sorted(
+                (d for d in ext_dir.iterdir() if d.is_dir()), key=lambda d: _version_key(d.name)
             )
-            if not extensions_dir.exists():
-                return {}
-
-            extensions = {}
-            for ext_dir in extensions_dir.iterdir():
-                if not ext_dir.is_dir():
-                    continue
-
-                ext_id = ext_dir.name
-                # Chrome extension directories have version subdirectories
-                version_dirs = [d for d in ext_dir.iterdir() if d.is_dir()]
-                if not version_dirs:
-                    continue
-
-                # Use the first version directory
-                version_dir = version_dirs[0]
-                manifest_path = version_dir / "manifest.json"
-
-                if manifest_path.exists():
-                    try:
-                        with open(manifest_path, "r") as f:
-                            manifest = json.load(f)
-                        name = manifest.get("name", ext_id)
-                        permissions = manifest.get("permissions", [])
-                        extensions[ext_id] = {
-                            "name": name,
-                            "permissions": permissions,
-                            "update_url": manifest.get("update_url"),
-                        }
-                    except (json.JSONDecodeError, IOError):
-                        extensions[ext_id] = {
-                            "name": ext_id,
-                            "permissions": [],
-                        }
-
-            return extensions
         except OSError:
-            return {}
-        except Exception:
-            return {}
+            return None
+        if not version_dirs:
+            return None
+        version_dir = version_dirs[-1]
+        manifest_path = version_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("manifest is not an object")
+        except FileNotFoundError:
+            return None  # cache or temp folder, not an extension
+        except (OSError, ValueError):
+            return {"name": ext_id, "permissions": []}
+        permissions = list(manifest.get("permissions") or []) + list(
+            manifest.get("host_permissions") or []
+        )
+        return {
+            "name": self._resolve_chromium_name(manifest, version_dir, ext_id),
+            "permissions": [p for p in permissions if isinstance(p, str)],
+            "update_url": manifest.get("update_url"),
+        }
+
+    def _resolve_chromium_name(self, manifest: dict, version_dir: Path, ext_id: str) -> str:
+        """Turn '__MSG_extName__' placeholders into the real name from _locales."""
+        name = manifest.get("name")
+        if not isinstance(name, str) or not name:
+            return ext_id
+        if not (name.startswith("__MSG_") and name.endswith("__")):
+            return name
+        key = name[6:-2].lower()
+        locales = [manifest.get("default_locale"), "en", "en_US"]
+        for locale in [l for l in locales if isinstance(l, str)]:
+            try:
+                messages = json.loads(
+                    (version_dir / "_locales" / locale / "messages.json").read_text(encoding="utf-8")
+                )
+                for k, v in messages.items():
+                    if k.lower() == key and isinstance(v, dict) and v.get("message"):
+                        text = str(v["message"])
+                        placeholders = v.get("placeholders") or {}
+
+                        def fill(m):
+                            ph = placeholders.get(m.group(1)) or {}
+                            for pk, pv in placeholders.items():
+                                if pk.lower() == m.group(1).lower():
+                                    ph = pv
+                            return str(ph.get("content", m.group(0))) if isinstance(ph, dict) else m.group(0)
+
+                        text = re.sub(r"\$([A-Za-z0-9_@]+)\$", fill, text)
+                        return text if "$" not in text else ext_id
+            except (OSError, ValueError, AttributeError):
+                continue
+        return ext_id
 
     def _scan_firefox_extensions(self) -> dict:
         """Scan Firefox extensions directory and return extension data.
@@ -483,39 +564,37 @@ class Module(ModuleBase):
     def _scan_safari_extensions(self) -> dict:
         """Scan Safari extensions via pluginkit.
 
+        Real line: "     org.example.App.Extension(5.0.1)\t<uuid>\t<date>\t/path/Ext.appex".
         Returns dict mapping bundle_id -> {name, permissions}.
-        Returns {} on any error.
         """
-        try:
-            result = subprocess.run(
-                ["pluginkit", "-mAD", "-p", "com.apple.Safari.extension"],
-                capture_output=True,
-                text=True,
-            )
+        extensions = {}
+        for point in ("com.apple.Safari.extension", "com.apple.Safari.web-extension"):
+            try:
+                result = subprocess.run(
+                    ["pluginkit", "-mAD", "-p", point],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                self._note("Safari extensions (the pluginkit tool didn't run)")
+                return extensions
             if result.returncode != 0:
-                return {}
-
-            extensions = {}
-            for line in result.stdout.strip().split("\n"):
-                if not line:
+                self._note("Safari extensions (the pluginkit tool failed)")
+                return extensions
+            for line in result.stdout.splitlines():
+                fields = line.split("\t")
+                first = fields[0].strip().lstrip("+-!? ").strip()
+                if not first or first.startswith("("):
+                    continue  # blank line or "(1 plug-in)" summary
+                bundle_id = first.split("(")[0].strip()
+                if not bundle_id:
                     continue
-                # pluginkit output: "/path/to/bundle - description"
-                if line.startswith("/"):
-                    parts = line.split()
-                    if parts:
-                        path_part = parts[0]
-                        bundle_name = path_part.split("/")[-1]
-                        if bundle_name:
-                            extensions[bundle_name] = {
-                                "name": bundle_name,
-                                "permissions": [],  # Safari extensions don't expose permissions easily
-                            }
-
-            return extensions
-        except OSError:
-            return {}
-        except Exception:
-            return {}
+                path = fields[-1].strip() if len(fields) > 1 else ""
+                name = Path(path).stem if path.endswith(".appex") else bundle_id
+                extensions[bundle_id] = {"name": name, "permissions": []}
+        return extensions
 
     def _format_extensions_list(self, extension_info: dict) -> str:
         """Format extension info for display.
@@ -561,3 +640,8 @@ class Module(ModuleBase):
             ),
         }
         return instructions.get(browser, "Go to your browser's extension/add-ons settings and remove the extension.")
+
+
+def _version_key(name: str):
+    """Sort '9.1.0_0' before '10.0.0_0' by comparing numbers, not text."""
+    return tuple(int(n) for n in re.findall(r"\d+", name))

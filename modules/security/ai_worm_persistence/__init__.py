@@ -672,17 +672,34 @@ class Module(ModuleBase):
             else "SessionStart hook present (review manually)"
         )
 
-        return Finding(
-            title=title,
-            description=(
-                f"We found a hook in your Claude settings file ({raw.get('path')}) that "
-                f"runs: {raw.get('command')}. Hooks run automatically when you start a "
-                "Claude session. This specific command is associated with malicious software "
+        found = (
+            f"We found a hook in your Claude settings file ({raw.get('path')}) that "
+            f"runs: {raw.get('command')}. Hooks run automatically when you start a "
+            "Claude session. "
+        )
+        if confidence == "high":
+            description = (
+                found
+                + "This specific command matches known malicious software "
                 "that tries to persist on your system.\n\n"
                 f"What to do: Open {raw.get('path')} in a text editor and remove the entry "
                 "for this command. If you are not comfortable editing JSON files, back "
                 "up the file and ask a trusted tech-savvy friend for help."
-            ),
+            )
+        else:
+            description = (
+                found
+                + "This command is not on our list of known malicious ones. Many "
+                "hooks are added on purpose by tools you installed, so this alone "
+                "is not a sign of a problem.\n\n"
+                "What to do: If you recognise the tool that added it, leave it. "
+                "If you don't recognise it, ask a trusted tech-savvy friend to "
+                "look at it before changing anything."
+            )
+
+        return Finding(
+            title=title,
+            description=description,
             severity=severity,
             category=self.category,
             code="security.ai_worm_persistence.sessionstart_hook",

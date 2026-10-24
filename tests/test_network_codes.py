@@ -52,7 +52,7 @@ EXPECTED_CODES: dict[str, set[str]] = {
         "network.wifi_security_audit.wep_connected",
         "network.wifi_security_audit.open_network_connected",
         "network.wifi_security_audit.wpa2_only",
-        "network.wifi_security_audit.hidden_network",
+        "network.wifi_security_audit.couldnt_check",
         "network.wifi_security_audit.wep_saved",
         "network.wifi_security_audit.open_saved",
         "network.wifi_security_audit.wifi_summary",

@@ -27,19 +27,26 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        try:
-            memory_info = self._get_memory_info()
-        except Exception as e:
-            return CheckResult(module_name=self.name, findings=findings)
+        memory_info = self._get_memory_info()
+        if memory_info is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac's memory figures couldn't be read (vm_stat or "
+                    "sysctl failed or gave output that wasn't understood), so "
+                    "memory was not checked."
+                ),
+            )
 
-        # Extract memory metrics
-        pressure_level = memory_info.get("pressure_level")
-        total_bytes = memory_info.get("total_bytes", 0)
-        page_size = memory_info.get("page_size", 4096)
+        pressure_level = memory_info.get("pressure_level")  # None = couldn't be read
+        total_bytes = memory_info["total_bytes"]
+        page_size = memory_info["page_size"]
 
-        free_pages = memory_info.get("free_pages", 0)
-        active_pages = memory_info.get("active_pages", 0)
-        inactive_pages = memory_info.get("inactive_pages", 0)
+        free_pages = memory_info["free_pages"]
+        active_pages = memory_info["active_pages"]
+        inactive_pages = memory_info["inactive_pages"]
         speculative_pages = memory_info.get("speculative_pages", 0)
         wired_pages = memory_info.get("wired_pages", 0)
         compressed_pages = memory_info.get("compressed_pages", 0)
@@ -47,7 +54,7 @@ class Module(ModuleBase):
 
         swap_total_mb = memory_info.get("swap_total_mb", 0)
         swap_used_mb = memory_info.get("swap_used_mb", 0)
-        swap_free_mb = memory_info.get("swap_free_mb", 0)
+        swap_known = "swap_total_mb" in memory_info
 
         # Calculate available memory
         available_pages = free_pages + inactive_pages + speculative_pages
@@ -57,20 +64,25 @@ class Module(ModuleBase):
         wired_bytes = wired_pages * page_size
         wired_pct = (wired_bytes / total_bytes * 100) if total_bytes > 0 else 0
 
-        swap_used_pct = (swap_used_mb / swap_total_mb * 100) if swap_total_mb > 0 else 0
+        available_pct = (available_bytes / total_bytes * 100) if total_bytes > 0 else 0
 
-        # CRITICAL: memory pressure is "critical" level
-        if pressure_level == "critical":
+        # WARNING: macOS itself reports memory pressure at the yellow/red level
+        if pressure_level in ("warning", "critical"):
             findings.append(
                 Finding(
-                    title="Your computer is running out of memory",
+                    title=(
+                        "Your computer is running out of memory"
+                        if pressure_level == "critical"
+                        else "Your computer's memory is under pressure"
+                    ),
                     description=(
-                        "Your computer is working very hard to manage its memory right "
-                        "now. This often makes apps slow or unresponsive.\n\n"
+                        "macOS reports that memory is "
+                        + ("critically low" if pressure_level == "critical" else "getting tight")
+                        + " right now. This often makes apps slow or unresponsive.\n\n"
                         "What to do: Close any apps you are not using. If this happens "
                         "often, your computer may need more memory."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "critical_pressure",
@@ -79,19 +91,25 @@ class Module(ModuleBase):
                 )
             )
 
-        # WARNING: swap usage > 50% of total swap
-        if swap_total_mb > 0 and swap_used_pct > 50:
+        # WARNING: lots of swap in use while memory is actually short. macOS grows
+        # its swap files on demand, so "used of total" being high is normal on its
+        # own; it only matters when macOS also reports pressure or little is free.
+        swap_used_pct = (swap_used_mb / swap_total_mb * 100) if swap_total_mb > 0 else 0
+        memory_is_short = pressure_level in ("warning", "critical") or (
+            pressure_level is None and available_pct < 10
+        )
+        if swap_known and swap_total_mb > 0 and swap_used_pct > 50 and memory_is_short:
             findings.append(
                 Finding(
                     title=(
-                        f"Your computer is using {swap_used_pct:.1f}% of its swap (overflow memory on disk)"
+                        f"Your computer is leaning heavily on disk as extra memory "
+                        f"({_fmt_bytes(swap_used_mb * 1024 * 1024)} in use)"
                     ),
                     description=(
-                        f"Your computer is using {swap_used_pct:.1f}% of its overflow memory on disk "
-                        f"({_fmt_bytes(swap_used_mb * 1024 * 1024)} of {_fmt_bytes(swap_total_mb * 1024 * 1024)}). "
-                        "This means your main memory is full, so the computer is using "
-                        "the slower disk space to help. This can make your computer feel "
-                        "sluggish.\n\n"
+                        f"{_fmt_bytes(swap_used_mb * 1024 * 1024)} of "
+                        f"{_fmt_bytes(swap_total_mb * 1024 * 1024)} of swap (memory "
+                        "borrowed from the disk) is in use while memory is short. "
+                        "That can make your computer feel sluggish.\n\n"
                         "What to do: Close some apps to free up space. If this happens "
                         "often, consider restarting your computer."
                     ),
@@ -101,28 +119,6 @@ class Module(ModuleBase):
                         "check": "high_swap_usage",
                         "swap_used_pct": swap_used_pct,
                         "swap_used_mb": swap_used_mb,
-                    },
-                )
-            )
-
-        # WARNING: pageout rate is high (>1000 pageouts)
-        if pageouts > 1000:
-            findings.append(
-                Finding(
-                    title=f"Your computer is moving a lot of data to disk ({pageouts} times)",
-                    description=(
-                        f"Your computer has moved {pageouts} chunks of data from its fast "
-                        "memory to the slower disk. This happens when your computer is "
-                        "running out of fast memory. It can cause lag, but it is a normal "
-                        "way for the computer to cope with heavy use.\n\n"
-                        "What to do: Close some apps to give your computer more room "
-                        "to work."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "check": "high_pageout",
-                        "pageouts": pageouts,
                     },
                 )
             )
@@ -166,10 +162,13 @@ class Module(ModuleBase):
             f"  Active: {_fmt_bytes(active_bytes)}\n"
             f"  Wired: {_fmt_bytes(wired_bytes)}\n"
             f"  Compressed: {_fmt_bytes(compressed_bytes)}\n"
-            f"  Swap: {_fmt_bytes(swap_used_mb * 1024 * 1024)} used of "
-            f"{_fmt_bytes(swap_total_mb * 1024 * 1024)}\n"
-            f"  Page-outs: {pageouts}\n"
-            f"  Pressure Level: {pressure_level if pressure_level else 'normal'}"
+            + (
+                f"  Swap: {_fmt_bytes(swap_used_mb * 1024 * 1024)} used of "
+                f"{_fmt_bytes(swap_total_mb * 1024 * 1024)}\n"
+                if swap_known else "  Swap: couldn't be read\n"
+            )
+            + f"  Page-outs since the last restart: {pageouts}\n"
+            f"  Memory pressure: {pressure_level if pressure_level else 'could not be read'}"
         )
 
         findings.append(
@@ -236,26 +235,6 @@ class Module(ModuleBase):
                     )
                 )
 
-            elif check == "high_pageout":
-                pageouts = finding.data.get("pageouts", 0)
-                actions.append(
-                    Action(
-                        title=f"High page-out rate detected ({pageouts} pages)",
-                        description=(
-                            "The system is swapping application memory to disk, which is very slow. "
-                            "This happens when physical RAM is exhausted. Actions to take:\n"
-                            "1. Open Activity Monitor (Cmd+Space, type 'Activity Monitor')\n"
-                            "2. Check the Memory tab for applications using the most RAM\n"
-                            "3. Close memory-intensive applications (browsers, video apps, IDEs)\n"
-                            "4. Restart the system to reset memory statistics\n"
-                            "5. Monitor if the problem recurs\n"
-                            "6. If persistent, add more RAM to improve performance"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
             elif check == "high_wired":
                 wired_pct = finding.data.get("wired_pct", 0)
                 actions.append(
@@ -297,178 +276,115 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_memory_info(self) -> dict:
-        """Collect comprehensive memory information from macOS commands."""
-        info = {}
-
-        # Get memory pressure level
+    def _run(self, cmd: list[str]) -> str | None:
+        """Run a read-only command; None if it failed, timed out or printed nothing."""
         try:
             result = subprocess.run(
-                ["memory_pressure"],
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
-            if result.returncode == 0:
-                self._parse_memory_pressure(result.stdout, info)
-        except Exception as e:
-            pass
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return result.stdout
 
-        # Get total physical memory
-        try:
-            result = subprocess.run(
-                ["sysctl", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                match = re.search(r"hw\.memsize:\s+(\d+)", result.stdout)
-                if match:
-                    info["total_bytes"] = int(match.group(1))
-        except Exception as e:
-            pass
+    def _get_memory_info(self) -> dict | None:
+        """Collect memory figures; None if the essential ones couldn't be read."""
+        info: dict = {}
 
-        # Get page size
-        try:
-            result = subprocess.run(
-                ["sysctl", "hw.pagesize"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                match = re.search(r"hw\.pagesize:\s+(\d+)", result.stdout)
-                if match:
-                    info["page_size"] = int(match.group(1))
-        except Exception as e:
-            pass
+        # kern.memorystatus_vm_pressure_level: 1 = normal, 2 = warning, 4 = critical.
+        # (`memory_pressure` prints no level line, only a free percentage.)
+        out = self._run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+        if out is not None:
+            level = {"1": "normal", "2": "warning", "4": "critical"}.get(out.strip())
+            if level:
+                info["pressure_level"] = level
 
-        # Get memory statistics from vm_stat
-        try:
-            result = subprocess.run(
-                ["vm_stat"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                self._parse_vm_stat(result.stdout, info)
-        except Exception as e:
-            pass
+        out = self._run(["sysctl", "hw.memsize"])
+        match = re.search(r"hw\.memsize:\s+(\d+)", out or "")
+        if not match:
+            return None
+        info["total_bytes"] = int(match.group(1))
 
-        # Get swap usage
-        try:
-            result = subprocess.run(
-                ["sysctl", "vm.swapusage"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                self._parse_swap_usage(result.stdout, info)
-        except Exception as e:
-            pass
+        out = self._run(["vm_stat"])
+        if out is None:
+            return None
+        self._parse_vm_stat(out, info)
+        if not all(k in info for k in ("page_size", "free_pages", "active_pages", "inactive_pages")):
+            return None
 
-        # Get compressor mode
-        try:
-            result = subprocess.run(
-                ["sysctl", "vm.compressor_mode"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0:
-                match = re.search(r"vm\.compressor_mode:\s+(\d+)", result.stdout)
-                if match:
-                    info["compressor_mode"] = int(match.group(1))
-        except Exception as e:
-            pass
-
+        out = self._run(["sysctl", "vm.swapusage"])
+        if out is not None:
+            self._parse_swap_usage(out, info)
         return info
 
     def _parse_memory_pressure(self, output: str, info: dict) -> None:
-        """Parse memory_pressure command output and extract pressure level.
+        """Parse a 'pressure level: <level>' line if one is present.
 
-        Output format:
-        System memory pressure level: normal (or warning, critical)
+        Note: macOS's own `memory_pressure` command doesn't print one (it prints
+        'System-wide memory free percentage'), so this only fills the value in
+        for output that does carry it.
         """
-        lines = output.split("\n")
-        for line in lines:
+        for line in output.split("\n"):
             line = line.strip()
             if "pressure level:" in line.lower():
-                # Extract the level (normal, warning, or critical)
                 parts = line.split(":")
-                if len(parts) > 1:
-                    level = parts[1].strip().lower()
-                    # Take just the first word in case there's extra text
-                    level = level.split()[0]
+                if len(parts) > 1 and parts[1].split():
+                    level = parts[1].split()[0].lower()
                     if level in ("normal", "warning", "critical"):
                         info["pressure_level"] = level
 
     def _parse_vm_stat(self, output: str, info: dict) -> None:
-        """Parse vm_stat output and extract memory metrics."""
+        """Parse vm_stat (macOS 26 layout).
+
+        'Mach Virtual Memory Statistics: (page size of 16384 bytes)' then lines
+        like 'Pages free:   829314.', 'Pages wired down:   366482.',
+        'Pages occupied by compressor:   1048856.', 'Pageouts:   1040295.'.
+        """
         lines = output.split("\n")
+        match = re.search(r"page size of (\d+) bytes", lines[0]) if lines else None
+        if match:
+            info["page_size"] = int(match.group(1))
 
-        # First line contains page size
-        if lines:
-            match = re.search(r"page size of (\d+) bytes", lines[0])
-            if match:
-                info["page_size"] = int(match.group(1))
-
-        # Parse individual memory statistics
-        page_stats = {}
+        stats = {}
         for line in lines[1:]:
-            line = line.strip()
-            if not line:
-                continue
-            # Format: "Pages free:                        262144."
-            match = re.match(r"Pages\s+(\w+):\s+(\d+)\.", line)
-            if match:
-                key = match.group(1)
-                value = int(match.group(2))
-                page_stats[key] = value
+            m = re.match(r'"?([^":]+?)"?:\s+(\d+)\.\s*$', line.strip())
+            if m:
+                stats[m.group(1).strip().lower()] = int(m.group(2))
 
-        # Map page stats to info dict
-        info["free_pages"] = page_stats.get("free", 0)
-        info["active_pages"] = page_stats.get("active", 0)
-        info["inactive_pages"] = page_stats.get("inactive", 0)
-        info["speculative_pages"] = page_stats.get("speculative", 0)
-        info["wired_pages"] = page_stats.get("wired", 0)
-        info["compressed_pages"] = page_stats.get("compressed", 0)
-        info["pageouts"] = page_stats.get("pageouts", 0)
+        for key, label in (
+            ("free_pages", "pages free"),
+            ("active_pages", "pages active"),
+            ("inactive_pages", "pages inactive"),
+            ("speculative_pages", "pages speculative"),
+            ("wired_pages", "pages wired down"),
+            ("compressed_pages", "pages occupied by compressor"),
+            ("pageouts", "pageouts"),
+        ):
+            if label in stats:
+                info[key] = stats[label]
 
     def _parse_swap_usage(self, output: str, info: dict) -> None:
-        """Parse vm.swapusage output and extract swap metrics.
-
-        Format: "vm.swapusage: total = 4096.00M  used = 2560.00M  free = 1536.00M  (encrypted)"
-        """
-        # Parse total swap
-        match_total = re.search(r"total\s*=\s*([\d.]+)([MG]?)", output)
-        if match_total:
-            value = float(match_total.group(1))
-            unit = match_total.group(2)
+        """Parse 'vm.swapusage: total = 9216.00M  used = 7843.50M  free = 1372.50M  (encrypted)'."""
+        values = {}
+        for key in ("total", "used", "free"):
+            m = re.search(rf"{key}\s*=\s*([\d.]+)([MGK]?)", output)
+            if not m:
+                return
+            value = float(m.group(1))
+            unit = m.group(2)
             if unit == "G":
                 value *= 1024
-            info["swap_total_mb"] = value
-
-        # Parse used swap
-        match_used = re.search(r"used\s*=\s*([\d.]+)([MG]?)", output)
-        if match_used:
-            value = float(match_used.group(1))
-            unit = match_used.group(2)
-            if unit == "G":
-                value *= 1024
-            info["swap_used_mb"] = value
-
-        # Parse free swap
-        match_free = re.search(r"free\s*=\s*([\d.]+)([MG]?)", output)
-        if match_free:
-            value = float(match_free.group(1))
-            unit = match_free.group(2)
-            if unit == "G":
-                value *= 1024
-            info["swap_free_mb"] = value
+            elif unit == "K":
+                value /= 1024
+            values[key] = value
+        info["swap_total_mb"] = values["total"]
+        info["swap_used_mb"] = values["used"]
+        info["swap_free_mb"] = values["free"]
 
 
 def _fmt_bytes(n: int) -> str:

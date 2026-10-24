@@ -1,3 +1,4 @@
+import json
 import subprocess
 
 from rescue.models import (
@@ -31,16 +32,20 @@ class Module(ModuleBase):
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get Bluetooth power state
-        power_state = self._get_bluetooth_power_state()
-        power_on = power_state == 1
-
-        # Get Bluetooth discoverability state
-        discoverable_state = self._get_bluetooth_discoverable_state()
-        discoverable = discoverable_state == 1
-
-        # Get paired devices
-        paired_devices = self._get_paired_devices()
+        info = self._read_bluetooth()
+        if info is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac didn't report its Bluetooth details (the system "
+                    "report failed, timed out, or lists no Bluetooth chip), so "
+                    "paired devices were not checked."
+                ),
+            )
+        discoverable = info["discoverable"] is True
+        paired_devices = info["devices"]
         device_count = len(paired_devices)
 
         # Flag INFO for number of paired devices
@@ -98,9 +103,9 @@ class Module(ModuleBase):
                     Action(
                         title="Disable Bluetooth discoverability",
                         description=(
-                            "To disable Bluetooth discoverability, go to "
-                            "System Settings > Bluetooth, then ensure this Mac is not set as discoverable. "
-                            "Alternatively, run: defaults write /Library/Preferences/com.apple.Bluetooth DiscoverableState 0"
+                            "Your Mac is normally discoverable only while the Bluetooth "
+                            "page of System Settings is open. Close System Settings, or "
+                            "turn Bluetooth off there if you aren't using it."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -122,53 +127,46 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_bluetooth_power_state(self) -> int:
-        """Get Bluetooth power state (1 = on, 0 = off)."""
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "ControllerPowerState"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-        except (OSError, ValueError):
-            pass
-        return 0
+    def _read_bluetooth(self) -> dict | None:
+        """Read `system_profiler -json SPBluetoothDataType`.
 
-    def _get_bluetooth_discoverable_state(self) -> int:
-        """Get Bluetooth discoverable state (1 = discoverable, 0 = not discoverable)."""
+        Structured layout (macOS 26): one object with "controller_properties"
+        ("controller_state", "controller_discoverable": "attrib_on"/"attrib_off")
+        and "device_connected" / "device_not_connected" arrays whose items are
+        {"<device name>": {...}}. Device names are chosen by whoever made the
+        device, so they are only ever read as dictionary keys, never parsed.
+        Returns None when the report can't be read or has no controller.
+        """
         try:
             result = subprocess.run(
-                ["defaults", "read", "/Library/Preferences/com.apple.Bluetooth", "DiscoverableState"],
+                ["system_profiler", "-json", "SPBluetoothDataType"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=35,
             )
-            if result.returncode == 0:
-                return int(result.stdout.strip())
-        except (OSError, ValueError):
-            pass
-        return 0
+            if result.returncode != 0:
+                return None
+            data = json.loads(result.stdout)
+            entries = data.get("SPBluetoothDataType")
+            if not isinstance(entries, list) or not entries:
+                return None
+            entry = entries[0]
+            props = entry.get("controller_properties")
+            if not isinstance(props, dict):
+                return None
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            return None
 
-    def _get_paired_devices(self) -> list[str]:
-        """Get list of paired Bluetooth device names."""
-        devices = []
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPBluetoothDataType"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                # Parse output for device names
-                lines = result.stdout.split("\n")
-                for i, line in enumerate(lines):
-                    # Look for lines that contain device information
-                    # system_profiler output format includes "Device Name: " entries
-                    if "Device Name:" in line:
-                        device_name = line.split("Device Name:")[-1].strip()
-                        if device_name:
-                            devices.append(device_name)
-        except OSError:
-            pass
-        return devices
+        discoverable = {"attrib_on": True, "attrib_off": False}.get(
+            props.get("controller_discoverable")
+        )
+        power_on = {"attrib_on": True, "attrib_off": False}.get(
+            props.get("controller_state")
+        )
+        devices: list[str] = []
+        for key in ("device_connected", "device_not_connected"):
+            for item in entry.get(key) or []:
+                if isinstance(item, dict):
+                    devices.extend(str(name) for name in item)
+        return {"power_on": power_on, "discoverable": discoverable, "devices": devices}

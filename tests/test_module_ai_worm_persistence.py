@@ -280,3 +280,25 @@ def test_known_bad_label_still_critical_and_named(tmp_path):
     finding = mod._finding_from_launchagent(raw[0])
     assert finding.severity == Severity.CRITICAL
     assert "known malware" in finding.title and "miasma" in finding.description
+
+
+def test_unrecognised_sessionstart_hook_is_not_called_malicious():
+    """A normal tool's hook (e.g. a Claude companion app) must not be described as malware
+    or have removal advice; real scan showed `node ~/.pixel-agents/hooks/claude-hook.js`."""
+    import importlib
+    from rescue.registry import discover_modules
+    from pathlib import Path as _P
+    mod = next(m for m in discover_modules(_P(__file__).parent.parent / "modules")
+               if m.name == "ai_worm_persistence")
+    low = mod._finding_from_sessionstart_hook({
+        "path": "/Users/example/.claude/settings.json",
+        "command": 'node "/Users/example/.pixel-agents/hooks/claude-hook.js"',
+        "threat": "unknown", "is_deadman_switch": False, "confidence": "low"})
+    text = low.description.lower()
+    assert "associated with malicious" not in text
+    assert "remove the entry" not in text
+    assert "not on our list of known malicious" in text
+    high = mod._finding_from_sessionstart_hook({
+        "path": "/x/settings.json", "command": "bad", "threat": "sandworm_mode",
+        "is_deadman_switch": False, "confidence": "high"})
+    assert "remove the entry" in high.description

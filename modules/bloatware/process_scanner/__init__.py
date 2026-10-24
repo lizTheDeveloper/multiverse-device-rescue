@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 from rescue.models import (
@@ -70,15 +71,28 @@ class Module(ModuleBase):
     def _make_finding(
         self, proc: ProcessInfo, entry: dict, severity: Severity
     ) -> Finding:
+        if entry["category"] in CRITICAL_CATEGORIES:
+            advice = (
+                "Don't ignore this one. It is not normal software. "
+                "Open 'Activity Monitor' (Mac) or 'Task Manager' (Windows), find the "
+                "name above and quit it. Then look for the program that installed it "
+                "(in Applications or Settings > Apps) and uninstall it the normal way. "
+                "If you don't remember installing anything like this, ask a trusted "
+                "tech-savvy person to help. Don't delete system files."
+            )
+        else:
+            advice = (
+                "You can usually ignore this. If you want to stop it, search "
+                "for 'Task Manager' (Windows) or 'Activity Monitor' (Mac), find the name "
+                "above, and choose 'End Task' or 'Quit'. Do not delete any files."
+            )
         return Finding(
             title=f"{entry['name']} is running in the background",
             description=(
                 f"We found {entry['name']} running on your device. This is a known program "
                 "that often uses system resources for no good reason.\n\n"
                 f"Here is what we know about it: {entry['description']}\n\n"
-                "What to do: You can usually ignore this. If you want to stop it, search "
-                "for 'Task Manager' (Windows) or 'Activity Monitor' (Mac), find the name "
-                "above, and choose 'End Task' or 'Quit'. Do not delete any files."
+                f"What to do: {advice}"
             ),
             severity=severity,
             category=self.category,
@@ -96,8 +110,50 @@ def _load_known_bloatware() -> list[dict]:
         return json.load(f)
 
 
+# Programs that run other files. Their own path is still checked (a miner copied
+# to /tmp/.x/python3 is caught) and so is the script they were told to run
+# (`node /tmp/xmrig.js`), but not their other arguments.
+_INTERPRETERS = {
+    "java", "node", "python", "python3", "ruby", "perl", "php", "bash", "zsh", "sh",
+    "osascript", "powershell", "pwsh", "cmd", "wscript", "cscript", "dotnet",
+}
+
+
+def _program_text(proc: ProcessInfo) -> str:
+    """The program's own name and path, plus the script an interpreter runs."""
+    name = (proc.name or "").lower()
+    command = proc.command or ""
+    # The program ends where its own name ends in the command line; whatever
+    # follows (a file being edited, a flag) is an argument.
+    idx = command.lower().find(name) if name else -1
+    if idx >= 0:
+        program = command[: idx + len(name)]
+    else:
+        # Name not visible in the command: arguments begin at the first " -flag".
+        program = re.split(r"\s-{1,2}\w", command, maxsplit=1)[0]
+    text = f"{name} {program}".lower()
+    base = re.sub(r"[\d.]+$", "", name.rsplit("/", 1)[-1].replace(".exe", ""))
+    prog_base = re.sub(r"[\d.]+$", "", program.rsplit("/", 1)[-1].lower().replace(".exe", ""))
+    if base in _INTERPRETERS or prog_base in _INTERPRETERS:
+        # java runs .jar files that are usually games/servers: not matched by name
+        if base != "java" and prog_base != "java":
+            script = _script_argument(command[len(program):] if idx >= 0 else command)
+            if script:
+                text += " " + script
+    return text
+
+
+def _script_argument(rest: str) -> str:
+    """Basename of the first non-flag argument (the script), lowercased."""
+    for token in rest.split():
+        if token.startswith("-"):
+            continue
+        return token.strip("\"'").rsplit("/", 1)[-1].lower()
+    return ""
+
+
 def _match_bloatware(proc: ProcessInfo, known_bloatware: list[dict]) -> dict | None:
-    haystack = f"{proc.name} {proc.command}".lower()
+    haystack = _program_text(proc)
     for entry in known_bloatware:
         if entry["process_pattern"].lower() in haystack:
             return entry

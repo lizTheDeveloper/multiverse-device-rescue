@@ -26,337 +26,178 @@ def _get_module():
     return next(m for m in modules if m.name == "wifi_security_audit")
 
 
-def _make_run(current_network_output="", saved_networks_output="", profiler_output=""):
-    """Create a mock subprocess.run function."""
+# Shapes captured on macOS 26.3.1: `system_profiler -json SPAirPortDataType` and
+# `networksetup -listpreferredwirelessnetworks en0`. Without Location access macOS
+# reports SSIDs as "<redacted>", and `networksetup -getairportnetwork` says
+# "You are not associated with an AirPort network." even while connected.
+import json
+
+
+def _profiler(current_mode=None, current_name="<redacted>", connected=True, nearby=()):
+    iface = {
+        "_name": "en0",
+        "spairport_status_information": (
+            "spairport_status_connected" if connected else "spairport_status_inactive"),
+        "spairport_airport_other_local_wireless_networks": [
+            {"_name": n, "spairport_security_mode": m} for n, m in nearby],
+    }
+    if connected:
+        iface["spairport_current_network_information"] = {
+            "_name": current_name, "spairport_security_mode": current_mode}
+    awdl = {"_name": "awdl0", "spairport_wireless_mac_address": "de:94:0b:42:9e:51"}
+    return json.dumps({"SPAirPortDataType": [{"spairport_airport_interfaces": [iface, awdl]}]})
+
+
+def _saved(*names):
+    return "Preferred networks on en0:\n" + "".join(f"\t{n}\n" for n in names)
+
+
+def _make_run(profiler_output=None, saved_output=None, profiler_rc=0, saved_rc=0):
+    calls = []
 
     def fake_run(cmd, **kwargs):
-        result = MagicMock()
-        result.returncode = 0
-        result.stderr = ""
-        result.stdout = ""
+        calls.append(list(cmd))
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        if cmd[0] == "system_profiler":
+            r.stdout = profiler_output if profiler_output is not None else _profiler(
+                "spairport_security_mode_wpa3_personal")
+            r.returncode = profiler_rc
+        elif cmd[0] == "networksetup":
+            r.stdout = saved_output if saved_output is not None else _saved("HomeNet")
+            r.returncode = saved_rc
+        return r
 
-        # cmd can be a list or string depending on how it's called
-        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
-
-        if "getairportnetwork" in cmd_str:
-            result.stdout = current_network_output
-        elif "listpreferredwirelessnetworks" in cmd_str:
-            result.stdout = saved_networks_output
-        elif "system_profiler" in cmd_str:
-            result.stdout = profiler_output
-
-        return result
-
+    fake_run.calls = calls
     return fake_run
 
 
-class TestWiFiSecurityAudit:
-    """Tests for the Wi-Fi Security Audit module."""
-
-    def test_module_loads(self):
-        """Test that the module loads correctly."""
-        module = _get_module()
-        assert module.name == "wifi_security_audit"
-        assert module.category == "network"
-        assert Platform.DARWIN in module.platforms
-        assert module.risk_level == RiskLevel.SAFE
-
-    def test_no_wifi_connected(self):
-        """Test when Wi-Fi is off."""
-        module = _get_module()
-        profile = _make_profile()
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run("Wi-Fi is off.", ""),
-        ):
-            result = module.check(profile)
-
-            # Should have no findings when Wi-Fi is off
-            assert result.module_name == module.name
-            assert not result.has_issues
-
-    def test_wep_network_critical(self):
-        """Test CRITICAL finding for WEP network."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: LegacyNetwork"
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: LegacyNetwork\n"
-            "  Security: WEP\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, "", profiler_output),
-        ):
-            result = module.check(profile)
-
-            # Should have critical finding for WEP
-            critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-            assert len(critical_findings) > 0
-            assert any("WEP" in f.title for f in critical_findings)
-
-    def test_open_network_critical(self):
-        """Test CRITICAL finding for open network."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: OpenWiFi"
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: OpenWiFi\n"
-            "  Security: None\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, "", profiler_output),
-        ):
-            result = module.check(profile)
-
-            critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
-            assert len(critical_findings) > 0
-            assert any("open" in f.title.lower() for f in critical_findings)
-
-    def test_wpa2_only_warning(self):
-        """Test WARNING for WPA2 (should upgrade to WPA3)."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: ModernNetwork"
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: ModernNetwork\n"
-            "  Security: WPA2\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, "", profiler_output),
-        ):
-            result = module.check(profile)
-
-            warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-            assert len(warning_findings) > 0
-            assert any("WPA2" in f.title for f in warning_findings)
-
-    def test_wpa3_secure(self):
-        """Test no warning for WPA3."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: SecureNetwork"
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: SecureNetwork\n"
-            "  Security: WPA3\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, "", profiler_output),
-        ):
-            result = module.check(profile)
-
-            # WPA3 should not trigger security warnings
-            security_warnings = [
-                f
-                for f in result.findings
-                if f.severity == Severity.WARNING
-                and ("WPA" in f.title or "encryption" in f.title.lower())
-            ]
-            # Should not have WPA2/WEP warnings
-            assert not any("WPA2" in f.title for f in security_warnings)
-            assert not any("WEP" in f.title for f in security_warnings)
-
-    def test_saved_networks_wep(self):
-        """Test WARNING for WEP networks in saved list."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: GoodNetwork"
-        saved_networks = (
-            "Preferred networks:\n"
-            "OldNetwork\n"
-            "GoodNetwork\n"
-        )
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: GoodNetwork\n"
-            "  Security: WPA3\n"
-            "Network: OldNetwork\n"
-            "  Security: WEP\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, saved_networks, profiler_output),
-        ):
-            result = module.check(profile)
-
-            # Should warn about WEP in saved networks
-            wep_warnings = [f for f in result.findings if "WEP" in f.title and f.severity == Severity.WARNING]
-            assert len(wep_warnings) > 0
-
-    def test_saved_networks_open(self):
-        """Test WARNING for open networks in saved list."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: GoodNetwork"
-        saved_networks = (
-            "Preferred networks:\n"
-            "PublicWiFi\n"
-            "GoodNetwork\n"
-        )
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: GoodNetwork\n"
-            "  Security: WPA3\n"
-            "Network: PublicWiFi\n"
-            "  Security: None\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, saved_networks, profiler_output),
-        ):
-            result = module.check(profile)
-
-            # Should warn about open networks in saved list
-            open_warnings = [f for f in result.findings if "open" in f.title.lower() and f.severity == Severity.WARNING]
-            assert len(open_warnings) > 0
-
-    def test_fix_wep_connected(self):
-        """Test fix actions for WEP connection."""
-        module = _get_module()
-
-        # Create a finding for WEP connection
-        from rescue.models import Finding
-
-        findings_data = [
-            Finding(
-                title="CRITICAL: Currently connected via WEP network",
-                description="Test WEP connection",
-                severity=Severity.CRITICAL,
-                category="network",
-                data={"check": "wep_connected"},
-            )
-        ]
-        findings = type("FindingsResult", (), {"findings": findings_data, "module_name": "test"})()
-
-        result = module.fix(findings, Mode.AUTO)
-
-        assert len(result.actions) > 0
-        assert any("WEP" in a.title for a in result.actions)
-        assert all(a.success for a in result.actions)
-
-    def test_fix_open_network(self):
-        """Test fix actions for open network."""
-        module = _get_module()
-
-        from rescue.models import Finding
-
-        findings_data = [
-            Finding(
-                title="CRITICAL: Connected to open/unencrypted network",
-                description="Test open network",
-                severity=Severity.CRITICAL,
-                category="network",
-                data={"check": "open_network_connected"},
-            )
-        ]
-        findings = type("FindingsResult", (), {"findings": findings_data, "module_name": "test"})()
-
-        result = module.fix(findings, Mode.AUTO)
-
-        assert len(result.actions) > 0
-        assert any("open" in a.title.lower() for a in result.actions)
-
-    def test_fix_wpa2_upgrade(self):
-        """Test fix actions for WPA2 upgrade suggestion."""
-        module = _get_module()
-
-        from rescue.models import Finding
-
-        findings_data = [
-            Finding(
-                title="WARNING: Using WPA2 (consider upgrading to WPA3)",
-                description="Test WPA2",
-                severity=Severity.WARNING,
-                category="network",
-                data={"check": "wpa2_only"},
-            )
-        ]
-        findings = type("FindingsResult", (), {"findings": findings_data, "module_name": "test"})()
-
-        result = module.fix(findings, Mode.AUTO)
-
-        assert len(result.actions) > 0
-        assert any("WPA3" in a.title for a in result.actions)
-
-    def test_summary_info_finding(self):
-        """Test that summary info finding is generated."""
-        module = _get_module()
-        profile = _make_profile()
-
-        current_network = "Current Wi-Fi Network: TestNetwork"
-        saved_networks = "Preferred networks:\nTestNetwork\nOtherNetwork\n"
-        profiler_output = (
-            "Current Network Information:\n"
-            "  SSID: TestNetwork\n"
-            "  Security: WPA3\n"
-        )
-
-        with patch(
-            "modules.network.wifi_security_audit.subprocess.run",
-            side_effect=_make_run(current_network, saved_networks, profiler_output),
-        ):
-            result = module.check(profile)
-
-            # Should have an info summary finding
-            info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-            assert len(info_findings) > 0
-            assert any("wi-fi security settings" in f.title.lower() for f in info_findings)
-
-
-def _saved_sec(security_by_name):
+def _check(**kw):
     mod = _get_module()
-    mod._get_network_security_info = lambda n: {"security": security_by_name[n]}
-    return mod
+    fake = _make_run(**kw)
+    with patch("subprocess.run", side_effect=fake):
+        return mod, mod.check(_make_profile()), fake
+
+
+def test_module_loads():
+    mod = _get_module()
+    assert mod.name == "wifi_security_audit"
+    assert mod.category == "network"
+    assert Platform.DARWIN in mod.platforms
+
+
+def test_connected_network_is_read_even_when_networksetup_says_not_associated():
+    _, result, _ = _check(profiler_output=_profiler("spairport_security_mode_wep"))
+    f = next(f for f in result.findings if f.data.get("check") == "wep_connected")
+    assert f.severity == Severity.CRITICAL
+    assert "<redacted>" not in f.title and "<redacted>" not in f.description
+
+
+def test_wpa2_is_info_not_a_warning():
+    _, result, _ = _check(profiler_output=_profiler("spairport_security_mode_wpa2_personal_mixed"))
+    f = next(f for f in result.findings if f.data.get("check") == "wpa2_only")
+    assert f.severity == Severity.INFO
+
+
+def test_wpa3_has_no_security_finding():
+    _, result, _ = _check()
+    assert not any(f.severity != Severity.INFO for f in result.findings)
+    assert "wpa3" not in " ".join(f.title.lower() for f in result.findings if f.severity != Severity.INFO)
+
+
+def test_open_network_connected_warns():
+    _, result, _ = _check(profiler_output=_profiler("spairport_security_mode_none"))
+    f = next(f for f in result.findings if f.data.get("check") == "open_network_connected")
+    assert f.severity == Severity.WARNING
+
+
+def test_unreadable_security_type_is_not_called_open_or_safe():
+    _, result, _ = _check(profiler_output=_profiler(None))
+    assert any(f.data.get("check") == "security_unknown" for f in result.findings)
+    assert not any(f.data.get("check") in ("open_network_connected", "wpa2_only") for f in result.findings)
+
+
+def test_system_profiler_runs_once_not_once_per_saved_network():
+    names = [f"Net{i}" for i in range(198)]
+    _, result, fake = _check(saved_output=_saved(*names))
+    assert sum(1 for c in fake.calls if c[0] == "system_profiler") == 1
+    summary = next(f for f in result.findings if f.data.get("check") == "wifi_summary")
+    assert summary.data["saved_networks_count"] == 198
+
+
+def test_saved_weak_network_in_range_is_flagged():
+    _, result, _ = _check(
+        profiler_output=_profiler("spairport_security_mode_wpa3_personal", nearby=[
+            ("OldRouter", "spairport_security_mode_wep"), ("Cafe", "spairport_security_mode_none")]),
+        saved_output=_saved("HomeNet", "OldRouter", "Cafe"),
+    )
+    checks = {f.data.get("check"): f for f in result.findings}
+    assert checks["wep_saved"].data["networks"] == ["OldRouter"]
+    assert checks["open_saved"].data["networks"] == ["Cafe"]
+
+
+def test_not_connected_gives_no_current_network_finding():
+    _, result, _ = _check(profiler_output=_profiler(connected=False))
+    assert not any(f.data.get("check") in ("wep_connected", "open_network_connected") for f in result.findings)
+
+
+def test_failed_system_profiler_is_not_clean():
+    _, result, _ = _check(profiler_rc=1)
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def test_unreadable_saved_list_is_reported():
+    _, result, _ = _check(saved_rc=1)
+    assert any(f.code == "network.wifi_security_audit.couldnt_check" for f in result.findings)
 
 
 def test_every_finding_carries_its_check_code():
-    from tests.test_network_codes import assert_codes_match_check
-
+    _, result, _ = _check(profiler_output=_profiler("spairport_security_mode_wep"),
+                          saved_output=_saved("A"))
+    assert all(f.code for f in result.findings)
     mod = _get_module()
-    findings = []
-    findings += mod._check_current_connection(
-        {"name": "A", "security": "WEP", "is_hidden": True}
-    )
-    findings += mod._check_current_connection({"name": "B", "security": "None"})
-    findings += mod._check_current_connection({"name": "C", "security": "WPA2 Personal"})
-    findings += mod._check_current_connection({"name": "D", "security": "Unknown"})
-    mod = _saved_sec({"w": "WEP", "o": "None"})
-    findings += mod._check_saved_networks([{"name": "w"}, {"name": "o"}])
-    findings.append(mod._get_summary({"name": "A", "security": "WEP"}, [{"name": "w"}]))
-    assert_codes_match_check(findings, "wifi_security_audit")
-    assert {f.data["check"] for f in findings} == {
-        c.rsplit(".", 1)[1] for c in mod.emits_codes
-    }
+    assert {f.code for f in result.findings} <= set(mod.emits_codes)
 
 
-def test_unknown_security_is_not_open():
-    mod = _get_module()
-    findings = mod._check_current_connection({"name": "Cafe", "security": "Unknown"})
-    assert not [f for f in findings if f.data["check"] == "open_network_connected"]
-    unknown = [f for f in findings if f.data["check"] == "security_unknown"]
-    assert len(unknown) == 1
-    f = unknown[0]
-    assert f.severity == Severity.INFO
-    assert f.title == "Couldn't read your Wi-Fi's security type"
-    assert "not checked" in f.description.lower()
-    assert "safe" not in f.description.lower().replace("not safe", "")
+def test_fix_actions_are_guidance_only():
+    mod, result, _ = _check(profiler_output=_profiler("spairport_security_mode_wep"))
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.actions and all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
+
+
+def test_readable_ssid_open_and_wep_do_not_crash():
+    for mode, check in (("spairport_security_mode_none", "open_network_connected"),
+                        ("spairport_security_mode_wep", "wep_connected"),
+                        ("spairport_security_mode_wpa2_personal", "wpa2_only")):
+        _, result, _ = _check(profiler_output=_profiler(mode, current_name="HomeNet"))
+        f = next(f for f in result.findings if f.data.get("check") == check)
+        assert "'HomeNet'" in f.description or "'HomeNet'" in f.title
+
+
+def test_hidden_names_mean_saved_networks_not_checked_and_summary_says_so():
+    _, result, _ = _check(
+        profiler_output=_profiler("spairport_security_mode_wpa3_personal", nearby=[
+            ("<redacted>", "spairport_security_mode_none")]),
+        saved_output=_saved("A", "B"))
+    c = [f for f in result.findings if f.code.endswith("couldnt_check")]
+    assert c and "2 saved" in c[0].description
+    summary = next(f for f in result.findings if f.data.get("check") == "wifi_summary")
+    assert "0 of them" in summary.description
+
+
+def test_one_hidden_ssid_nearby_does_not_stop_judging_the_others():
+    """A nearby network with no name must not disable the saved-network check."""
+    import json as _j
+    data = _j.loads(_profiler("spairport_security_mode_wpa3_personal", nearby=[
+        ("CafeFree", "spairport_security_mode_none")]))
+    nets = data["SPAirPortDataType"][0]["spairport_airport_interfaces"][0][
+        "spairport_airport_other_local_wireless_networks"]
+    nets.insert(0, {"spairport_security_mode": "spairport_security_mode_wpa2_personal"})  # hidden SSID
+    _, result, _ = _check(profiler_output=_j.dumps(data), saved_output=_saved("CafeFree", "Home"))
+    assert any(f.data.get("check") == "open_saved" and f.data["networks"] == ["CafeFree"]
+               for f in result.findings)
+    c = next(f for f in result.findings if f.code.endswith("couldnt_check"))
+    assert "1 of your 2" in c.description

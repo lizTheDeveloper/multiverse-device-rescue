@@ -142,20 +142,33 @@ class Module(ModuleBase):
                 )
             )
 
-        # Flag INFO for all listening ports with process information
-        all_ports_info = []
+        # One line per port and program (the same port is usually listed once for IPv4
+        # and again for IPv6), with who can reach it.
+        grouped: dict = {}
         for port_info in listening_ports:
-            port = port_info["port"]
-            address = port_info["address"]
-            process = port_info["process"]
+            key = (port_info["port"], port_info["process"])
+            grouped.setdefault(key, []).append(port_info["address"])
 
+        def scope(addresses):
+            if any(a in ALL_INTERFACES for a in addresses):
+                return 0, "open to your whole network"
+            if all(a.startswith("127.") or a == "::1" for a in addresses):
+                return 2, "this computer only"
+            return 1, "reachable from one network address"
+
+        entries = []
+        for (port, process), addresses in grouped.items():
+            rank, text = scope(addresses)
             service_name = WELL_KNOWN_PORTS.get(port, "custom")
-            all_ports_info.append(
+            entries.append((rank, port, (
                 f"Port {port} ({service_name}) - "
-                f"{process or 'program not visible'} on {address}"
-            )
+                f"{process or 'program not visible'}: {text}"
+            )))
+        entries.sort(key=lambda e: (e[0], e[1]))
+        all_ports_info = [e[2] for e in entries]
+        network_open = sum(1 for e in entries if e[0] == 0)
 
-        unseen = sum(1 for p in listening_ports if p["process"] is None)
+        unseen = sum(1 for (port, process) in grouped if process is None)
         if all_ports_info:
             note = ""
             if unseen:
@@ -167,8 +180,10 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Open ports: {len(all_ports_info)}",
                     description=(
-                        f"Found {len(all_ports_info)} listening port(s):\n"
-                        f"{chr(10).join(all_ports_info)}{note}"
+                        f"Found {len(all_ports_info)} listening port(s), "
+                        f"{network_open} open to your whole network and "
+                        f"{len(all_ports_info) - network_open} limited to this computer "
+                        f"or one address:\n{chr(10).join(all_ports_info)}{note}"
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -177,6 +192,7 @@ class Module(ModuleBase):
                         "check": "listening_ports",
                         "count": len(all_ports_info),
                         "ports": all_ports_info,
+                        "open_to_network": network_open,
                         "unseen": unseen,
                         "platform": platform,
                     },

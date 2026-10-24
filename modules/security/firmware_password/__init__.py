@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -53,7 +54,7 @@ class Module(ModuleBase):
                         "What to do: Nothing right now. You can see your chip in the "
                         "Apple menu > About This Mac."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.firmware_password.chip_type_detection_failed",
                     data={"check": "chip_type_detection"},
@@ -132,23 +133,13 @@ class Module(ModuleBase):
                         title="Startup Security Utility Status",
                         description=(
                             "Apple Silicon Macs use the Startup Security Utility instead of "
-                            "firmware passwords. This provides multiple security options:\n\n"
-                            "Security Policies:\n"
-                            "- Full Security: Requires signed software and allows booting from "
-                            "external drives\n"
-                            "- Reduced Security: Allows older versions of macOS and updates to "
-                            "older versions\n"
-                            "- Permissive Security: Allows booting into single-user mode and "
-                            "NVRAM reset\n\n"
-                            "Secure Boot Options:\n"
-                            "- Full Security: Maximum protection\n"
-                            "- Medium Security: Allows some modifications\n"
-                            "- No Security: Minimal protection\n\n"
-                            "To review or change these settings:\n"
-                            "1. Reboot into Recovery Mode (Cmd+R during startup)\n"
-                            "2. Go to Utilities > Startup Security Utility\n"
-                            "3. Select your drive and adjust the settings as needed\n"
-                            "4. You may be prompted to enter your Apple ID credentials"
+                            "a firmware password. It can only be opened from Recovery, so "
+                            "Reclaim City did not check it. To look at it yourself:\n"
+                            "1. Shut down the Mac\n"
+                            "2. Press and hold the power button until startup options appear\n"
+                            "3. Choose Options, then Continue\n"
+                            "4. Choose Utilities > Startup Security Utility and select your disk\n"
+                            "The usual setting, Full Security, is the right one for most people."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -163,14 +154,30 @@ class Module(ModuleBase):
 
     def _get_chip_type(self) -> str | None:
         """
-        Detect CPU architecture using uname -m.
-        Returns: "Intel", "Apple Silicon", or None if unable to determine
+        Returns "Intel", "Apple Silicon", or None if it can't be told.
+
+        hw.optional.arm64 is 1 on Apple Silicon even for a program running under
+        Rosetta (where `uname -m` wrongly says x86_64); it doesn't exist on Intel.
         """
+        try:
+            result = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip() == "1":
+                return "Apple Silicon"
+        except (OSError, subprocess.SubprocessError):
+            pass
         try:
             result = subprocess.run(
                 ["/usr/bin/uname", "-m"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode != 0:
                 return None
@@ -193,11 +200,15 @@ class Module(ModuleBase):
                 ["/usr/libexec/firmwarepasswd", "-check"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             output = result.stdout.lower() + result.stderr.lower()
+            # Documented output: "Password Enabled: Yes" or "Password Enabled: No"
+            state = re.search(r"password enabled:\s*(yes|no)\b", output)
+            state = state.group(1) if state else None
 
-            # If the output contains "yes", firmware password is set
-            if "yes" in output:
+            if state == "yes":
                 findings.append(
                     Finding(
                         title="Firmware password: Set",
@@ -213,8 +224,7 @@ class Module(ModuleBase):
                         data={"check": "firmware_password_set"},
                     )
                 )
-            # If output contains "no", firmware password is not set
-            elif "no" in output:
+            elif state == "no":
                 findings.append(
                     Finding(
                         title="Your Mac's startup security is not locked",
@@ -225,7 +235,7 @@ class Module(ModuleBase):
                             "mode to reset your password or install software. It is a "
                             "precaution for if your device is lost or stolen.\n\n"
                             "What to do: On an Intel Mac, restart while holding Command-R, "
-                            "then choose Utilities > Startup Security Utility and set a "
+                            "then choose Utilities > Firmware Password Utility and set a "
                             "firmware password. Write it down somewhere safe: if it's lost, "
                             "only Apple can remove it."
                         ),
@@ -265,7 +275,7 @@ class Module(ModuleBase):
                     data={"check": "firmware_password_permission_denied"},
                 )
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError):  # includes timeouts
             findings.append(
                 Finding(
                     title="Firmware password: Check not possible",
@@ -285,17 +295,19 @@ class Module(ModuleBase):
         Check Startup Security Utility status on Apple Silicon Macs.
         Adds findings to the list.
         """
-        # For Apple Silicon, we report informational status
-        # The Startup Security Utility is only accessible from Recovery Mode
+        # macOS doesn't let a normal program read the Startup Security setting
+        # (it is only shown in Recovery), so nothing about it is checked here.
         findings.append(
             Finding(
-                title="Startup security settings (Apple Silicon)",
+                title="Startup security settings (Apple Silicon): not checked",
                 description=(
-                    "This Apple Silicon Mac uses the Startup Security Utility to manage "
-                    "firmware security. The startup security settings control allowed boot "
-                    "methods, external media access, and secure boot options. "
-                    "Review these settings in Recovery Mode to ensure they match your "
-                    "organization's security policies."
+                    "Apple Silicon Macs don't use a firmware password. Their startup "
+                    "security is set in the Startup Security Utility in Recovery, which "
+                    "this check can't read from inside macOS. So nothing about it was "
+                    "checked; this is not the same as it being fine.\n\n"
+                    "What to do: Nothing needed. To look at it yourself, shut down, then "
+                    "press and hold the power button until startup options appear, choose "
+                    "Options, and open Utilities > Startup Security Utility."
                 ),
                 severity=Severity.INFO,
                 category=self.category,

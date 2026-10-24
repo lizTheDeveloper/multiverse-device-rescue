@@ -30,6 +30,11 @@ KNOWN_CACHE_APPS = {
 }
 
 
+def _is_system_managed(folder_name: str) -> bool:
+    """Folders macOS itself manages; they are not apps and shouldn't be trashed by hand."""
+    return folder_name == "CloudKit" or folder_name.startswith("com.apple.")
+
+
 class Module(ModuleBase):
     name = "library_cache_cleanup"
     category = "performance"
@@ -71,15 +76,15 @@ class Module(ModuleBase):
                     description=(
                         "Your computer stores temporary files from apps in a folder called "
                         f"~/Library/Caches. Right now, these folders are using {_fmt_bytes(total_size)} "
-                        "of space. This is a lot, and it can make your computer feel "
-                        "slower or run out of storage.\n\n"
-                        "What to do: You can safely delete these files. Open Finder, "
-                        "press Command+Shift+G, type ~/Library/Caches, and press Enter. "
-                        "You can drag the folders of apps you don't use into the Trash. "
-                        "If you aren't sure which ones to delete, you can leave them "
-                        "for now."
+                        "of space. That is a lot of room, but caches like this are normal "
+                        "and rebuild themselves.\n\n"
+                        "What to do: Nothing is wrong. If you need the space, open "
+                        "Finder, press Command+Shift+G, type ~/Library/Caches, and press "
+                        "Enter. You can drag the folders of apps you no longer use into "
+                        "the Trash. Leave folders whose names start with com.apple. and "
+                        "the CloudKit folder alone."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "type": "total_cache_size",
@@ -92,28 +97,37 @@ class Module(ModuleBase):
         if has_single_warning:
             for app_name, size in cache_sizes.items():
                 if size >= SINGLE_CACHE_WARNING:
+                    managed = _is_system_managed(app_name)
+                    if managed:
+                        advice = (
+                            "What to do: Leave this one alone. macOS manages it itself "
+                            "(it holds data used to sync with iCloud and Apple services), "
+                            "and it is not an app you can uninstall."
+                        )
+                    else:
+                        advice = (
+                            "What to do: Nothing is wrong. If you need the space, quit the "
+                            "program it belongs to, then open Finder, press "
+                            "Command+Shift+G, type ~/Library/Caches, find the folder "
+                            f"'{app_name}', and move it to the Trash. It will create a "
+                            "new, smaller cache the next time it runs."
+                        )
                     findings.append(
                         Finding(
                             title=(
-                                f"Your {app_name} cache is taking up a lot of space ({_fmt_bytes(size)})"
+                                f"The '{app_name}' cache folder is using a lot of space ({_fmt_bytes(size)})"
                             ),
                             description=(
-                                f"The app {app_name} has saved {_fmt_bytes(size)} of temporary "
-                                "files. These are just leftovers from using the app, "
-                                "not important data. Having this much space used by one "
-                                "app is normal if you use it often, but it does take "
-                                "up room on your disk.\n\n"
-                                "What to do: You can safely delete this folder to free "
-                                "up space. Open Finder, press Command+Shift+G, type ~/Library/Caches, "
-                                f"find the folder for {app_name}, and move it to the Trash. "
-                                "The app will create a new, smaller cache the next time "
-                                "you use it."
+                                f"The cache folder '{app_name}' holds {_fmt_bytes(size)} of "
+                                "temporary files. These are leftovers kept to make things "
+                                "faster, not your documents.\n\n" + advice
                             ),
-                            severity=Severity.WARNING,
+                            severity=Severity.INFO,
                             category=self.category,
                             data={
                                 "type": "large_single_cache",
                                 "app_name": app_name,
+                                "system_managed": managed,
                                 "size_bytes": size,
                                 "size_formatted": _fmt_bytes(size),
                             },
@@ -127,7 +141,7 @@ class Module(ModuleBase):
                     description=(
                         f"Detected caches for {len(known_apps_info)} known cache-heavy applications: "
                         f"{', '.join(known_apps_info.keys())}. "
-                        f"These apps are known to accumulate large caches. "
+                        f"These apps tend to build up large caches. "
                         f"Total size: {_fmt_bytes(sum(known_apps_info.values()))}."
                     ),
                     severity=Severity.INFO,
@@ -199,10 +213,10 @@ class Module(ModuleBase):
                     Action(
                         title=f"High cache size: {size_str}",
                         description=(
-                            f"Total cache exceeds 10GB. To safely clear all caches:\n"
-                            f"  rm -rf ~/Library/Caches/*\n"
-                            f"All applications will regenerate their caches as needed on next launch. "
-                            f"Note: Some apps may need to be restarted after cache clearing."
+                            "Total cache exceeds 10GB. Nothing is wrong, but if you need the "
+                            "space: in Finder choose Go > Go to Folder, type ~/Library/Caches, "
+                            "and move the folders of apps you no longer use to the Trash. "
+                            "Leave com.apple.* folders and CloudKit alone."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -216,10 +230,14 @@ class Module(ModuleBase):
                     Action(
                         title=f"Large cache for {app_name}: {size_str}",
                         description=(
-                            f"The {app_name} cache uses {size_str}. This is safe to remove. "
-                            f"Restart {app_name} after deletion to regenerate the cache. "
-                            "To remove it, quit the app, then in Finder choose Go > Go to Folder, "
-                            "type ~/Library/Caches, and move its folder to the Trash."
+                            f"The cache folder '{app_name}' uses {size_str}. "
+                            + (
+                                "macOS manages this one itself; leave it alone."
+                                if finding.data.get("system_managed")
+                                else "It is safe to remove: quit the program it belongs to, then in "
+                                "Finder choose Go > Go to Folder, type ~/Library/Caches, and move "
+                                "its folder to the Trash. It rebuilds itself."
+                            )
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -254,9 +272,10 @@ class Module(ModuleBase):
                     Action(
                         title=f"Top cache directories: {size_str}",
                         description=(
-                            f"Largest cache directories (safe to remove):\n{cache_list}\n"
-                            f"You can selectively remove individual caches from ~/Library/Caches/ "
-                            f"or clear all with: rm -rf ~/Library/Caches/*"
+                            f"Largest cache directories:\n{cache_list}\n"
+                            "You can move the folders of apps you no longer use to the Trash "
+                            "(Finder > Go > Go to Folder > ~/Library/Caches). Leave com.apple.* "
+                            "folders and CloudKit alone."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -270,10 +289,10 @@ class Module(ModuleBase):
                     Action(
                         title=f"Cache overview: {size_str} in {dir_count} directories",
                         description=(
-                            f"Cache files are generally safe to delete. To manage caches:\n"
-                            f"  1. Individual app: rm -rf ~/Library/Caches/[app-name]\n"
-                            f"  2. All caches: rm -rf ~/Library/Caches/*\n"
-                            f"Note: Some cached data helps apps start faster. Delete selectively."
+                            "Cache files are generally safe to delete one app at a time: in "
+                            "Finder choose Go > Go to Folder, type ~/Library/Caches, and move "
+                            "the folder of an app you no longer use to the Trash. Leave "
+                            "com.apple.* folders and CloudKit alone."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,

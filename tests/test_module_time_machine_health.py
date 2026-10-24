@@ -35,212 +35,53 @@ def _make_subprocess_result(stdout="", stderr="", returncode=0):
     return result
 
 
-def _fake_run_healthy():
-    """Normal case: Time Machine with healthy backup and good space"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
+# Real `tmutil` output: with nothing set up it prints
+# "tmutil: No destinations configured." (exit 0); with a drive it prints a block
+# between "====" lines with Name/Kind/Mount Point/ID (Mount Point only while plugged in).
+import shutil
+from collections import namedtuple
 
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            # Return a recent backup path
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/Latest\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: Yes\n"
-                    "     Bytes Available: 1000000000\n"
-                    "     Bytes Total: 5000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(
-                stdout="Backup not running\n"
-            )
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(stdout="")
+NONE_CONFIGURED = "tmutil: No destinations configured.\n"
+
+
+def DEST(mounted=True, kind="Local"):
+    return (
+        "====================================================\n"
+        "Name          : Example Backup\n"
+        f"Kind          : {kind}\n"
+        + ("Mount Point   : /Volumes/Example Backup\n" if mounted else "")
+        + "ID            : 9F5ABDA2-0000-0000-0000-000000000000\n"
+    )
+
+
+_Usage = namedtuple("Usage", "total used free")
+
+
+def _fake(dest=DEST(), latest="/Volumes/Example Backup/Backups.backupdb/Mac/Latest\n",
+          status="Backup session status:\n{\n    Running = 0;\n}\n", log="",
+          dest_rc=0, latest_rc=0, dest_exc=None):
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["tmutil", "destinationinfo"]:
+            if dest_exc:
+                raise dest_exc
+            return _make_subprocess_result(stdout=dest, returncode=dest_rc)
+        if cmd[:2] == ["tmutil", "latestbackup"]:
+            return _make_subprocess_result(stdout=latest, returncode=latest_rc)
+        if cmd[:2] == ["tmutil", "status"]:
+            return _make_subprocess_result(stdout=status)
+        if cmd[0] == "log":
+            return _make_subprocess_result(stdout=log)
         return _make_subprocess_result()
     return fake_run
 
 
-def _fake_run_no_destination():
-    """No backup destination configured"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(stdout="", returncode=1)
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_destination_disconnected():
-    """Backup destination is disconnected"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/Latest\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: No\n"
-                    "     Bytes Available: 1000000000\n"
-                    "     Bytes Total: 5000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_stale_backup():
-    """Backup is older than 7 days"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/2026-06-25\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: Yes\n"
-                    "     Bytes Available: 1000000000\n"
-                    "     Bytes Total: 5000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_low_space():
-    """Backup destination has low free space"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/Latest\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            # Only 5% free space
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: Yes\n"
-                    "     Bytes Available: 500000000\n"
-                    "     Bytes Total: 10000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_with_errors():
-    """Backup has recent errors in system log"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/Latest\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: Yes\n"
-                    "     Bytes Available: 1000000000\n"
-                    "     Bytes Total: 5000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(
-                stdout="Error: Backup failed due to permission denied\n"
-            )
-        return _make_subprocess_result()
-    return fake_run
-
-
-def _fake_run_backup_running():
-    """Backup is currently running"""
-    def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list):
-            cmd_str = " ".join(cmd)
-        else:
-            cmd_str = cmd
-
-        if "tmutil" in cmd_str and "latestbackup" in cmd_str:
-            return _make_subprocess_result(
-                stdout="/Volumes/BackupDisk/Backups.backupdb/MyMac/Latest\n"
-            )
-        elif "tmutil" in cmd_str and "destinationinfo" in cmd_str:
-            return _make_subprocess_result(
-                stdout=(
-                    "     Name: External Drive\n"
-                    "     ID: ABC123DEF456\n"
-                    "     Kind: Physical\n"
-                    "     Mounted: Yes\n"
-                    "     Bytes Available: 1000000000\n"
-                    "     Bytes Total: 5000000000\n"
-                )
-            )
-        elif "tmutil" in cmd_str and "status" in cmd_str:
-            return _make_subprocess_result(
-                stdout="Running: backing up (1.2 GB of 42.5 GB)\n"
-            )
-        elif "log" in cmd_str and "show" in cmd_str:
-            return _make_subprocess_result(stdout="")
-        return _make_subprocess_result()
-    return fake_run
+def _check(days_old=2, free=2_000_000_000, total=5_000_000_000, **kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake(**kw)), \
+            patch("shutil.disk_usage", return_value=_Usage(total, total - free, free)), \
+            patch("modules.integrity.time_machine_health.Path.stat") as st:
+        st.return_value.st_mtime = (datetime.now() - timedelta(days=days_old)).timestamp()
+        return mod, mod.check(_make_profile())
 
 
 def test_time_machine_health_discovered():
@@ -250,172 +91,94 @@ def test_time_machine_health_discovered():
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_time_machine_health_healthy():
-    """Test healthy Time Machine status"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_healthy()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            # Mock recent backup date
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            result = mod.check(_make_profile())
-    # Healthy status should have findings but no CRITICAL or WARNING
-    assert len(result.findings) > 0
-    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
-    assert not any(f.severity == Severity.WARNING for f in result.findings)
+def test_healthy_plugged_in_drive_has_no_warning():
+    """Real tmutil output has no 'Mounted:' key; it used to read as 'not connected'."""
+    _, result = _check()
+    assert not any(f.severity in (Severity.CRITICAL, Severity.WARNING) for f in result.findings)
+    assert any(f.data.get("check") == "backup_current" for f in result.findings)
 
 
-def test_time_machine_health_no_destination():
-    """Test with no backup destination configured"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_destination()):
-        result = mod.check(_make_profile())
-    assert result.has_issues
+def test_no_destination_configured_warns_only_when_tmutil_says_so():
+    _, result = _check(dest=NONE_CONFIGURED)
     assert any(f.data.get("check") == "no_destination_configured" for f in result.findings)
-    assert any(f.severity == Severity.CRITICAL for f in result.findings)
-
-
-def test_time_machine_health_destination_disconnected():
-    """Test with disconnected destination"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_destination_disconnected()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "destination_disconnected" for f in result.findings)
     assert any(f.severity == Severity.WARNING for f in result.findings)
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
-def test_time_machine_health_stale_backup():
-    """Test with stale backup (>7 days old)"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_stale_backup()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            # Mock old backup date (10 days ago)
-            old_time = (datetime.now() - timedelta(days=10)).timestamp()
-            mock_stat.return_value.st_mtime = old_time
-            result = mod.check(_make_profile())
-    assert result.has_issues
-    assert any(f.data.get("check") == "backup_stale" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
+def test_tmutil_failure_is_not_reported_as_no_backups():
+    _, result = _check(dest="", dest_rc=1)
+    assert result.supported is False and result.unsupported_reason
+    assert not result.findings
 
 
-def test_time_machine_health_low_space():
-    """Test with low free space on destination"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_low_space()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            result = mod.check(_make_profile())
-    assert result.has_issues
+def test_tmutil_timeout_is_not_reported_as_no_backups():
+    import subprocess
+    _, result = _check(dest_exc=subprocess.TimeoutExpired("tmutil", 15))
+    assert result.supported is False
+
+
+def test_unplugged_drive_warns_once():
+    _, result = _check(dest=DEST(mounted=False))
+    checks = [f.data.get("check") for f in result.findings]
+    assert "destination_disconnected" in checks
+    assert "backup_date_unknown" not in checks
+
+
+def test_stale_backup_warns():
+    _, result = _check(days_old=10)
+    assert any(f.data.get("check") == "backup_stale" and f.severity == Severity.WARNING
+               for f in result.findings)
+
+
+def test_low_space_warns():
+    _, result = _check(free=100_000_000)
     assert any(f.data.get("check") == "low_destination_space" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
 
 
-def test_time_machine_health_recent_errors():
-    """Test with recent backup errors in system log"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_with_errors()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            result = mod.check(_make_profile())
-    assert result.has_issues
+def test_unreadable_backup_date_is_info_not_warning():
+    _, result = _check(latest="No machine directory found for host.\n", latest_rc=1)
+    f = next(f for f in result.findings if f.data.get("check") == "backup_date_unknown")
+    assert f.severity == Severity.INFO
+
+
+def test_recent_errors_warn():
+    _, result = _check(log="2026-10-23 E backupd [com.apple.TimeMachine] error: backup failed\n")
     assert any(f.data.get("check") == "recent_errors" for f in result.findings)
-    assert any(f.severity == Severity.WARNING for f in result.findings)
 
 
-def test_time_machine_health_backup_running():
-    """Test with backup currently running"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_backup_running()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            result = mod.check(_make_profile())
-    # Should have an INFO finding about backup running
+def test_backup_running_is_info():
+    _, result = _check(status="Backup session status:\n{\n    Running = 1;\n}\n")
     assert any(f.data.get("check") == "backup_running" for f in result.findings)
-    assert any(f.severity == Severity.INFO for f in result.findings)
 
 
-def test_time_machine_health_fix_no_destination():
-    """Test fix guidance for missing destination"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_no_destination()):
-        check = mod.check(_make_profile())
-        fix = mod.fix(check, Mode.MANUAL)
-    assert fix.all_succeeded
-    assert any("backup destination" in a.title.lower() for a in fix.actions)
-    assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-
-
-def test_time_machine_health_fix_destination_disconnected():
-    """Test fix guidance for disconnected destination"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_destination_disconnected()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-    assert fix.all_succeeded
-    assert any("reconnect" in a.title.lower() for a in fix.actions)
-
-
-def test_time_machine_health_fix_stale_backup():
-    """Test fix guidance for stale backup"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_stale_backup()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            old_time = (datetime.now() - timedelta(days=10)).timestamp()
-            mock_stat.return_value.st_mtime = old_time
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-    assert fix.all_succeeded
-    assert any("backup" in a.title.lower() for a in fix.actions)
-
-
-def test_time_machine_health_fix_low_space():
-    """Test fix guidance for low destination space"""
-    mod = _get_module()
-    with patch("subprocess.run", side_effect=_fake_run_low_space()):
-        with patch("modules.integrity.time_machine_health.Path.stat") as mock_stat:
-            recent_time = (datetime.now() - timedelta(days=2)).timestamp()
-            mock_stat.return_value.st_mtime = recent_time
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.MANUAL)
-    assert fix.all_succeeded
-    assert any("space" in a.title.lower() for a in fix.actions)
+def test_fix_actions_are_guidance():
+    mod, result = _check(dest=NONE_CONFIGURED)
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.actions and all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
 
 
 def test_time_machine_health_format_bytes():
-    """Test byte formatting utility"""
     mod = _get_module()
     assert "B" in mod._format_bytes(512)
-    assert "KB" in mod._format_bytes(1024 * 100)
-    assert "MB" in mod._format_bytes(1024 * 1024 * 50)
     assert "GB" in mod._format_bytes(1024 * 1024 * 1024 * 5)
 
 
-def test_time_machine_health_parse_destination_info():
-    """Test parsing of destination info"""
+def test_parse_real_destination_block():
     mod = _get_module()
-    output = (
-        "     Name: External Drive\n"
-        "     ID: ABC123DEF456\n"
-        "     Kind: Physical\n"
-        "     Mounted: Yes\n"
-        "     Bytes Available: 1000000000\n"
-        "     Bytes Total: 5000000000\n"
-    )
-    result = mod._parse_destination_info(output)
-    assert result is not None
-    assert result["name"] == "External Drive"
-    assert result["id"] == "ABC123DEF456"
-    assert result["kind"] == "Physical"
+    with patch("shutil.disk_usage", return_value=_Usage(5_000_000_000, 3_000_000_000, 2_000_000_000)):
+        result = mod._parse_destination_info(DEST())
+    assert result["name"] == "Example Backup"
+    assert result["kind"] == "Local"
     assert result["connected"] is True
-    assert result["bytes_available"] == 1000000000
-    assert result["bytes_total"] == 5000000000
+    assert result["bytes_available"] == 2_000_000_000
+    assert mod._parse_destination_info(DEST(mounted=False))["connected"] is False
+
+
+def test_unmounted_network_destination_is_normal_and_judged_by_backup_date():
+    """NAS / Time Capsule are mounted only during a backup."""
+    _, result = _check(dest=DEST(mounted=False, kind="Network"), days_old=2)
+    checks = [f.data.get("check") for f in result.findings]
+    assert "destination_disconnected" not in checks
+    assert "backup_current" in checks
+    _, result = _check(dest=DEST(mounted=False, kind="Network"), days_old=12)
+    assert any(f.data.get("check") == "backup_stale" for f in result.findings)

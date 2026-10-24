@@ -28,27 +28,21 @@ class Module(ModuleBase):
 
         try:
             version_str, build = self._run_sw_vers()
-        except subprocess.CalledProcessError as e:
-            findings.append(
-                Finding(
-                    title="We could not check your macOS version",
-                    description=(
-                        f"We tried to check your system version but the command failed: {e}.\n\n"
-                        "This is not the same as everything being fine. It just means "
-                        "we could not read the version number.\n\n"
-                        "What to do: Nothing urgent. You can see your version yourself in "
-                        "the Apple menu > About This Mac."
-                    ),
-                    severity=Severity.CRITICAL,
-                    category=self.category,
-                    data={"error": str(e)},
-                )
+        except (subprocess.SubprocessError, OSError) as e:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "Couldn't read this Mac's macOS version (sw_vers failed), so "
+                    "whether it still gets security updates was not checked. You can "
+                    "see your version yourself in the Apple menu > About This Mac."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         try:
             model = self._run_sysctl()
-        except subprocess.CalledProcessError:
+        except (subprocess.SubprocessError, OSError):
             model = "Unknown"
 
         # Parse major version
@@ -63,7 +57,11 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=f"macOS {version_name} is supported",
-                    description=f"Version {major_version} is currently supported with regular updates.",
+                    description=(
+                        f"Version {version_str} is currently supported by Apple with "
+                        "regular updates. Apple's list changes with each yearly release, "
+                        "so also check System Settings > General > Software Update."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={
@@ -78,7 +76,7 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title=f"macOS {version_name} receives security updates only",
-                    description=f"Version {major_version} is still supported but receives only security updates, not new features.",
+                    description=f"Version {version_str} is still supported but receives only security updates, not new features.",
                     severity=Severity.INFO,
                     category=self.category,
                     data={
@@ -94,7 +92,7 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Your macOS {version_name} no longer gets security updates",
                     description=(
-                        f"Your computer is running version {major_version}. Apple has "
+                        f"Your computer is running version {version_str}. Apple has "
                         "stopped sending security fixes for this version.\n\n"
                         "This means new vulnerabilities will not be patched, which can "
                         "make your computer less safe over time.\n\n"
@@ -117,7 +115,7 @@ class Module(ModuleBase):
                 Finding(
                     title=f"Your macOS {version_name} is very old and unsafe",
                     description=(
-                        f"Your computer is running version {major_version}. Apple stopped "
+                        f"Your computer is running version {version_str}. Apple stopped "
                         "sending security updates for this version more than two years "
                         "ago.\n\n"
                         "Without updates, your computer is much more likely to be affected "
@@ -255,19 +253,13 @@ def _get_eol_status(version: float) -> str:
         - "eol": end of life
         - "critical_eol": critically end of life (2+ years past EOL)
     """
-    # macOS 15 (Sequoia): supported
-    # macOS 14 (Sonoma): supported
-    # macOS 13 (Ventura): supported (security updates only)
-    # macOS 12 (Monterey): EOL
-    # macOS 11 (Big Sur): EOL
-    # macOS 10.15 (Catalina): CRITICAL EOL
-    # macOS 10.14 and below: CRITICAL EOL
-
-    if version >= 14.0:
+    # UPDATE EACH AUTUMN when Apple ships a new macOS: Apple patches the current
+    # major version and the two before it. As of 2026-10 that is 27, 26 and 15
+    # (macOS 16-25 do not exist), so 15 and newer are supported and 14 and older
+    # no longer get security updates.
+    if version >= 15.0:
         return "supported"
-    elif version >= 13.0 and version < 14.0:
-        return "security_only"
-    elif (version >= 12.0 and version < 13.0) or (version >= 11.0 and version < 12.0):
+    elif version >= 11.0:
         return "eol"
     elif version >= 10.0:
         # All 10.x versions are critical EOL
@@ -278,23 +270,21 @@ def _get_eol_status(version: float) -> str:
 
 def _get_version_name(version: float) -> str:
     """Get the friendly name for a macOS version."""
-    # Direct matches for major versions
-    if version >= 14.0 and version < 15.0:
-        return "Sonoma (14)"
-    elif version >= 15.0:
-        return "Sequoia (15)"
-    elif version >= 13.0 and version < 14.0:
-        return "Ventura (13)"
-    elif version >= 12.0 and version < 13.0:
-        return "Monterey (12)"
-    elif version >= 11.0 and version < 12.0:
-        return "Big Sur (11)"
-    elif version >= 10.15 and version < 11.0:
+    major = int(version)
+    names = {
+        26: "Tahoe (26)",
+        15: "Sequoia (15)",
+        14: "Sonoma (14)",
+        13: "Ventura (13)",
+        12: "Monterey (12)",
+        11: "Big Sur (11)",
+    }
+    if major in names:
+        return names[major]
+    if 10.15 <= version < 11.0:
         return "Catalina (10.15)"
-    elif version >= 10.14 and version < 10.15:
+    if 10.14 <= version < 10.15:
         return "Mojave (10.14)"
-    elif version < 10.14:
-        return f"macOS ({version})"
-
-    # Return generic name for unknown versions
+    if major >= 16:
+        return f"macOS {major}"
     return f"macOS ({version})"

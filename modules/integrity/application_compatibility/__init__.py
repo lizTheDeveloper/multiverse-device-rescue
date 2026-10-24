@@ -1,6 +1,8 @@
-import re
+import json
+import os
+import plistlib
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from rescue.models import (
     Action,
@@ -25,30 +27,33 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    # system_profiler lists Apple's own apps but, on some Macs, none of the apps
+    # the person installed, so these folders are read directly as well.
+    application_dirs = [
+        "/Applications",
+        "/Applications/Utilities",
+        os.path.expanduser("~/Applications"),
+    ]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get system_profiler output
-        system_profiler_output = self._run_system_profiler()
-        apps_info = _parse_system_profiler(system_profiler_output)
-
-        # Check if we got any app data
-        if not apps_info.get("apps"):
-            findings.append(
-                Finding(
-                    title="App check skipped",
-                    description=(
-                        "Could not retrieve application data from system_profiler. "
-                        "Application compatibility checks were skipped."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={"check": "unable_to_retrieve"},
-                )
+        profiler_apps = self._get_profiler_apps()
+        folder_apps = self._scan_application_folders()
+        if profiler_apps is None and not folder_apps:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "The list of installed apps couldn't be read (the system "
+                    "report failed or timed out and the Applications folders "
+                    "were empty or unreadable), so app compatibility was not checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
-
-        apps_list = apps_info.get("apps", [])
+        apps_list = list(profiler_apps or [])
+        known_paths = {a.get("path") for a in apps_list if a.get("path")}
+        apps_list.extend(a for a in folder_apps if a.get("path") not in known_paths)
 
         # Categorize applications by architecture
         bit_32_apps = [app for app in apps_list if app.get("kind") == "Intel (32-bit)"]
@@ -79,7 +84,21 @@ class Module(ModuleBase):
         # Check for Intel apps on Apple Silicon without Rosetta 2
         if profile.architecture == "arm64" and intel_apps:
             rosetta_installed = self._check_rosetta_installed()
-            if not rosetta_installed:
+            if rosetta_installed is None:
+                findings.append(
+                    Finding(
+                        title="Couldn't check for Rosetta 2",
+                        description=(
+                            f"This Mac has {len(intel_apps)} Intel-only app(s), but the "
+                            "check for Rosetta 2 (the translator that lets them run) "
+                            "didn't finish, so it is not known whether they will open."
+                        ),
+                        severity=Severity.INFO,
+                        category=self.category,
+                        data={"check": "rosetta_unknown", "apps": [a.get("name") for a in intel_apps][:10]},
+                    )
+                )
+            elif not rosetta_installed:
                 app_names = [app.get("name", "Unknown") for app in intel_apps]
                 findings.append(
                     Finding(
@@ -96,7 +115,7 @@ class Module(ModuleBase):
                         data={"check": "intel_without_rosetta", "apps": app_names[:10]},
                     )
                 )
-            elif intel_apps:
+            else:
                 # Just info: Intel apps present but Rosetta is available
                 app_names = [app.get("name", "Unknown") for app in intel_apps]
                 findings.append(
@@ -115,9 +134,9 @@ class Module(ModuleBase):
 
         # Check for outdated applications (>2 years without update)
         outdated_apps = []
-        cutoff_date = datetime.now() - timedelta(days=365*2)
+        cutoff_date = datetime.now().astimezone() - timedelta(days=365*2)
         for app in apps_list:
-            last_modified = app.get("last_modified")
+            last_modified = _parse_date(app.get("last_modified"))
             if last_modified and last_modified < cutoff_date:
                 outdated_apps.append({
                     "name": app.get("name", "Unknown"),
@@ -150,8 +169,12 @@ class Module(ModuleBase):
                     f"Installed applications: {len(apps_list)} total. "
                     f"Architecture breakdown: {len(universal_apps)} Universal, "
                     f"{len(arm_apps)} Apple Silicon native, "
-                    f"{len(intel_apps)} Intel, "
-                    f"{len(bit_32_apps)} 32-bit."
+                    f"{len(intel_apps)} Intel-only, "
+                    f"{len(bit_32_apps)} 32-bit"
+                    + (f"; {len(apps_list) - len(bit_32_apps) - len(intel_apps) - len(arm_apps) - len(universal_apps)} "
+                       "whose type couldn't be told (for example iPhone/iPad apps or scripts)."
+                       if len(apps_list) != len(bit_32_apps) + len(intel_apps) + len(arm_apps) + len(universal_apps)
+                       else ".")
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -162,6 +185,7 @@ class Module(ModuleBase):
                     "apple_silicon": len(arm_apps),
                     "intel": len(intel_apps),
                     "32bit": len(bit_32_apps),
+                    "unknown_type": len(apps_list) - len(bit_32_apps) - len(intel_apps) - len(arm_apps) - len(universal_apps),
                 },
             )
         )
@@ -174,18 +198,8 @@ class Module(ModuleBase):
         for finding in findings.findings:
             check = finding.data.get("check")
 
-            if check == "unable_to_retrieve":
-                actions.append(
-                    Action(
-                        title="Unable to retrieve application data",
-                        description=(
-                            "Application compatibility could not be assessed. "
-                            "Ensure system_profiler is accessible and try again."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
+            if check == "rosetta_unknown":
+                continue
 
             elif check == "32bit_apps":
                 apps = finding.data.get("apps", [])
@@ -211,9 +225,9 @@ class Module(ModuleBase):
                         description=(
                             f"This Apple Silicon Mac has Intel-only app(s) that require Rosetta 2: "
                             f"{', '.join(apps)}. "
-                            f"Install Rosetta 2 by: (1) Opening Terminal, (2) Running: "
-                            f"softwareupdate -i -a -R -k -x -b -g (3) Follow prompts to install. "
-                            f"Or use: /usr/sbin/softwareupdate -i -a to install via System Preferences."
+                            "Open one of these apps; macOS then offers to install Rosetta 2, "
+                            "and you click Install. Or, in Terminal, run: "
+                            "softwareupdate --install-rosetta --agree-to-license"
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -272,86 +286,151 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _run_system_profiler(self) -> str:
-        """Run system_profiler SPApplicationsDataType and return output."""
+    def _get_profiler_apps(self) -> list[dict] | None:
+        """Apps from `system_profiler SPApplicationsDataType -json`, or None if it failed."""
         try:
             result = subprocess.run(
-                ["system_profiler", "SPApplicationsDataType"],
+                ["system_profiler", "SPApplicationsDataType", "-json"],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                stdin=subprocess.DEVNULL,
+                timeout=35,
             )
-            return result.stdout
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return ""
+            if result.returncode != 0:
+                return None
+            raw = json.loads(result.stdout).get("SPApplicationsDataType", [])
+            if not isinstance(raw, list):
+                return None
+        except (subprocess.SubprocessError, ValueError, OSError):
+            return None
+        apps = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            apps.append({
+                "name": item.get("_name") or "An app with no name",
+                "kind": _PROFILER_KINDS.get(item.get("arch_kind")),
+                "version": item.get("version") or "",
+                "last_modified": item.get("lastModified"),
+                "path": item.get("path"),
+            })
+        return apps
 
-    def _check_rosetta_installed(self) -> bool:
-        """Check if Rosetta 2 is installed on Apple Silicon via arch -x86_64 /usr/bin/true"""
+    def _scan_application_folders(self) -> list[dict]:
+        """Read each .app bundle's Info.plist and the architecture of its program."""
+        apps = []
+        for folder in self.application_dirs:
+            try:
+                entries = sorted(os.scandir(folder), key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.name.endswith(".app") or not entry.is_dir():
+                    continue
+                info = {}
+                mtime = None
+                try:
+                    # Info.plist's date, not the folder's: self-updating apps replace
+                    # files inside the bundle and some bundles are dated 1979.
+                    plist_path = os.path.join(entry.path, "Contents", "Info.plist")
+                    mtime = os.stat(plist_path).st_mtime
+                    with open(plist_path, "rb") as fh:
+                        info = plistlib.load(fh)
+                except Exception:  # unreadable or malformed plist
+                    info = info or {}
+                executable = info.get("CFBundleExecutable")
+                kind = None
+                if executable:
+                    kind = self._kind_of_program(
+                        os.path.join(entry.path, "Contents", "MacOS", str(executable))
+                    )
+                newest = _newest_bundle_date(entry.path, info, mtime)
+                apps.append({
+                    "name": info.get("CFBundleDisplayName") or info.get("CFBundleName") or entry.name[:-4],
+                    "kind": kind,
+                    "version": info.get("CFBundleShortVersionString") or "",
+                    "last_modified": (
+                        datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None
+                    ),
+                    "path": entry.path,
+                })
+        return apps
+
+    def _kind_of_program(self, path: str) -> str | None:
+        """Architecture of a program from `file -b`, or None if it can't be told."""
+        try:
+            result = subprocess.run(
+                ["file", "-b", path],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return _kind_from_file_output(result.stdout) if result.returncode == 0 else None
+
+    def _check_rosetta_installed(self) -> bool | None:
+        """True/False if `arch -x86_64 /usr/bin/true` ran; None if it couldn't be tried."""
         try:
             result = subprocess.run(
                 ["arch", "-x86_64", "/usr/bin/true"],
                 capture_output=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             return result.returncode == 0
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return False
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
-def _parse_system_profiler(output: str) -> dict:
-    """Extract application info from system_profiler SPApplicationsDataType output."""
-    info = {"apps": []}
+# system_profiler -json "arch_kind" values
+_PROFILER_KINDS = {
+    "arch_arm_i64": "Universal",
+    "arch_arm": "Apple Silicon",
+    "arch_i64": "Intel",
+}
 
-    if not output:
-        return info
 
-    lines = output.split("\n")
-    current_app = None
+def _kind_from_file_output(text: str) -> str | None:
+    """Classify `file -b` output for a Mach-O program."""
+    has_x86 = "x86_64" in text
+    has_arm = "arm64" in text
+    if has_x86 and has_arm:
+        return "Universal"
+    if has_arm:
+        return "Apple Silicon"
+    if has_x86:
+        return "Intel"
+    if "i386" in text:
+        return "Intel (32-bit)"
+    return None
 
-    for line in lines:
-        # Skip empty lines
-        if not line.strip():
-            continue
 
-        # Skip header
-        if line.strip() == "Applications:":
-            continue
+def _parse_date(value) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.astimezone()
 
-        # Detect app entry: indented with 4 spaces, ends with colon
-        # Example: "    Finder:"
-        if line.startswith("    ") and not line.startswith("      ") and ":" in line:
-            # Save previous app if we have one
-            if current_app and "name" in current_app:
-                info["apps"].append(current_app)
-            # Start new app
-            app_name = line.strip().rstrip(":")
-            current_app = {"name": app_name}
-        elif current_app is not None and line.startswith("      ") and ":" in line:
-            # Parse properties (6 spaces indentation)
-            key, value = line.split(":", 1)
-            key = key.strip().lower()
-            value = value.strip()
 
-            if key == "kind":
-                current_app["kind"] = value
-            elif key == "version":
-                current_app["version"] = value
-            elif key == "last modified":
-                # Try to parse the date
-                try:
-                    current_app["last_modified"] = datetime.strptime(value, "%m/%d/%Y, %I:%M:%S %p")
-                except ValueError:
-                    try:
-                        current_app["last_modified"] = datetime.strptime(value, "%m/%d/%Y")
-                    except ValueError:
-                        current_app["last_modified"] = None
-            elif key == "signed by":
-                current_app["signed_by"] = value
-            elif key == "obtained from":
-                current_app["obtained_from"] = value
+_EARLIEST_PLAUSIBLE = 978307200  # 2001-01-01; reproducible builds stamp files 1980/1970
 
-    # Don't forget the last app
-    if current_app and "name" in current_app:
-        info["apps"].append(current_app)
 
-    return info
+def _newest_bundle_date(app_path: str, info: dict, plist_mtime):
+    """Newest believable date among Info.plist, the bundle folder and its program."""
+    candidates = [plist_mtime]
+    exe = info.get("CFBundleExecutable")
+    paths = [app_path]
+    if exe:
+        paths.append(os.path.join(app_path, "Contents", "MacOS", str(exe)))
+    for path in paths:
+        try:
+            candidates.append(os.stat(path).st_mtime)
+        except OSError:
+            pass
+    good = [c for c in candidates if c and c >= _EARLIEST_PLAUSIBLE]
+    return max(good) if good else None  # None = unknown: no "not updated" claim

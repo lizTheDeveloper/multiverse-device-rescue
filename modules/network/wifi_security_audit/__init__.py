@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 from typing import Optional
@@ -28,32 +29,75 @@ class Module(ModuleBase):
         "network.wifi_security_audit.wep_connected",
         "network.wifi_security_audit.open_network_connected",
         "network.wifi_security_audit.wpa2_only",
-        "network.wifi_security_audit.hidden_network",
         "network.wifi_security_audit.wep_saved",
         "network.wifi_security_audit.open_saved",
         "network.wifi_security_audit.wifi_summary",
         "network.wifi_security_audit.security_unknown",
+        "network.wifi_security_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
 
-        # Get current Wi-Fi connection info
-        current_network = self._get_current_network()
+        report = self._get_wifi_report()
+        if report is None:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    "This Mac's Wi-Fi report couldn't be read (system_profiler "
+                    "failed, timed out, or lists no Wi-Fi card), so Wi-Fi "
+                    "security was not checked."
+                ),
+            )
+        current_network, nearby, names_hidden = report
+
         if current_network:
             findings.extend(self._check_current_connection(current_network))
 
-        # Get saved/preferred networks
+        # Saved/preferred networks (names only; macOS doesn't store their security
+        # type where it can be read, so only those also visible nearby are judged)
         saved_networks = self._get_saved_networks()
-        if saved_networks:
-            findings.extend(self._check_saved_networks(saved_networks))
+        judged_count = 0
+        if saved_networks is None:
+            findings.append(self._couldnt_check_finding(
+                "the list of Wi-Fi networks your Mac has saved"))
+            saved_networks = []
+        elif saved_networks:
+            findings.extend(self._check_saved_networks(saved_networks, nearby))
+            judged_count = sum(1 for n in saved_networks if n["name"] in nearby)
+            unjudged = len(saved_networks) - judged_count
+            if unjudged:
+                why = (
+                    "macOS hides nearby network names from this check unless it has "
+                    "Location access"
+                    if names_hidden
+                    else "only saved networks that are in range right now, with a visible "
+                    "name, can be judged"
+                )
+                findings.append(self._couldnt_check_finding(
+                    f"the security type of {unjudged} of your {len(saved_networks)} "
+                    f"saved Wi-Fi networks ({why})"))
 
-        # Add overall summary
-        summary = self._get_summary(current_network, saved_networks)
+        summary = self._get_summary(current_network, saved_networks, judged_count)
         if summary:
             findings.append(summary)
 
         return CheckResult(module_name=self.name, findings=findings)
+
+    def _couldnt_check_finding(self, what: str) -> Finding:
+        return Finding(
+            title="Couldn't check part of your Wi-Fi settings",
+            description=(
+                f"This check could not read {what}. That is not the same as a clean "
+                "result; the other findings cover only what could be read."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="network.wifi_security_audit.couldnt_check",
+            data={"check": "couldnt_check", "what": what},
+        )
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         """Provide informational guidance on Wi-Fi security improvements."""
@@ -141,123 +185,91 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_current_network(self) -> Optional[dict]:
-        """Get current Wi-Fi network information."""
-        try:
-            # Get current network name
-            result = subprocess.run(
-                ["networksetup", "-getairportnetwork", "en0"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+    def _get_wifi_report(self):
+        """Read `system_profiler -json SPAirPortDataType` once.
 
-            if result.returncode != 0:
-                return None
-
-            # Parse output: "Current Wi-Fi Network: NetworkName" or "Wi-Fi is off."
-            output = result.stdout.strip()
-            if "off" in output.lower():
-                return None
-
-            # Extract network name
-            if ":" in output:
-                network_name = output.split(":", 1)[1].strip()
-                if network_name:
-                    # Get security info for current network
-                    security_info = self._get_network_security_info(network_name)
-                    return {
-                        "name": network_name,
-                        "security": security_info.get("security", "Unknown"),
-                        "is_hidden": security_info.get("is_hidden", False),
-                    }
-
-            return None
-        except (subprocess.SubprocessError, Exception):
-            return None
-
-    def _get_network_security_info(self, network_name: str) -> dict:
-        """Get security info for a specific network via system_profiler."""
+        Returns (current_network_or_None, nearby, names_hidden) or None if it couldn't be read.
+        current_network = {"name", "security"} (name is None when macOS hides the
+        SSID, which it does for programs without Location access);
+        nearby = {ssid: security} for networks currently in range with a visible name.
+        """
         try:
             result = subprocess.run(
-                ["system_profiler", "SPAirPortDataType"],
+                ["system_profiler", "-json", "SPAirPortDataType"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                stdin=subprocess.DEVNULL,
+                timeout=35,
             )
-
             if result.returncode != 0:
-                return {"security": "Unknown", "is_hidden": False}
+                return None
+            data = json.loads(result.stdout)
+            interfaces = data["SPAirPortDataType"][0]["spairport_airport_interfaces"]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+            return None
+        if not isinstance(interfaces, list):
+            return None
 
-            output = result.stdout
-            is_hidden = False
-            security = "Unknown"
+        current = None
+        nearby = {}
+        redacted = 0
+        for iface in interfaces:
+            if not isinstance(iface, dict) or "spairport_status_information" not in iface:
+                continue  # not a Wi-Fi radio (e.g. awdl0)
+            for net in iface.get("spairport_airport_other_local_wireless_networks") or []:
+                name = net.get("_name")
+                if name == "<redacted>":
+                    redacted += 1
+                elif not name:
+                    continue  # a hidden-SSID network: nothing to judge, not a redaction
+                else:
+                    nearby[name] = _security_label(net.get("spairport_security_mode"))
+            if iface.get("spairport_status_information") == "spairport_status_connected":
+                info = iface.get("spairport_current_network_information") or {}
+                name = info.get("_name")
+                current = {
+                    "name": None if (not name or name == "<redacted>") else name,
+                    "security": _security_label(info.get("spairport_security_mode")),
+                }
+        # macOS redacts names for every entry at once (no Location access)
+        return current, nearby, bool(redacted) and not nearby
 
-            # Look for the current network section
-            lines = output.split("\n")
-            in_current_network = False
-            for i, line in enumerate(lines):
-                if "Current Network Information:" in line:
-                    in_current_network = True
-                elif in_current_network:
-                    if "SSID:" in line or "Network Name:" in line:
-                        if network_name in line:
-                            # Found the network, look for security and other info
-                            for j in range(i, min(i + 20, len(lines))):
-                                if "Security:" in lines[j]:
-                                    security = lines[j].split(":", 1)[1].strip()
-                                elif "PHY Mode:" in lines[j]:
-                                    # Continue searching
-                                    pass
-                    elif line.strip() and not line.startswith(" "):
-                        # Left the network section
-                        in_current_network = False
-
-            # Simple heuristic: hidden networks don't show SSID broadcast
-            if "<hidden>" in output.lower() or "hidden" in output.lower():
-                is_hidden = True
-
-            return {"security": security, "is_hidden": is_hidden}
-        except (subprocess.SubprocessError, Exception):
-            return {"security": "Unknown", "is_hidden": False}
-
-    def _get_saved_networks(self) -> list[dict]:
-        """Get list of saved/preferred Wi-Fi networks."""
+    def _get_saved_networks(self):
+        """Names of saved Wi-Fi networks; None if the list couldn't be read."""
         try:
             result = subprocess.run(
                 ["networksetup", "-listpreferredwirelessnetworks", "en0"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
-
-            if result.returncode != 0:
-                return []
-
-            networks = []
-            for line in result.stdout.split("\n"):
-                line = line.strip()
-                if line and not line.startswith("Preferred networks:"):
-                    networks.append({"name": line})
-
-            return networks
-        except (subprocess.SubprocessError, Exception):
-            return []
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or "Preferred networks" not in result.stdout:
+            return None
+        return [
+            {"name": line.strip()}
+            for line in result.stdout.split("\n")[1:]
+            if line.strip()
+        ]
 
     def _check_current_connection(self, current_network: dict) -> list[Finding]:
         """Check security of current Wi-Fi connection."""
         findings = []
-        security = current_network.get("security", "Unknown").lower()
-        network_name = current_network.get("name", "Unknown")
+        security = (current_network.get("security") or "unknown").lower()
+        # macOS hides the network's name from programs without Location access
+        network_name = current_network.get("name") or "your current network"
+        quoted = f"'{network_name}'" if current_network.get("name") else network_name
 
         # Check for WEP
         if "wep" in security:
             findings.append(
                 Finding(
                     code="network.wifi_security_audit.wep_connected",
-                    title=f"Your Wi-Fi '{network_name}' uses WEP, which is easy to break",
+                    title=f"Your Wi-Fi {quoted} uses WEP, which is easy to break",
                     description=(
-                        f"Your Mac is connected to '{network_name}', which uses WEP. WEP "
+                        f"Your Mac is connected to {quoted}, which uses WEP. WEP "
                         "is an old security type that is easily broken. "
                         "This means people nearby can read your internet traffic, including "
                         "passwords and messages.\n\n"
@@ -276,13 +288,12 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for open/none security
         elif security == "unknown":
             findings.append(
                 Finding(
                     title="Couldn't read your Wi-Fi's security type",
                     description=(
-                        f"Your Mac is connected to '{network_name}', but Reclaim City "
+                        f"Your Mac is connected to {quoted}, but Reclaim City "
                         "could not read what kind of security it uses. The security "
                         "type was not checked, so this result does not say whether the "
                         "network is protected or not.\n\n"
@@ -300,20 +311,20 @@ class Module(ModuleBase):
             )
 
         # Check for open/none security
-        elif "none" in security or "open" in security:
+        elif security in ("none", "open"):
             findings.append(
                 Finding(
                     code="network.wifi_security_audit.open_network_connected",
-                    title=f"You are connected to an open Wi-Fi network: '{network_name}'",
+                    title=f"You are connected to an open Wi-Fi network: {quoted}",
                     description=(
-                        f"Your Mac is connected to '{network_name}', which has no encryption. "
+                        f"Your Mac is connected to {quoted}, which has no encryption. "
                         "This means anyone on the same Wi-Fi can see your internet traffic, "
                         "including passwords and messages.\n\n"
                         "What to do: Open System Settings > Wi-Fi and connect to a different, "
                         "secure network. "
                         "If you must use this one, turn on a VPN before doing anything sensitive."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "open_network_connected",
@@ -330,14 +341,14 @@ class Module(ModuleBase):
                     code="network.wifi_security_audit.wpa2_only",
                     title="Your Wi-Fi uses WPA2, which is secure but older",
                     description=(
-                        f"You are connected to '{network_name}' using WPA2. This is a "
+                        f"You are connected to {quoted} using WPA2. This is a "
                         "secure standard, but it is older. "
-                        "Newer Wi-Fi uses WPA3, which is harder to break. This is not "
-                        "an emergency, but an upgrade is better.\n\n"
+                        "Newer Wi-Fi uses WPA3, which is harder to break. This is a normal, "
+                        "safe setup and needs no action.\n\n"
                         "What to do: Nothing urgent. If you control the Wi-Fi router, "
                         "you can ask your provider or IT to enable WPA3."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "check": "wpa2_only",
@@ -347,40 +358,20 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check for hidden network
-        if current_network.get("is_hidden"):
-            findings.append(
-                Finding(
-                    code="network.wifi_security_audit.hidden_network",
-                    title=f"Connected to hidden network: {network_name}",
-                    description=(
-                        f"'{network_name}' is a hidden network (SSID not broadcast). "
-                        "Hidden networks offer only marginal additional security and may complicate troubleshooting."
-                    ),
-                    severity=Severity.INFO,
-                    category=self.category,
-                    data={
-                        "check": "hidden_network",
-                        "network": network_name,
-                    },
-                )
-            )
-
         return findings
 
-    def _check_saved_networks(self, saved_networks: list[dict]) -> list[Finding]:
-        """Check for weak security in saved networks."""
+    def _check_saved_networks(self, saved_networks: list[dict], nearby: dict) -> list[Finding]:
+        """Check saved networks that are also in range right now (their security can be read)."""
         findings = []
         weak_networks = {"wep": [], "open": []}
 
         for network in saved_networks:
             network_name = network.get("name", "")
-            security_info = self._get_network_security_info(network_name)
-            security = security_info.get("security", "Unknown").lower()
+            security = (nearby.get(network_name) or "unknown").lower()
 
             if "wep" in security:
                 weak_networks["wep"].append(network_name)
-            elif "none" in security or "open" in security:
+            elif security in ("none", "open"):
                 weak_networks["open"].append(network_name)
 
         # Report WEP networks in saved list
@@ -436,7 +427,8 @@ class Module(ModuleBase):
         return findings
 
     def _get_summary(
-        self, current_network: Optional[dict], saved_networks: list[dict]
+        self, current_network: Optional[dict], saved_networks: list[dict],
+        judged: int = 0,
     ) -> Optional[Finding]:
         """Generate informational summary of Wi-Fi security configuration."""
         if not current_network and not saved_networks:
@@ -445,11 +437,16 @@ class Module(ModuleBase):
         summary_parts = []
 
         if current_network:
-            security = current_network.get("security", "Unknown")
-            summary_parts.append(f"Currently connected to: {current_network['name']} ({security})")
+            security = current_network.get("security") or "security type not readable"
+            summary_parts.append(
+                f"Currently connected to: {current_network.get('name') or 'a network (name hidden by macOS)'} ({security})"
+            )
 
         saved_count = len(saved_networks)
-        summary_parts.append(f"Saved networks: {saved_count}")
+        summary_parts.append(
+            f"Saved networks: {saved_count}; the security type of {judged} of them could be checked "
+            "(only saved networks in range with a visible name can be)"
+        )
 
         description = "\n".join(summary_parts)
 
@@ -461,7 +458,15 @@ class Module(ModuleBase):
             category=self.category,
             data={
                 "check": "wifi_summary",
-                "current_network": current_network["name"] if current_network else None,
+                "current_network": (current_network.get("name") if current_network else None),
                 "saved_networks_count": saved_count,
             },
         )
+
+
+def _security_label(mode) -> str:
+    """'spairport_security_mode_wpa2_personal_mixed' -> 'wpa2 personal mixed'; None -> 'unknown'."""
+    if not isinstance(mode, str) or not mode:
+        return "unknown"
+    label = mode.replace("spairport_security_mode_", "").replace("_", " ").strip()
+    return label or "unknown"

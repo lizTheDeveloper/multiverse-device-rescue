@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -29,7 +30,18 @@ class Module(ModuleBase):
         findings = []
 
         # Check if backup destination is configured (CRITICAL if not)
-        destination_info = self._get_destination_info()
+        destination_info, destination_error = self._get_destination_info()
+        if destination_error:
+            return CheckResult(
+                module_name=self.name,
+                findings=[],
+                supported=False,
+                unsupported_reason=(
+                    f"Couldn't read the Time Machine settings ({destination_error}), "
+                    "so backups were not checked. This is not the same as having no "
+                    "backups; open System Settings > General > Time Machine to look."
+                ),
+            )
         if destination_info is None:
             findings.append(
                 Finding(
@@ -41,7 +53,7 @@ class Module(ModuleBase):
                         "What to do: Plug in an external drive, open System Settings > "
                         "General > Time Machine, click Add Backup Disk, and choose it."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={"check": "no_destination_configured"},
                 )
@@ -49,11 +61,14 @@ class Module(ModuleBase):
             return CheckResult(module_name=self.name, findings=findings)
 
         # Check if destination is connected
-        if not destination_info.get("connected", False):
+        is_network = (destination_info.get("kind") or "").lower() == "network"
+        # A NAS or Time Capsule is only mounted while a backup runs, so "not
+        # mounted" is normal for it; it is judged by its last backup date instead.
+        if not destination_info.get("connected", False) and not is_network:
             findings.append(
                 Finding(
                     title=(
-                        f"Your backup drive '{destination_info.get('name', 'Unknown')}' "
+                        f"Your backup drive '{destination_info.get('name') or 'unnamed'}' "
                         "is not connected"
                     ),
                     description=(
@@ -113,8 +128,13 @@ class Module(ModuleBase):
                 )
 
         # Check last backup date
-        last_backup = self._get_last_backup()
-        if last_backup is not None:
+        reachable = destination_info.get("connected") or is_network
+        last_backup = self._get_last_backup() if reachable else None
+        if last_backup is None and is_network:
+            last_backup = self._get_last_snapshot_date()
+        if not reachable:
+            pass  # the drive is unplugged: the "not connected" finding above covers it
+        elif last_backup is not None:
             days_since = (datetime.now() - last_backup).days
             if days_since > 7:
                 findings.append(
@@ -157,11 +177,12 @@ class Module(ModuleBase):
                     title="We could not check your last backup date",
                     description=(
                         "We could not read the history of your backups, so we do not know "
-                        "when the last one happened. \n\n"
-                        "What to do: Try running the checkup again. If it still fails, "
-                        "open System Settings > General > Time Machine to check the status manually."
+                        "when the last one happened. That is not the same as there being "
+                        "no recent backup.\n\n"
+                        "What to do: Open System Settings > General > Time Machine to "
+                        "check the status."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "backup_date_unknown"},
                 )
@@ -203,7 +224,7 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="Time Machine destination info",
-                    description=f"Destination: {destination_info.get('name', 'Unknown')} ({destination_info.get('kind', 'Unknown')})",
+                    description=f"Destination: {destination_info.get('name') or 'unnamed'} ({destination_info.get('kind') or 'type not reported'})",
                     severity=Severity.INFO,
                     category=self.category,
                     data={"check": "destination_info", "destination": destination_info},
@@ -290,55 +311,99 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_destination_info(self) -> dict | None:
-        """Get Time Machine backup destination info using tmutil destinationinfo."""
+    def _get_destination_info(self) -> tuple[dict | None, str | None]:
+        """Read `tmutil destinationinfo`.
+
+        Returns (info, error). info is None with error None when tmutil says no
+        destination is configured ("tmutil: No destinations configured.");
+        error is a short plain reason when tmutil could not be read at all.
+        """
         try:
             result = subprocess.run(
                 ["tmutil", "destinationinfo"],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                return self._parse_destination_info(result.stdout)
-            return None
-        except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
-            return None
+        except subprocess.TimeoutExpired:
+            return None, "tmutil took too long"
+        except (OSError, subprocess.SubprocessError):
+            return None, "tmutil couldn't be run"
+        text = (result.stdout or "") + (result.stderr or "")
+        if "no destinations configured" in text.lower():
+            return None, None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None, "tmutil failed"
+        info = self._parse_destination_info(result.stdout)
+        if info is None:
+            return None, "tmutil's answer wasn't understood"
+        return info, None
 
     def _parse_destination_info(self, output: str) -> dict | None:
-        """Parse tmutil destinationinfo output."""
-        info = {}
-        connected = False
+        """Parse tmutil destinationinfo output.
+
+        Real layout, one block per destination between '====' lines:
+            Name          : Backup Drive
+            Kind          : Local
+            Mount Point   : /Volumes/Backup Drive      (only while it is plugged in)
+            ID            : 9F5ABDA2-...
+        """
+        blocks = []
+        current: dict = {}
         for line in output.splitlines():
             line = line.strip()
-            if not line:
+            if line.startswith("===="):
+                if current:
+                    blocks.append(current)
+                current = {}
                 continue
             if ":" in line:
                 key, value = line.split(":", 1)
-                key = key.strip().lower()
-                value = value.strip()
-                if key == "name":
-                    info["name"] = value
-                elif key == "id" or key == "destination id":
-                    info["id"] = value
-                elif key == "kind":
-                    info["kind"] = value
-                elif key == "mounted":
-                    connected = value.lower() in ("yes", "true", "1")
-                elif key == "bytes available":
-                    try:
-                        info["bytes_available"] = int(value)
-                    except ValueError:
-                        pass
-                elif key == "bytes total":
-                    try:
-                        info["bytes_total"] = int(value)
-                    except ValueError:
-                        pass
-        if info:
-            info["connected"] = connected
-            return info
-        return None
+                current[key.strip().lower()] = value.strip()
+        if current:
+            blocks.append(current)
+        blocks = [b for b in blocks if "name" in b or "id" in b]
+        if not blocks:
+            return None
+        # Prefer a destination that is plugged in
+        block = next((b for b in blocks if b.get("mount point")), blocks[0])
+        info = {
+            "name": block.get("name"),
+            "kind": block.get("kind"),
+            "id": block.get("id"),
+            "connected": bool(block.get("mount point")),
+        }
+        mount = block.get("mount point")
+        if mount:
+            info["mount_point"] = mount
+            try:
+                usage = shutil.disk_usage(mount)
+                info["bytes_total"] = usage.total
+                info["bytes_available"] = usage.free
+            except OSError:
+                pass  # space unknown: no space finding is made
+        return info
+
+    def _get_last_snapshot_date(self) -> datetime | None:
+        """Newest SnapshotDates entry in Time Machine's preferences (no mount needed)."""
+        try:
+            result = subprocess.run(
+                ["defaults", "read", "/Library/Preferences/com.apple.TimeMachine", "Destinations"],
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        import re
+        dates = re.findall(r'"?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', result.stdout)
+        if not dates:
+            return None
+        try:
+            return max(datetime.strptime(d, "%Y-%m-%d %H:%M:%S") for d in dates)
+        except ValueError:
+            return None
 
     def _get_last_backup(self) -> datetime | None:
         """Get the date of the last backup using tmutil latestbackup."""
@@ -347,6 +412,7 @@ class Module(ModuleBase):
                 ["tmutil", "latestbackup"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=10,
             )
             if result.returncode == 0 and result.stdout.strip():
@@ -368,6 +434,7 @@ class Module(ModuleBase):
                 ["tmutil", "status"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=10,
             )
             if result.returncode == 0 and result.stdout.strip():
@@ -393,6 +460,7 @@ class Module(ModuleBase):
                 ],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=10,
             )
             if result.returncode == 0 and result.stdout.strip():

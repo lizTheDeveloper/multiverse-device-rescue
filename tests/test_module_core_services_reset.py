@@ -28,304 +28,73 @@ def _get_module():
     return next(m for m in modules if m.name == "core_services_reset")
 
 
+# Real macOS 26.3.1 `lsregister -dump`: 1778 "bundle id:" entries on a normal Mac,
+# and no ~/Library/Caches/com.apple.LaunchServices-*.csstore files anywhere.
+def _dump(n):
+    return "".join(f"--------\nbundle id:  com.example.app{i}\npath: /Applications/A{i}.app\n" for i in range(n))
+
+
+def _ok(stdout):
+    r = MagicMock()
+    r.returncode = 0
+    r.stdout = stdout
+    r.stderr = ""
+    return r
+
+
+def _check(stdout=None, exists=True, side_effect=None, returncode=0):
+    mod = _get_module()
+    result = _ok(stdout or "")
+    result.returncode = returncode
+    with patch("os.path.exists", return_value=exists), \
+            patch("subprocess.run", side_effect=side_effect, return_value=result):
+        return mod, mod.check(_make_profile())
+
+
 def test_core_services_reset_discovered():
-    """Test that the module is discovered correctly."""
     mod = _get_module()
     assert mod.name == "core_services_reset"
     assert mod.category == "integrity"
     assert mod.risk_level == RiskLevel.SAFE
 
 
-def test_core_services_reset_cache_not_found():
-    """Test when Launch Services cache is not found."""
-    mod = _get_module()
+def test_normal_mac_with_thousands_of_entries_is_not_a_warning():
+    """The old '50-100 is healthy, >100 warns' rule would flag every real Mac."""
+    _, result = _check(_dump(1778))
+    assert [f.severity for f in result.findings] == [Severity.INFO]
+    assert result.findings[0].data["registration_count"] == 1778
+    assert "50-100" not in result.findings[0].description
 
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[]):
-            result = mod.check(_make_profile())
 
-    assert result.has_issues
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert any("cache: not found" in f.title.lower() for f in info_findings)
+def test_missing_csstore_files_is_not_reported_as_a_clean_system():
+    _, result = _check(_dump(10))
+    text = " ".join(f.description for f in result.findings)
+    assert "clean system" not in text and "csstore" not in text
 
 
-def test_core_services_reset_normal_database_size():
-    """Test when Launch Services database size is normal (5-20MB)."""
-    mod = _get_module()
+def test_lsregister_missing_is_not_clean():
+    _, result = _check(exists=False)
+    assert result.supported is False and result.unsupported_reason
 
-    # Create mock .csstore files with normal size (10MB)
-    normal_size = 10 * 1024 * 1024
 
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = normal_size
+def test_lsregister_error_is_not_clean():
+    _, result = _check(side_effect=OSError("boom"))
+    assert result.supported is False
 
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=75
-            ):
-                result = mod.check(_make_profile())
 
-    # Should not have WARNING for database size
-    size_warnings = [
-        f for f in result.findings
-        if f.severity == Severity.WARNING and "larger than usual" in f.title.lower()
-    ]
-    assert len(size_warnings) == 0
+def test_lsregister_nonzero_exit_is_not_clean():
+    _, result = _check("", returncode=1)
+    assert result.supported is False
 
-    # Should have INFO status
-    assert any("app registration database" in f.title.lower() for f in result.findings)
 
+def test_lsregister_timeout_is_not_clean():
+    import subprocess
+    _, result = _check(side_effect=subprocess.TimeoutExpired("lsregister", 40))
+    assert result.supported is False
 
-def test_core_services_reset_bloated_database():
-    """Test when Launch Services database is bloated (>50MB)."""
-    mod = _get_module()
 
-    # Create mock .csstore files with large size (75MB)
-    large_size = 75 * 1024 * 1024
-
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = large_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=75
-            ):
-                result = mod.check(_make_profile())
-
-    # Should have WARNING for bloated database
-    assert result.has_issues
-    size_warnings = [
-        f for f in result.findings
-        if f.severity == Severity.WARNING and "larger than usual" in f.title.lower()
-    ]
-    assert len(size_warnings) == 1
-    assert "75" in size_warnings[0].title  # Should mention size
-
-
-def test_core_services_reset_high_registration_count():
-    """Test when app registration count is high (>100)."""
-    mod = _get_module()
-
-    normal_size = 10 * 1024 * 1024
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = normal_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=150
-            ):
-                result = mod.check(_make_profile())
-
-    # Should have WARNING for high registration count
-    assert result.has_issues
-    reg_warnings = [
-        f for f in result.findings
-        if f.severity == Severity.WARNING and "many entries" in f.title.lower()
-    ]
-    assert len(reg_warnings) == 1
-    assert "150" in reg_warnings[0].title
-
-
-def test_core_services_reset_normal_registration_count():
-    """Test when app registration count is normal."""
-    mod = _get_module()
-
-    normal_size = 10 * 1024 * 1024
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = normal_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=60
-            ):
-                result = mod.check(_make_profile())
-
-    # Should not have WARNING for registration count
-    reg_warnings = [
-        f for f in result.findings
-        if f.severity == Severity.WARNING and "many entries" in f.title.lower()
-    ]
-    assert len(reg_warnings) == 0
-
-    # Should have INFO status
-    info_findings = [f for f in result.findings if f.severity == Severity.INFO]
-    assert any("app registration database" in f.title.lower() for f in info_findings)
-
-
-def test_core_services_reset_multiple_csstore_files():
-    """Test with multiple .csstore files."""
-    mod = _get_module()
-
-    # Create multiple mock files that together exceed 50MB
-    mock_file1 = MagicMock()
-    mock_file1.stat.return_value.st_size = 30 * 1024 * 1024
-
-    mock_file2 = MagicMock()
-    mock_file2.stat.return_value.st_size = 25 * 1024 * 1024
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file1, mock_file2]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=75
-            ):
-                result = mod.check(_make_profile())
-
-    # Should have WARNING for bloated database
-    size_warnings = [
-        f for f in result.findings
-        if f.severity == Severity.WARNING and "larger than usual" in f.title.lower()
-    ]
-    assert len(size_warnings) == 1
-    # Total should be 55MB
-    assert "55" in size_warnings[0].title
-
-
-def test_core_services_reset_count_app_registrations():
-    """Test the _count_app_registrations method."""
-    mod = _get_module()
-
-    lsregister_output = """
-    bundle id:                 com.apple.Finder
-    bundle id:                 com.apple.Safari
-    bundle id:                 com.apple.Mail
-    bundle id:                 com.apple.TextEdit
-    """
-
-    with patch("os.path.exists", return_value=True):
-        with patch("subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 0
-            mock_result.stdout = lsregister_output
-            mock_run.return_value = mock_result
-
-            count = mod._count_app_registrations()
-
-    assert count == 4
-
-
-def test_core_services_reset_lsregister_not_found():
-    """Test when lsregister binary is not found."""
-    mod = _get_module()
-
-    with patch("os.path.exists", return_value=False):
-        count = mod._count_app_registrations()
-
-    assert count is None
-
-
-def test_core_services_reset_lsregister_error():
-    """Test graceful handling of lsregister errors."""
-    mod = _get_module()
-
-    with patch("os.path.exists", return_value=True):
-        with patch("subprocess.run", side_effect=OSError("command not found")):
-            count = mod._count_app_registrations()
-
-    assert count is None
-
-
-def test_core_services_reset_lsregister_returncode_error():
-    """Test graceful handling of lsregister non-zero return code."""
-    mod = _get_module()
-
-    with patch("os.path.exists", return_value=True):
-        with patch("subprocess.run") as mock_run:
-            mock_result = MagicMock()
-            mock_result.returncode = 1
-            mock_run.return_value = mock_result
-
-            count = mod._count_app_registrations()
-
-    assert count is None
-
-
-def test_core_services_reset_fix_cache_not_found():
-    """Test fix() for missing cache."""
-    mod = _get_module()
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[]):
-            check = mod.check(_make_profile())
-            fix = mod.fix(check, Mode.AUTO)
-
-    # fix() should succeed
-    assert fix.all_succeeded
-    # Should provide guidance on rebuilding
-    descriptions = "\n".join(a.description for a in fix.actions)
-    assert "lsregister" in descriptions
-
-
-def test_core_services_reset_fix_bloated_database():
-    """Test fix() for bloated database."""
-    mod = _get_module()
-
-    large_size = 75 * 1024 * 1024
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = large_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=75
-            ):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.AUTO)
-
-    # fix() should succeed
-    assert fix.all_succeeded
-    # Should provide command to rebuild database
-    descriptions = "\n".join(a.description for a in fix.actions)
-    assert "lsregister" in descriptions
-    assert "-kill" in descriptions
-
-
-def test_core_services_reset_fix_high_registrations():
-    """Test fix() for high registration count."""
-    mod = _get_module()
-
-    normal_size = 10 * 1024 * 1024
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = normal_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=150
-            ):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.AUTO)
-
-    # fix() should succeed
-    assert fix.all_succeeded
-    # Should provide command to reset registrations
-    descriptions = "\n".join(a.description for a in fix.actions)
-    assert "lsregister" in descriptions
-
-
-def test_core_services_reset_fix_is_informational():
-    """Test that fix() is informational and doesn't execute commands."""
-    mod = _get_module()
-
-    normal_size = 10 * 1024 * 1024
-    mock_file = MagicMock()
-    mock_file.stat.return_value.st_size = normal_size
-
-    with patch("os.path.expanduser", return_value="/fake/home"):
-        with patch("pathlib.Path.glob", return_value=[mock_file]):
-            with patch.object(
-                mod, "_count_app_registrations", return_value=75
-            ):
-                check = mod.check(_make_profile())
-                fix = mod.fix(check, Mode.AUTO)
-
-    # All actions should be informational (success=True, SAFE risk level)
-    assert all(a.success for a in fix.actions)
+def test_fix_is_informational():
+    mod, result = _check(_dump(5))
+    fix = mod.fix(result, Mode.MANUAL)
+    assert fix.all_succeeded and fix.actions
     assert all(a.risk_level == RiskLevel.SAFE for a in fix.actions)
-    # Command-based actions (those with newlines) should mention Terminal
-    for action in fix.actions:
-        if "\n" in action.description and "lsregister" in action.description:
-            assert "Terminal" in action.description

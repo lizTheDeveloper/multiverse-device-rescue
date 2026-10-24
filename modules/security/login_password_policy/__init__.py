@@ -1,3 +1,5 @@
+import re
+import socket
 import subprocess
 from pathlib import Path
 
@@ -32,10 +34,12 @@ class Module(ModuleBase):
         "security.login_password_policy.login_window_display",
         "security.login_password_policy.screensaver_timeout",
         "security.login_password_policy.remote_login_enabled",
+        "security.login_password_policy.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        not_checked = []
 
         # Check 1: Auto-login
         auto_login_user = self._get_defaults_read(
@@ -60,10 +64,32 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check 2: Password required after sleep/screensaver
-        ask_password = self._get_defaults_read(
-            "com.apple.screensaver", "askForPassword"
-        )
+        # Checks 2 and 3: password required after sleep/screensaver.
+        # Modern macOS keeps this setting where `sysadminctl -screenLock status`
+        # reports it; the old com.apple.screensaver keys are only a fallback.
+        ask_password = None
+        delay_value = None
+        screen_lock = self._get_screen_lock_status()
+        if screen_lock is not None:
+            if screen_lock == "off":
+                ask_password = "0"
+            elif screen_lock == "immediate":
+                ask_password, delay_value = "1", 0
+            else:
+                ask_password, delay_value = "1", screen_lock
+        else:
+            ask_password = self._get_defaults_read("com.apple.screensaver", "askForPassword")
+            password_delay = self._get_defaults_read(
+                "com.apple.screensaver", "askForPasswordDelay"
+            )
+            if password_delay:
+                try:
+                    delay_value = int(password_delay.strip())
+                except (ValueError, TypeError):
+                    delay_value = None
+            if ask_password is None and delay_value is None:
+                not_checked.append("whether a password is needed after the screen locks")
+
         if ask_password == "0":
             findings.append(
                 Finding(
@@ -83,37 +109,31 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check 3: Password delay after lock
-        password_delay = self._get_defaults_read(
-            "com.apple.screensaver", "askForPasswordDelay"
-        )
-        if password_delay:
-            try:
-                delay_value = int(password_delay.strip())
-                if delay_value > 5:
-                    findings.append(
-                        Finding(
-                            title=f"Password wait is {delay_value} seconds after lock",
-                            description=(
-                                f"Your Mac waits {delay_value} seconds before asking for "
-                                "a password after the screen locks. This creates a short "
-                                "window where someone could use your Mac without a password.\n\n"
-                                "What to do: Open System Settings > Lock Screen and set 'Require "
-                                "password after screen saver begins or display is turned "
-                                "off' to Immediately."
-                            ),
-                            severity=Severity.WARNING,
-                            category=self.category,
-                            code="security.login_password_policy.password_delay",
-                            data={"check": "password_delay", "seconds": delay_value},
-                        )
-                    )
-            except (ValueError, TypeError):
-                pass
+        if ask_password != "0" and delay_value is not None and delay_value > 5:
+            findings.append(
+                Finding(
+                    title=f"Password wait is {delay_value} seconds after lock",
+                    description=(
+                        f"Your Mac waits {delay_value} seconds before asking for "
+                        "a password after the screen locks. This creates a short "
+                        "window where someone could use your Mac without a password.\n\n"
+                        "What to do: Open System Settings > Lock Screen and set 'Require "
+                        "password after screen saver begins or display is turned "
+                        "off' to Immediately."
+                    ),
+                    severity=Severity.WARNING,
+                    category=self.category,
+                    code="security.login_password_policy.password_delay",
+                    data={"check": "password_delay", "seconds": delay_value},
+                )
+            )
 
         # Check 4: Guest account enabled
         guest_auth = self._get_dscl_value("/Users/Guest", "AuthenticationAuthority")
-        if guest_auth and "No such key" not in guest_auth:
+        guest_enabled = self._get_defaults_read(
+            "/Library/Preferences/com.apple.loginwindow", "GuestEnabled"
+        )
+        if (guest_auth and "No such key" not in guest_auth) or guest_enabled == "1":
             findings.append(
                 Finding(
                     title="Guest account is enabled",
@@ -132,26 +152,32 @@ class Module(ModuleBase):
                 )
             )
 
-        # Check 5: Login window shows user list vs name+password
+        # Check 5: Login window shows list of users vs name+password.
+        # SHOWFULLNAME = 1 means "Name and password"; when the key is absent
+        # macOS uses its default (a list of users), so only a readable key is reported.
         show_full_name = self._get_defaults_read(
             "/Library/Preferences/com.apple.loginwindow", "SHOWFULLNAME"
         )
-        login_message = "Name and password" if show_full_name == "0" else "User list"
-        findings.append(
-            Finding(
-                title=f"Login window shows: {login_message}",
-                description=(
-                    f"Login window is configured to show {login_message.lower()}. "
-                    "For better security, disable 'Show the Sleep, Restart, and Shut Down buttons' "
-                    "and 'Show password hints' in System Settings > General > Login Items & Extensions > "
-                    "Login Options."
-                ),
-                severity=Severity.INFO,
-                category=self.category,
-                code="security.login_password_policy.login_window_display",
-                data={"check": "login_window_display", "display": login_message},
+        if show_full_name is not None:
+            login_message = (
+                "Name and password" if show_full_name.lower() in ("1", "true", "yes")
+                else "List of users"
             )
-        )
+            findings.append(
+                Finding(
+                    title=f"Login window shows: {login_message}",
+                    description=(
+                        f"The Mac's login window is set to show: {login_message.lower()}. "
+                        "'Name and password' hides which accounts exist on the Mac from "
+                        "anyone standing at the screen. You can change it in System "
+                        "Settings > Lock Screen > 'Login window shows'."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.login_password_policy.login_window_display",
+                    data={"check": "login_window_display", "display": login_message},
+                )
+            )
 
         # Check 6: Screensaver timeout
         screensaver_timeout = self._get_defaults_read_current_host(
@@ -199,9 +225,11 @@ class Module(ModuleBase):
             except (ValueError, TypeError):
                 pass
 
-        # Check 7: Remote login (SSH) enabled
-        remote_login = self._get_systemsetup_value("getremotelogin")
-        if remote_login == "On":
+        # Check 7: Remote login (SSH). `systemsetup -getremotelogin` needs admin
+        # rights, so ask the Mac's own SSH port instead: it only answers when
+        # Remote Login is on.
+        remote_login = self._remote_login_state()
+        if remote_login is True:
             findings.append(
                 Finding(
                     title="Remote login is on",
@@ -213,6 +241,24 @@ class Module(ModuleBase):
                     category=self.category,
                     code="security.login_password_policy.remote_login_enabled",
                     data={"check": "remote_login_enabled"},
+                )
+            )
+        elif remote_login is None:
+            not_checked.append("whether Remote Login (SSH) is on")
+
+        if not_checked:
+            findings.append(
+                Finding(
+                    title="Couldn't check some login settings",
+                    description=(
+                        "This check could not read: " + "; ".join(not_checked)
+                        + ". That is not the same as those settings being fine; "
+                        "the other findings cover only what could be read."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.login_password_policy.couldnt_check",
+                    data={"check": "couldnt_check", "not_checked": not_checked},
                 )
             )
 
@@ -334,6 +380,8 @@ class Module(ModuleBase):
                 ["defaults", "read", domain, key],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
@@ -348,6 +396,8 @@ class Module(ModuleBase):
                 ["defaults", "-currentHost", "read", domain, key],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
@@ -362,6 +412,8 @@ class Module(ModuleBase):
                 ["dscl", ".", "-read", record, key],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
@@ -369,20 +421,40 @@ class Module(ModuleBase):
         except Exception:
             return None
 
-    def _get_systemsetup_value(self, setting: str) -> str | None:
-        """Get a system setting from systemsetup. Returns None on failure."""
+    def _get_screen_lock_status(self):
+        """`sysadminctl -screenLock status` -> "off", "immediate", seconds (int) or None.
+
+        Real output (printed on stderr): "screenLock delay is immediate".
+        """
         try:
             result = subprocess.run(
-                ["systemsetup", f"-{setting}"],
+                ["sysadminctl", "-screenLock", "status"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
             )
-            if result.returncode == 0:
-                output = result.stdout.strip()
-                # systemsetup output is usually "key: value"
-                if ": " in output:
-                    return output.split(": ", 1)[1]
-                return output
+        except (OSError, subprocess.SubprocessError):
             return None
-        except Exception:
+        text = (result.stdout or "") + (result.stderr or "")
+        if "screenlock" not in text.lower():
+            return None
+        low = text.lower()
+        if "immediate" in low:
+            return "immediate"
+        m = re.search(r"delay is (\d+)\s*(second|minute|hour)", low)
+        if m:
+            return int(m.group(1)) * {"second": 1, "minute": 60, "hour": 3600}[m.group(2)]
+        if re.search(r"\b(off|disabled|not enabled)\b", low):
+            return "off"
+        return None
+
+    def _remote_login_state(self):
+        """True if the Mac accepts SSH connections, False if it refuses, None if unclear."""
+        try:
+            with socket.create_connection(("127.0.0.1", 22), timeout=2):
+                return True
+        except ConnectionRefusedError:
+            return False
+        except OSError:
             return None

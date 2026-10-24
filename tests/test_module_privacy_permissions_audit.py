@@ -190,7 +190,7 @@ def test_privacy_permissions_audit_excessive_camera():
         None,
     )
     assert excessive_finding is not None
-    assert excessive_finding.severity == Severity.WARNING
+    assert excessive_finding.severity == Severity.INFO
     assert excessive_finding.data.get("count") == 12
 
 
@@ -206,7 +206,7 @@ def test_privacy_permissions_audit_excessive_microphone():
         None,
     )
     assert excessive_finding is not None
-    assert excessive_finding.severity == Severity.WARNING
+    assert excessive_finding.severity == Severity.INFO
     assert excessive_finding.data.get("count") == 11
 
 
@@ -222,7 +222,7 @@ def test_privacy_permissions_audit_camera_microphone_combo():
         None,
     )
     assert combo_finding is not None
-    assert combo_finding.severity == Severity.WARNING
+    assert combo_finding.severity == Severity.INFO
     # FaceTime, Zoom, and Meet should be in the combo (all have both permissions)
     apps = combo_finding.data.get("apps", [])
     assert len(apps) == 3
@@ -240,7 +240,7 @@ def test_privacy_permissions_audit_screen_accessibility_combo():
         None,
     )
     assert combo_finding is not None
-    assert combo_finding.severity == Severity.WARNING
+    assert combo_finding.severity == Severity.INFO
     # ScreenTime and spyware should be in the combo
     apps = combo_finding.data.get("apps", [])
     assert len(apps) == 2
@@ -251,8 +251,10 @@ def test_privacy_permissions_audit_database_error():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_database_error()):
         result = mod.check(_make_profile())
-    # On database error, should return no findings (graceful failure)
-    assert not result.has_issues
+    # An unreadable permission database is "couldn't check", never "nobody has access"
+    assert result.supported is False
+    assert result.unsupported_reason
+    assert not result.findings
 
 
 def test_privacy_permissions_audit_fix_is_informational():
@@ -273,3 +275,48 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.privacy_permissions_audit.") for c in declared)
+
+
+def test_one_unreadable_database_is_reported_and_the_other_still_used():
+    """Real Mac without Full Disk Access can read neither; with it, both. Mixed: say so."""
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "/Library/Application Support/com.apple.TCC/TCC.db" in cmd[1] and "/Users/" not in cmd[1]:
+            return _make_subprocess_result(stderr="Error: unable to open database", returncode=1)
+        if "kTCCServiceCamera" in cmd[2]:
+            return _make_subprocess_result(stdout="com.example.Video\n")
+        return _make_subprocess_result(stdout="")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.privacy_permissions_audit.couldnt_check" in codes
+    assert "security.privacy_permissions_audit.camera_access" in codes
+
+
+def test_input_monitoring_is_audited():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "kTCCServiceListenEvent" in cmd[2]:
+            return _make_subprocess_result(stdout="com.example.Keys\n")
+        return _make_subprocess_result(stdout="")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.code == "security.privacy_permissions_audit.input_monitoring_access")
+    assert f.severity == Severity.INFO and "com.example.Keys" in f.description
+
+
+def test_common_video_apps_with_camera_and_mic_are_not_a_warning():
+    mod = _get_module()
+
+    def fake_run(cmd, **kwargs):
+        if "kTCCServiceCamera" in cmd[2] or "kTCCServiceMicrophone" in cmd[2]:
+            return _make_subprocess_result(stdout="us.zoom.xos\ncom.google.Chrome\n")
+        return _make_subprocess_result(stdout="")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in result.findings)

@@ -71,9 +71,8 @@ class TestMacOSEOLCheck:
         result = module.check(sample_profile)
 
         assert len(result.findings) == 1
-        assert result.findings[0].severity == Severity.INFO
-        assert "Sonoma" in result.findings[0].title or "14" in result.findings[0].title
-        assert "supported" in result.findings[0].description.lower()
+        assert result.findings[0].severity == Severity.WARNING
+        assert "Sonoma" in result.findings[0].title
 
     @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
     @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
@@ -85,9 +84,8 @@ class TestMacOSEOLCheck:
         result = module.check(sample_profile)
 
         assert len(result.findings) == 1
-        assert result.findings[0].severity == Severity.INFO
-        assert "Ventura" in result.findings[0].title or "13" in result.findings[0].title
-        assert "security" in result.findings[0].description.lower()
+        assert result.findings[0].severity == Severity.WARNING
+        assert "Ventura" in result.findings[0].title
 
     @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
     @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
@@ -162,9 +160,10 @@ class TestMacOSEOLCheck:
 
         result = module.check(sample_profile)
 
-        # Should have error finding
-        assert len(result.findings) == 1
-        assert result.findings[0].severity == Severity.CRITICAL
+        # A failed version read is "couldn't check", never a CRITICAL finding
+        assert result.supported is False
+        assert result.unsupported_reason
+        assert not result.findings
 
     @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
     @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
@@ -281,7 +280,7 @@ class TestMacOSEOLCheck:
 
         result = module.check(sample_profile)
 
-        assert result.findings[0].severity == Severity.INFO
+        assert result.findings[0].severity == Severity.WARNING
         assert "Ventura" in result.findings[0].title
 
     def test_fix_with_empty_findings(self, module):
@@ -290,3 +289,41 @@ class TestMacOSEOLCheck:
         fix_result = module.fix(check_result, Mode.AUTO)
 
         assert len(fix_result.actions) == 0
+
+
+    @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
+    @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
+    def test_macos_26_is_tahoe_and_shows_the_real_version(self, mock_sysctl, mock_sw_vers, module, sample_profile):
+        """Real `sw_vers -productVersion` on macOS 26.3.1 was shown as 'Sequoia (15)... Version 26.3'."""
+        mock_sw_vers.return_value = ("26.3.1", "25D771280a")
+        mock_sysctl.return_value = "Mac15,9"
+
+        result = module.check(sample_profile)
+
+        f = result.findings[0]
+        assert "Tahoe" in f.title and "Sequoia" not in f.title
+        assert "26.3.1" in f.description
+        assert f.severity == Severity.INFO
+
+    @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
+    @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
+    def test_future_major_version_is_not_named_after_an_old_release(self, mock_sysctl, mock_sw_vers, module, sample_profile):
+        mock_sw_vers.return_value = ("27.0", "26A1")
+        mock_sysctl.return_value = "Mac15,9"
+        f = module.check(sample_profile).findings[0]
+        assert "Sequoia" not in f.title and "27" in f.title
+
+
+    @patch("modules.integrity.macos_eol_check.Module._run_sw_vers")
+    @patch("modules.integrity.macos_eol_check.Module._run_sysctl")
+    def test_sonoma_and_ventura_no_longer_get_security_updates(self, mock_sysctl, mock_sw_vers, module, sample_profile):
+        """macOS 27 has shipped: 27, 26 and 15 are supported; 14 and older are not."""
+        mock_sysctl.return_value = "Mac15,9"
+        for ver in ("14.6.1", "13.7.8"):
+            mock_sw_vers.return_value = (ver, "x")
+            f = module.check(sample_profile).findings[0]
+            assert f.severity == Severity.WARNING
+            assert "no longer gets security updates" in f.title
+        for ver in ("15.7", "26.3.1", "27.0"):
+            mock_sw_vers.return_value = (ver, "x")
+            assert module.check(sample_profile).findings[0].severity == Severity.INFO
