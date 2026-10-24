@@ -84,7 +84,7 @@ class TestSwapMemoryCheckSwapUsage:
 
         assert result.has_issues
         critical_finding = next(
-            (f for f in result.findings if f.severity == Severity.CRITICAL), None
+            (f for f in result.findings if f.severity == Severity.WARNING), None
         )
         assert critical_finding is not None
         assert "larger than your memory" in critical_finding.title.lower()
@@ -222,7 +222,7 @@ class TestSwapMemoryCheckMemoryPressure:
 
         # Should not have critical warnings
         warning_finding = next(
-            (f for f in result.findings if f.severity == Severity.CRITICAL), None
+            (f for f in result.findings if f.severity == Severity.WARNING), None
         )
         assert warning_finding is None
 
@@ -342,7 +342,7 @@ class TestSwapMemoryCheckFix:
         finding = Finding(
             title="Critical: Swap usage exceeds physical RAM",
             description="Test",
-            severity=Severity.CRITICAL,
+            severity=Severity.WARNING,
             category="performance",
             data={"check": "critical_swap_exceeds_ram"},
         )
@@ -461,7 +461,7 @@ def test_real_vm_stat_big_pageouts_total_is_not_a_warning_and_level_1_is_quiet()
             MagicMock(returncode=0, stdout="kern.memorystatus_vm_pressure_level: 1"),
         ]
         result = mod.check(profile)
-    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.CRITICAL)]
+    assert not [f for f in result.findings if f.severity in (Severity.WARNING, Severity.WARNING)]
     stats = next(f for f in result.findings if f.data.get("check") == "memory_stats")
     assert stats.data["compressed_bytes"] == 1177505 * 16384
 

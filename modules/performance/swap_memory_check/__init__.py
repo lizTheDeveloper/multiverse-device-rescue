@@ -87,15 +87,15 @@ class Module(ModuleBase):
                     ),
                     description=(
                         "Your computer has run out of physical memory and is using your "
-                        f"hard drive as temporary storage. It is currently using {_fmt_bytes(swap_used_bytes)} "
+                        f"storage drive as temporary storage. It is currently using {_fmt_bytes(swap_used_bytes)} "
                         "of this temporary storage, which is more than your total physical "
                         f"memory ({_fmt_bytes(total_ram_bytes)}). This makes your computer "
-                        "feel very slow because the hard drive is much slower than memory.\n\n"
+                        "feel very slow because the storage drive is much slower than memory.\n\n"
                         "What to do: Close large applications you are not using right "
                         "now. If this happens often, your computer may need more physical "
                         "memory."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     data={
                         "check": "critical_swap_exceeds_ram",
