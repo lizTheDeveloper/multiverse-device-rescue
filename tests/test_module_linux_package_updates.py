@@ -80,12 +80,12 @@ def test_no_package_manager_is_unsupported_not_healthy(tmp_path):
     assert not result.has_issues
 
 
-def test_apt_security_updates_are_critical_and_separated(tmp_path):
+def test_apt_security_updates_are_a_warning_not_critical_and_separated(tmp_path):
     mod = _configure(_get_module(), tmp_path)
     with _patched(mod, {"apt": lambda args: _result(args, APT_UPGRADABLE)}):
         result = mod.check(_profile())
     security = next(f for f in result.findings if f.code.endswith("security_updates_pending"))
-    assert security.severity is Severity.CRITICAL
+    assert security.severity is Severity.WARNING  # routine on any Ubuntu, not an emergency
     assert security.data["packages"] == ["libssl3"]
 
     # Compared exactly: "security_updates_pending" also ends with
@@ -106,12 +106,68 @@ def test_reboot_required_marker_is_reported(tmp_path):
     assert "integrity.linux_package_updates.reboot_required" in _codes(result)
 
 
-def test_end_of_life_prompt_appears_even_with_no_pending_updates(tmp_path):
+def test_release_without_end_date_says_it_could_not_tell(tmp_path):
+    """No SUPPORT_END in os-release: an honest 'couldn't tell', not an always-on nag."""
     mod = _configure(_get_module(), tmp_path)
     with _patched(mod, {"apt": lambda args: _result(args, "Listing... Done\n")}):
         result = mod.check(_profile())
-    eol = next(f for f in result.findings if f.code.endswith("release_end_of_life"))
-    assert "ubuntu.com" in eol.data["support_url"]
+    f = next(f for f in result.findings if f.data.get("check") == "release_support_unknown")
+    assert f.severity is Severity.INFO
+    assert f.code.endswith("couldnt_check")
+    assert "ubuntu.com" in f.data["support_url"]
+
+
+def test_past_support_end_is_a_warning(tmp_path):
+    mod = _configure(
+        _get_module(), tmp_path,
+        os_release='ID=fedora\nVERSION_ID=38\nPRETTY_NAME="Fedora Linux 38"\nSUPPORT_END=2024-05-21\n',
+    )
+    with _patched(mod, {"dnf": lambda args: _result(args, "")}):
+        result = mod.check(_profile())
+    f = next(f for f in result.findings if f.code.endswith("release_end_of_life"))
+    assert f.severity is Severity.WARNING
+    assert f.data["days_left"] < 0
+
+
+def test_distant_support_end_is_silent(tmp_path):
+    mod = _configure(
+        _get_module(), tmp_path,
+        os_release='ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04 LTS"\nSUPPORT_END=2099-01-01\n',
+    )
+    with _patched(mod, {"apt": lambda args: _result(args, "Listing... Done\n")}):
+        result = mod.check(_profile())
+    assert not [f for f in result.findings if "end_of_life" in (f.code or "") or "support" in f.data.get("check", "")]
+
+
+def test_apt_failure_is_not_zero_updates(tmp_path):
+    """A locked dpkg / broken sources makes apt exit non-zero; that must not read as up to date."""
+    mod = _configure(_get_module(), tmp_path)
+    with _patched(mod, {"apt": lambda args: _result(args, "", returncode=100)}):
+        result = mod.check(_profile())
+    assert result.supported is False
+    assert "apt" in result.unsupported_reason
+
+
+def test_stale_apt_package_list_is_disclosed(tmp_path):
+    import os
+    import time
+    mod = _configure(_get_module(), tmp_path)
+    stamp = tmp_path / "update-success-stamp"
+    stamp.write_text("")
+    old = time.time() - 30 * 86400
+    os.utime(stamp, (old, old))
+    mod.apt_stamp_path = str(stamp)
+    with _patched(mod, {"apt": lambda args: _result(args, "Listing... Done\n")}):
+        result = mod.check(_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "stale_package_list")
+    assert f.data["days"] >= 29
+
+
+def test_pacman_exit_1_with_no_output_means_nothing_to_upgrade(tmp_path):
+    mod = _configure(_get_module(), tmp_path, os_release="ID=arch\n")
+    with _patched(mod, {"pacman": lambda args: _result(args, "", returncode=1)}):
+        result = mod.check(_profile())
+    assert result.supported is True
 
 
 def test_rolling_releases_get_no_end_of_life_prompt(tmp_path):

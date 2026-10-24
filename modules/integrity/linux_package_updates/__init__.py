@@ -18,6 +18,8 @@ whether updates are still being produced.
 """
 
 import re
+import time
+from datetime import date, datetime
 from pathlib import Path
 
 from rescue.command import run
@@ -56,11 +58,13 @@ class Module(ModuleBase):
         "integrity.linux_package_updates.updates_pending",
         "integrity.linux_package_updates.reboot_required",
         "integrity.linux_package_updates.release_end_of_life",
+        "integrity.linux_package_updates.couldnt_check",
     ]
     # An unrecognised distribution is reported through CheckResult.supported,
     # not as a finding, so it carries no remediation code.
 
     os_release_path: str = "/etc/os-release"
+    apt_stamp_path: str = "/var/lib/apt/periodic/update-success-stamp"
     reboot_required_path: str = "/var/run/reboot-required"
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -74,10 +78,22 @@ class Module(ModuleBase):
                 ),
             )
 
+        self._failed: list[str] = []
         manager, pending, security = self._pending_updates()
         findings: list[Finding] = []
 
         if manager is None:
+            if self._failed:
+                return CheckResult(
+                    module_name=self.name,
+                    supported=False,
+                    unsupported_reason=(
+                        f"{', '.join(self._failed)} did not return a list of updates "
+                        "(it may be locked by another update, or its sources are "
+                        "broken), so pending updates were not checked. That is not the "
+                        "same as being up to date."
+                    ),
+                )
             return CheckResult(
                 module_name=self.name,
                 supported=False,
@@ -87,20 +103,40 @@ class Module(ModuleBase):
                 ),
             )
 
+        stale_days = self._apt_cache_age_days() if manager == "apt" else None
+        if stale_days is not None and stale_days > 7:
+            findings.append(
+                Finding(
+                    title="The list of available updates is out of date",
+                    description=(
+                        f"The package list on this computer was last refreshed {stale_days} "
+                        "days ago, so the update counts below only cover what was known "
+                        "then; newer updates may be waiting.\n\n"
+                        "What to do: Run 'sudo apt update' (or open your Software Updater) "
+                        "to refresh it."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="integrity.linux_package_updates.couldnt_check",
+                    data={"check": "stale_package_list", "days": stale_days},
+                )
+            )
+
         if security:
             findings.append(
                 Finding(
                     title=f"{len(security)} security updates are waiting to be installed",
                     description=(
                         f"Your computer has {len(security)} updates that fix known security "
-                        "holes. These fixes are public, which means bad actors know about "
+                        "holes. Some arrive every week, so this is routine, but the fixes "
+                        "are public, which means bad actors know about "
                         "them too. Installing them is the best way to keep your system "
                         "safe.\n\n"
                         + "\n".join(f"  {name}" for name in security[:20])
                         + (f"\n  ... and {len(security) - 20} more" if len(security) > 20 else "")
                         + "\n\nWhat to do: Open your Software Updater, install these updates, and restart your computer."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     code="integrity.linux_package_updates.security_updates_pending",
                     confidence=0.9,
@@ -165,9 +201,20 @@ class Module(ModuleBase):
                 return manager, pending, security
         return None, [], []
 
+    def _apt_cache_age_days(self) -> int | None:
+        """Days since `apt update` last succeeded, or None if unknown."""
+        try:
+            mtime = Path(self.apt_stamp_path).stat().st_mtime
+        except OSError:
+            return None
+        return max(0, int((time.time() - mtime) // 86400))
+
     def _apt(self) -> tuple[list[str], list[str]] | None:
         result = run(["apt", "list", "--upgradable"], timeout=_TIMEOUT)
         if result.error is not None:
+            return None  # apt is not installed here
+        if result.returncode != 0 or result.timed_out:
+            self._failed.append("apt")  # installed, but it could not answer
             return None
         pending, security = [], []
         for line in result.stdout.splitlines():
@@ -184,7 +231,10 @@ class Module(ModuleBase):
     def _dnf(self) -> tuple[list[str], list[str]] | None:
         result = run(["dnf", "--quiet", "check-update"], timeout=_TIMEOUT)
         # dnf uses exit code 100 for "updates available" and 0 for "none".
-        if result.error is not None or result.returncode not in (0, 100):
+        if result.error is not None:
+            return None
+        if result.returncode not in (0, 100):
+            self._failed.append("dnf")
             return None
         pending = []
         for line in result.stdout.splitlines():
@@ -206,6 +256,10 @@ class Module(ModuleBase):
         result = run(["pacman", "-Qu"], timeout=_TIMEOUT)
         if result.error is not None:
             return None
+        # pacman -Qu exits 1 (with no output) when there is nothing to upgrade.
+        if result.returncode not in (0, 1) or (result.returncode == 1 and result.stdout.strip()):
+            self._failed.append("pacman")
+            return None
         pending = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
         # Arch does not separate a security channel, so every update is treated
         # as ordinary rather than inventing a distinction that does not exist.
@@ -214,6 +268,9 @@ class Module(ModuleBase):
     def _zypper(self) -> tuple[list[str], list[str]] | None:
         result = run(["zypper", "--quiet", "list-updates"], timeout=_TIMEOUT)
         if result.error is not None:
+            return None
+        if result.returncode != 0:
+            self._failed.append("zypper")
             return None
         pending = []
         for line in result.stdout.splitlines():
@@ -230,13 +287,11 @@ class Module(ModuleBase):
         return pending, security
 
     def _end_of_life_finding(self) -> Finding | None:
-        """Flag a release that has stopped receiving updates.
+        """Report a release that has reached (or is near) its published end of support.
 
-        Support end dates are not published in a machine-readable form on the
-        host, so rather than shipping a table that silently goes stale, this
-        reports the release and asks the reader to confirm it is still
-        supported — with the exact place to check. A wrong "you are fine" would
-        be worse than an honest "verify this".
+        Uses the SUPPORT_END= date that current distributions (Fedora, Debian 12+,
+        Ubuntu, openSUSE Leap...) put in /etc/os-release. Where there is no such
+        date, this says it could not tell, instead of guessing.
         """
         try:
             text = Path(self.os_release_path).read_text(errors="replace")
@@ -257,35 +312,78 @@ class Module(ModuleBase):
             "debian": "https://www.debian.org/releases/",
             "fedora": "https://docs.fedoraproject.org/en-US/releases/",
             "rhel": "https://access.redhat.com/support/policy/updates/errata",
+            "opensuse-leap": "https://en.opensuse.org/Lifetime",
             "opensuse": "https://en.opensuse.org/Lifetime",
         }.get(distro_id, "your distribution's release-cycle page")
 
         # Rolling releases have no end-of-life to check.
-        if distro_id in ("arch", "manjaro", "endeavouros", "gentoo", "nixos"):
+        if distro_id in ("arch", "manjaro", "endeavouros", "gentoo", "nixos", "opensuse-tumbleweed", "void"):
             return None
 
+        end_text = values.get("SUPPORT_END", "")
+        end_date = None
+        if end_text:
+            try:
+                end_date = datetime.strptime(end_text, "%Y-%m-%d").date()
+            except ValueError:
+                end_date = None
+
+        if end_date is None:
+            return Finding(
+                title=f"Couldn't tell whether {pretty} is still supported",
+                description=(
+                    f"This machine reports {pretty}"
+                    + (f" (version {version})" if version else "")
+                    + ", but it does not publish an end-of-support date, so this "
+                    "check cannot say whether it still gets security fixes. A release "
+                    "past its end of life reports zero pending updates while no longer "
+                    f"getting fixes.\n\nCheck the support dates here: {support_url}"
+                ),
+                severity=Severity.INFO,
+                category=self.category,
+                code="integrity.linux_package_updates.couldnt_check",
+                confidence=0.5,
+                data={
+                    "check": "release_support_unknown",
+                    "distro": distro_id,
+                    "version": version,
+                    "pretty_name": pretty,
+                    "support_url": support_url,
+                },
+            )
+
+        days_left = (end_date - date.today()).days
+        if days_left > 90:
+            return None
+        ended = days_left < 0
         return Finding(
-            title=f"Check if {pretty} is still supported",
-            description=(
-                f"This machine reports {pretty}"
-                + (f" (version {version})" if version else "")
-                + ".\n\nA release past its end-of-life keeps working and stops getting "
-                "security fixes, so it reports zero pending updates while quietly "
-                "accumulating unpatched vulnerabilities. That is the single most "
-                "dangerous state a Linux machine can be in, precisely because nothing "
-                "looks wrong.\n\n"
-                f"Check the support dates here: {support_url}"
+            title=(
+                f"{pretty} stopped receiving security updates on {end_date.isoformat()}"
+                if ended
+                else f"{pretty} stops receiving security updates on {end_date.isoformat()}"
             ),
-            severity=Severity.INFO,
+            description=(
+                f"This machine runs {pretty}"
+                + (f" (version {version})" if version else "")
+                + f", and the system reports its support ending on {end_date.isoformat()}"
+                + (" (already past). " if ended else f" ({days_left} days from now). ")
+                + "After that date it keeps working but no longer gets security fixes, "
+                "so it will show zero pending updates while quietly accumulating "
+                "unpatched holes.\n\n"
+                f"Support dates: {support_url}"
+            ),
+            severity=Severity.WARNING if ended else Severity.INFO,
             category=self.category,
             code="integrity.linux_package_updates.release_end_of_life",
-            confidence=0.5,
+            confidence=0.9,
             data={
                 "check": "release_end_of_life",
                 "distro": distro_id,
                 "version": version,
                 "pretty_name": pretty,
                 "support_url": support_url,
+                "support_end": end_date.isoformat(),
+                "days_left": days_left,
             },
         )
 
@@ -323,7 +421,7 @@ class Module(ModuleBase):
                     "Until then the old kernel and libraries are still what is running.",
                     check,
                 ))
-            elif check == "release_end_of_life":
+            elif check in ("release_end_of_life", "release_support_unknown"):
                 actions.append(self._guidance(
                     "Verify this release is still supported",
                     f"Check {finding.data.get('support_url')}.\n\n"
