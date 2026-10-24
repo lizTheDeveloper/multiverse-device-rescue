@@ -1,3 +1,5 @@
+import os
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +18,9 @@ from rescue.module_base import ModuleBase
 from rescue.fsbounds import is_file_nofollow
 
 
+SCAN_BUDGET_SECONDS = 30  # whole scan
+
+
 class Module(ModuleBase):
     name = "temp_file_scanner"
     category = "performance"
@@ -25,8 +30,12 @@ class Module(ModuleBase):
     depends_on = []
     estimated_duration = "10s"
 
+    emits_codes = ["performance.temp_file_scanner.couldnt_check"]
+
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self._deadline = time.monotonic() + SCAN_BUDGET_SECONDS
+        self._out_of_time = False
 
         # Scan system caches
         system_caches = self._get_directory_size(Path("/Library/Caches"))
@@ -56,7 +65,8 @@ class Module(ModuleBase):
             Path.home() / "Library/Caches/Homebrew"
         )
 
-        total_waste = total_caches + total_logs + total_temps + xcode_derived + homebrew_cache
+        # The Homebrew cache lives inside ~/Library/Caches, so it is already in total_caches.
+        total_waste = total_caches + total_logs + total_temps + xcode_derived
 
         # Create findings if space is significant
         if total_caches > 100 * 1024 * 1024:  # > 100 MB
@@ -65,7 +75,8 @@ class Module(ModuleBase):
                     title=f"App caches taking up {_fmt_bytes(total_caches)}",
                     description=(
                         f"System and user caches (/Library/Caches, ~/Library/Caches) "
-                        f"are using {_fmt_bytes(total_caches)}. These can usually be safely removed."
+                        f"are using {_fmt_bytes(total_caches)}. Apps rebuild most of this, so it is usually "
+                        "safe to clear, though apps may start slower the first time."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -103,7 +114,8 @@ class Module(ModuleBase):
                     title=f"Temporary files taking up {_fmt_bytes(total_temps)}",
                     description=(
                         f"Temporary files (/tmp, /var/folders) "
-                        f"are using {_fmt_bytes(total_temps)}. These can usually be safely removed."
+                        f"are using {_fmt_bytes(total_temps)}. macOS and your apps manage these and some are "
+                        "in use right now, so restarting your Mac is the safest way to clear them."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -157,23 +169,39 @@ class Module(ModuleBase):
             findings.insert(
                 0,
                 Finding(
-                    title=f"Found {_fmt_bytes(total_waste)} of reclaimable disk space",
+                    title=f"About {_fmt_bytes(total_waste)} in caches, logs and temporary files",
                     description=(
-                        f"Your Mac has {_fmt_bytes(total_waste)} of space taken up by "
-                        "temporary files, logs, and caches. These are leftover data from "
-                        "apps and system processes that are no longer needed. Cleaning "
-                        "them up can free up space and help your Mac run smoothly.\n\n"
+                        f"Caches, logs and temporary files add up to about "
+                        f"{_fmt_bytes(total_waste)} of disk space. Some of it is in use "
+                        "right now, so not all of it can be cleared. This is not a "
+                        "problem with your Mac.\n\n"
                         "What to do: Open System Settings > General > Storage, then click "
                         "the 'Optimize Storage' or 'Manage' button to review and remove "
                         "these files safely."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={
                         "type": "total_waste",
                         "size_bytes": total_waste,
                         "size_formatted": _fmt_bytes(total_waste),
                     },
+                )
+            )
+
+        if self._out_of_time:
+            findings.append(
+                Finding(
+                    title="Temporary-file check stopped early",
+                    description=(
+                        f"Looking through these folders took longer than {SCAN_BUDGET_SECONDS} "
+                        "seconds, so the check stopped. The sizes above are at least "
+                        "this much; some folders weren't counted."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.temp_file_scanner.couldnt_check",
+                    data={"type": "couldnt_check"},
                 )
             )
 
@@ -268,23 +296,38 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _get_directory_size(self, path: Path) -> int:
-        """Calculate total size of all files in directory, with error handling."""
+        """Space on disk used by regular files under path.
+
+        Counts allocated blocks, not apparent size (sparse files are far smaller than
+        they look), never follows symlinks, and stops at the scan's time budget.
+        """
         if not path.exists():
             return 0
 
         total_size = 0
-        try:
-            for item in path.rglob("*"):
-                try:
-                    if is_file_nofollow(item):
-                        total_size += item.stat().st_size
-                except (OSError, PermissionError):
-                    # Skip files we can't access
-                    continue
-        except (OSError, PermissionError):
-            # Skip directories we can't traverse
-            pass
-
+        deadline = getattr(self, "_deadline", None)
+        stack = [os.path.realpath(path)]
+        while stack:
+            if deadline is not None and time.monotonic() > deadline:
+                self._out_of_time = True
+                break
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                st = entry.stat(follow_symlinks=False)
+                                blocks = getattr(st, "st_blocks", None)
+                                total_size += blocks * 512 if blocks is not None else st.st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return total_size
 
     def _count_old_files(self, path: Path, days: int = 30) -> int:
