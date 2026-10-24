@@ -154,7 +154,13 @@ def _script_argument(rest: str) -> str:
 
 def _match_bloatware(proc: ProcessInfo, known_bloatware: list[dict]) -> dict | None:
     haystack = _program_text(proc)
+    # Miners hide behind interpreters and their flags (`node -r x.js xmrig.js`,
+    # `python3 -m xmrig`), and their names are distinctive, so they're matched
+    # against the whole command line rather than just the program.
+    full = f"{proc.name or ''} {proc.command or ''}".lower()
     for entry in known_bloatware:
-        if entry["process_pattern"].lower() in haystack:
+        pattern = entry["process_pattern"].lower()
+        text = full if entry["category"] == "cryptominer" else haystack
+        if pattern in text:
             return entry
     return None

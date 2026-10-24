@@ -149,3 +149,20 @@ def test_interpreter_name_does_not_hide_a_miner():
     ])
     pids = sorted(f.data["pid"] for f in mod.check(profile).findings)
     assert pids == [1, 2]
+
+
+def test_interpreter_flags_with_values_do_not_hide_a_miner():
+    # `node -r ./x.js /tmp/xmrig.js` and `python3 -m xmrig`: the flag's value
+    # was taken for the script, so the miner's name was never looked at.
+    mod = _get_module()
+    profile = _make_profile([
+        ProcessInfo(pid=1, name="node", cpu_percent=300.0, memory_bytes=1,
+                    command="node -r ./preload.js /tmp/.cache/xmrig.js"),
+        ProcessInfo(pid=2, name="python3", cpu_percent=300.0, memory_bytes=1,
+                    command="python3 -m xmrig --donate-level 1"),
+        ProcessInfo(pid=3, name="bash", cpu_percent=300.0, memory_bytes=1,
+                    command="bash -c /var/tmp/kdevtmpfsi"),
+    ])
+    findings = mod.check(profile).findings
+    assert sorted(f.data["pid"] for f in findings) == [1, 2, 3]
+    assert all(f.severity == Severity.CRITICAL for f in findings)
