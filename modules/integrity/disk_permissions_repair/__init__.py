@@ -91,7 +91,10 @@ class Module(ModuleBase):
             findings.append(
                 Finding(
                     title="Disk permissions look correct",
-                    description="All checked disk permissions are correct.",
+                    description=(
+                        "The folders this check looks at (your home folders, /tmp, "
+                        "/var/tmp and /usr/local) have normal ownership and permissions."
+                    ),
                     severity=Severity.INFO,
                     category=self.category,
                     data={"status": "healthy"},
@@ -143,20 +146,6 @@ class Module(ModuleBase):
                         title=f"Fix {Path(path).name} permissions",
                         description=(
                             f"Directory {path} has incorrect permissions (should be 1777). "
-                            f"To fix, run: {cmd}"
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                    )
-                )
-
-            elif issue == "usr_local_root_owned":
-                cmd = "sudo chown -R $(whoami) /usr/local"
-                actions.append(
-                    Action(
-                        title="Fix /usr/local ownership",
-                        description=(
-                            f"/usr/local is owned by root, which blocks Homebrew and other package managers. "
                             f"To fix, run: {cmd}"
                         ),
                         risk_level=RiskLevel.SAFE,
@@ -311,25 +300,8 @@ class Module(ModuleBase):
 
         try:
             stat_result = usr_local.stat()
-            # Check if owned by root (UID 0)
-            if stat_result.st_uid == 0:
-                return Finding(
-                    title="Your /usr/local folder is locked by the system",
-                    description=(
-                        "Your /usr/local folder is owned by the system administrator (root). "
-                        "This is a common setting that prevents you from installing software "
-                        "like Homebrew without extra permission.\n\n"
-                        "What to do: If you use Homebrew or other developer tools, you "
-                        "may need to ask a technician to change the ownership so you can "
-                        "install updates. Otherwise, you can ignore this."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={
-                        "path": str(usr_local),
-                        "issue": "usr_local_root_owned",
-                    },
-                )
+            # /usr/local is root:wheel on a stock Mac and Homebrew on Apple silicon
+            # lives in /opt/homebrew, so root ownership is normal and not reported.
             # Check if it's readable and executable
             if not os.access(usr_local, os.R_OK | os.X_OK):
                 return Finding(

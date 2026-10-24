@@ -178,13 +178,13 @@ def test_time_machine_check_discovered():
 
 
 def test_time_machine_not_configured():
-    """Time Machine not configured should produce CRITICAL finding"""
+    """Time Machine not configured is a WARNING (same as backup_status), not CRITICAL"""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_not_configured()):
         result = mod.check(_make_profile())
     assert result.has_issues
     assert len(result.findings) == 1
-    assert result.findings[0].severity == Severity.CRITICAL
+    assert result.findings[0].severity == Severity.WARNING
     assert "not automatically backing up" in result.findings[0].title.lower()
     assert result.findings[0].data.get("check") == "not_configured"
 
@@ -219,14 +219,14 @@ def test_time_machine_aging_backup():
 
 
 def test_time_machine_stale_backup():
-    """Stale backup (40 days) should produce CRITICAL finding"""
+    """Stale backup (40 days) is a WARNING: lost-data risk, not present danger"""
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_stale_backup()):
         result = mod.check(_make_profile())
     assert result.has_issues
     stale_findings = [f for f in result.findings if f.data.get("check") == "stale_backup"]
     assert len(stale_findings) > 0
-    assert stale_findings[0].severity == Severity.CRITICAL
+    assert stale_findings[0].severity == Severity.WARNING
     assert "40 day" in stale_findings[0].title.lower()
     assert stale_findings[0].data.get("check") == "stale_backup"
     assert stale_findings[0].data.get("days_ago") == 40

@@ -1,3 +1,5 @@
+import ipaddress
+import re
 import socket
 import subprocess
 from typing import Optional
@@ -34,16 +36,70 @@ class Module(ModuleBase):
         "208.67.222.222": "OpenDNS",
         "208.67.220.220": "OpenDNS",
         "9.9.9.9": "Quad9 DNS",
+        "149.112.112.112": "Quad9 DNS",
+        "1.1.1.2": "Cloudflare DNS",
+        "1.0.0.2": "Cloudflare DNS",
+        "1.1.1.3": "Cloudflare DNS",
+        "1.0.0.3": "Cloudflare DNS",
+        "94.140.14.14": "AdGuard DNS",
+        "94.140.15.15": "AdGuard DNS",
+        "185.228.168.9": "CleanBrowsing",
+        "185.228.169.9": "CleanBrowsing",
+        "76.76.2.0": "Control D",
+        "76.76.10.0": "Control D",
     }
+
+    # Address blocks of well-known privacy/filtering DNS services.
+    WELL_KNOWN_PREFIXES = {
+        "45.90.28.": "NextDNS",
+        "45.90.30.": "NextDNS",
+        "76.76.2.": "Control D",
+        "76.76.10.": "Control D",
+    }
+
+    @classmethod
+    def _provider_for(cls, server: str) -> Optional[str]:
+        if server in cls.WELL_KNOWN_DNS:
+            return cls.WELL_KNOWN_DNS[server]
+        for prefix, name in cls.WELL_KNOWN_PREFIXES.items():
+            if server.startswith(prefix):
+                return name
+        return None
+
+    @staticmethod
+    def _is_local_resolver(server: str) -> bool:
+        """Router, VPN tunnel or this computer: private, loopback or link-local."""
+        try:
+            ip = ipaddress.ip_address(server.split("%")[0])
+        except ValueError:
+            return False
+        # 100.64.0.0/10 is shared address space used by Tailscale and carrier NAT.
+        if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+            return True
+        return ip.is_private or ip.is_loopback or ip.is_link_local
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self.__dict__["_gateways_unknown"] = False
 
         # Get DNS servers from scutil
         dns_servers = self._get_dns_servers()
+        if dns_servers is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't report its DNS settings, so DNS wasn't checked."
+                ),
+            )
 
         # Get per-interface DNS
         interface_dns = self._get_interface_dns()
+
+        # A private resolver that is neither the router nor behind a VPN tunnel
+        unexpected, gateways_known = self._check_private_resolvers()
+        if unexpected:
+            findings.append(unexpected)
 
         # Check for suspicious DNS
         suspicious = self._check_suspicious_dns(dns_servers)
@@ -115,7 +171,7 @@ class Module(ModuleBase):
                 )
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_dns_servers(self) -> list[str]:
+    def _get_dns_servers(self) -> Optional[list[str]]:
         """Get current DNS servers via scutil --dns."""
         try:
             result = subprocess.run(
@@ -125,7 +181,7 @@ class Module(ModuleBase):
                 timeout=5,
             )
             if result.returncode != 0:
-                return []
+                return None
 
             dns_servers = []
             for line in result.stdout.split("\n"):
@@ -139,7 +195,109 @@ class Module(ModuleBase):
 
             return dns_servers
         except (subprocess.TimeoutExpired, OSError):
+            return None
+
+    @staticmethod
+    def _is_ip(text: str) -> bool:
+        try:
+            ipaddress.ip_address(text.split("%")[0])
+            return True
+        except ValueError:
+            return False
+
+    _TUNNEL_IFACE = re.compile(r"^(utun|ppp|ipsec|tun|tap|wg|tailscale|gif|stf)\d*", re.I)
+
+    def _get_resolvers(self) -> list[tuple[str, str]]:
+        """(nameserver, interface) pairs from `scutil --dns` ('' if no interface shown)."""
+        try:
+            result = subprocess.run(
+                ["scutil", "--dns"], capture_output=True, text=True, timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError):
             return []
+        if result.returncode != 0 or not isinstance(result.stdout, str):
+            return []
+        pairs: list[tuple[str, str]] = []
+        servers: list[str] = []
+        iface = ""
+        for line in result.stdout.split("\n") + ["resolver #end"]:
+            stripped = line.strip()
+            if stripped.startswith("resolver #"):
+                pairs.extend((srv, iface) for srv in servers)
+                servers, iface = [], ""
+            elif stripped.startswith("nameserver["):
+                ip = stripped.split(":", 1)[-1].strip()
+                if ip:
+                    servers.append(ip)
+            elif stripped.startswith("if_index"):
+                m = re.search(r"\(([^)]+)\)", stripped)
+                iface = m.group(1) if m else ""
+        return pairs
+
+    def _get_default_gateways(self) -> Optional[set[str]]:
+        """Gateways of every default route (`netstat -rn`), or None if unreadable."""
+        try:
+            result = subprocess.run(
+                ["netstat", "-rn"], capture_output=True, text=True, timeout=5,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if result.returncode != 0 or not isinstance(result.stdout, str):
+            return None
+        gateways: set[str] = set()
+        for line in result.stdout.split("\n"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "default" and self._is_ip(parts[1]):
+                gateways.add(parts[1].split("%")[0])
+        return gateways or None
+
+    def _check_private_resolvers(self):
+        """Warn when a resolver on the local network is not the router and not on a
+        VPN/tunnel interface: a DHCP-pushed DNS from another device is how someone on
+        the network redirects lookups. Returns (finding or None, gateways_known)."""
+        resolvers = [(s, i) for s, i in self._get_resolvers()
+                     if self._is_local_resolver(s)]
+        candidates = []
+        for server, iface in resolvers:
+            bare = server.split("%")[0]
+            try:
+                ip = ipaddress.ip_address(bare)
+            except ValueError:
+                continue
+            if ip.is_loopback:
+                continue  # a local app on this computer
+            if iface and self._TUNNEL_IFACE.match(iface):
+                continue  # the VPN's own resolver
+            if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+                continue
+            candidates.append(bare)
+        if not candidates:
+            return None, True
+        gateways = self._get_default_gateways()
+        if gateways is None:
+            self.__dict__["_gateways_unknown"] = True
+            return None, False
+        odd = sorted({c for c in candidates if c not in gateways})
+        if not odd:
+            return None, True
+        return Finding(
+            title="Your computer is asking an unexpected device on your network to look up websites",
+            description=(
+                "Your computer is asking an unexpected device on your network to look up "
+                "websites (DNS): " + ", ".join(odd) + ". That device is on "
+                "your own network that is not your router and not a VPN. That can be a "
+                "deliberate setup, such as a Pi-hole or a work server, but it is also how "
+                "another device on the Wi-Fi can redirect where you go online.\n\n"
+                "What to do: If you don't recognise that address, open System Settings > "
+                "Network, choose your connection, click Details > DNS and see what is set, "
+                "and check your router's connected-devices list for that address."
+            ),
+            severity=Severity.WARNING,
+            category=self.category,
+            data={"check_type": "unexpected_private_dns", "servers": odd},
+        ), True
 
     def _get_interface_dns(self) -> dict[str, list[str]]:
         """Get per-interface DNS configuration."""
@@ -153,12 +311,14 @@ class Module(ModuleBase):
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    stdin=subprocess.DEVNULL,
                 )
                 if result.returncode == 0:
                     dns_list = []
                     for line in result.stdout.split("\n"):
                         line = line.strip()
-                        if line and not line.startswith("DNS"):
+                        # With none set it prints "There aren't any DNS Servers set on X."
+                        if line and self._is_ip(line):
                             dns_list.append(line)
                     if dns_list:
                         interface_dns[interface] = dns_list
@@ -173,7 +333,7 @@ class Module(ModuleBase):
         suspicious = []
 
         for server in dns_servers:
-            if server not in self.WELL_KNOWN_DNS and server not in ["127.0.0.1"]:
+            if self._provider_for(server) is None and not self._is_local_resolver(server):
                 suspicious.append(server)
 
         if suspicious:
@@ -185,7 +345,8 @@ class Module(ModuleBase):
                     description=(
                         "DNS is the phone book for the internet, translating website "
                         f"names into addresses. Your Mac is currently using servers ({', '.join(suspicious)}) "
-                        "that are not from major, well-known providers.\n\n"
+                        "outside your own network that this tool doesn't recognize as a "
+                        "well-known provider.\n\n"
                         "This is often just your internet service provider's default "
                         "setting, which is usually fine. However, if you did not set "
                         "this up, it could mean someone changed your network settings "
@@ -221,9 +382,20 @@ class Module(ModuleBase):
             lines.append(f"{interface} DNS: {', '.join(servers)}")
 
         # Check if using well-known DNS
-        well_known = [s for s in dns_servers if s in self.WELL_KNOWN_DNS]
+        well_known = [s for s in dns_servers if self._provider_for(s)]
         if well_known:
-            lines.append(f"Using well-known providers: {', '.join([self.WELL_KNOWN_DNS[s] for s in well_known])}")
+            names = sorted({self._provider_for(s) for s in well_known})
+            lines.append(f"Using well-known providers: {', '.join(names)}")
+        local = [s for s in dns_servers if self._is_local_resolver(s)]
+        if local:
+            lines.append(
+                f"On your own network or this computer (router, VPN or local app): {', '.join(local)}"
+            )
+            if self.__dict__.get("_gateways_unknown"):
+                lines.append(
+                    "This check couldn't confirm whether these are your router, because "
+                    "the routing table couldn't be read."
+                )
 
         return Finding(
             title="DNS configuration",

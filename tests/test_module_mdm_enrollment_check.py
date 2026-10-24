@@ -32,6 +32,17 @@ def _get_module():
     return next(m for m in modules if m.name == "mdm_enrollment_check")
 
 
+def _profile_list(names, scope="_computerLevel"):
+    """Real `profiles list -verbose` shape: one prefixed line per attribute
+    (man profiles: the scope is the user name, or _computerLevel for the device)."""
+    lines = []
+    for i, n in enumerate(names, 1):
+        lines.append(f"{scope}[{i}] attribute: profileIdentifier: com.example.p{i}")
+        lines.append(f"{scope}[{i}] attribute: name: {n}")
+        lines.append(f"{scope}[{i}] attribute: organization: Example")
+    return "\n".join(lines) + "\n"
+
+
 def _make_subprocess_result(stdout="", stderr="", returncode=0):
     result = MagicMock()
     result.stdout = stdout
@@ -81,11 +92,7 @@ def _fake_run_mdm_enrolled_jamf():
             )
         elif "profiles" in cmd_str and "list" in cmd_str:
             return _make_subprocess_result(
-                "attribute: name\n"
-                "value: Company Mobile Device Management\n"
-                "attribute: name\n"
-                "value: Company Security Settings\n"
-            )
+                _profile_list(['Company Mobile Device Management', 'Company Security Settings'])            )
         return _make_subprocess_result()
     return fake_run
 
@@ -109,15 +116,7 @@ def _fake_run_mdm_with_restrictions():
             )
         elif "profiles" in cmd_str and "list" in cmd_str:
             return _make_subprocess_result(
-                "attribute: name\n"
-                "value: Company Mobile Device Management\n"
-                "attribute: name\n"
-                "value: Parental Controls Profile\n"
-                "attribute: name\n"
-                "value: App Restrictions\n"
-                "attribute: name\n"
-                "value: Managed Settings\n"
-            )
+                _profile_list(['Company Mobile Device Management', 'Parental Controls Profile', 'App Restrictions', 'Managed Settings'])            )
         return _make_subprocess_result()
     return fake_run
 
@@ -155,9 +154,7 @@ def _fake_run_mdm_no_dep():
             )
         elif "profiles" in cmd_str and "list" in cmd_str:
             return _make_subprocess_result(
-                "attribute: name\n"
-                "value: MDM Enrollment Profile\n"
-            )
+                _profile_list(['MDM Enrollment Profile'])            )
         return _make_subprocess_result()
     return fake_run
 
@@ -262,3 +259,107 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.mdm_enrollment_check.") for c in declared)
+
+
+# --- Real output captured on macOS 26 (Apple Silicon), run as a normal user ---
+_REAL_ENROLLMENT_NOT_ENROLLED = "Enrolled via DEP: No\nMDM enrollment: No\n"
+_REAL_USER_PROFILES_NONE = "There are no configuration profiles installed for user 'someone'\n"
+
+
+def _fake_run_real_non_admin():
+    """What a normal (non-admin, non-root) user really gets from `profiles`."""
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "sudo":
+            return _make_subprocess_result(stderr="sudo: a password is required", returncode=1)
+        if "status -type enrollment" in cmd_str:
+            return _make_subprocess_result(_REAL_ENROLLMENT_NOT_ENROLLED)
+        if "status -type bootstraptoken" in cmd_str:
+            return _make_subprocess_result(stderr="Must be running as root", returncode=1)
+        if "list" in cmd_str:
+            return _make_subprocess_result(_REAL_USER_PROFILES_NONE)
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_mdm_without_admin_says_computer_wide_profiles_not_checked():
+    mod = _get_module()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_fake_run_real_non_admin()):
+        result = mod.check(_make_profile())
+    codes = [f.code for f in result.findings]
+    assert "security.mdm_enrollment_check.couldnt_check" in codes
+    f = next(f for f in result.findings if f.code.endswith("couldnt_check"))
+    assert f.severity == Severity.INFO
+    assert "administrator" in f.description.lower() or "admin" in f.description.lower()
+    assert "computer-wide" in f.description.lower()
+    # Nothing is claimed as installed or enrolled.
+    assert not any(c.endswith(("mdm_enrollment", "all_profiles", "dep_status")) for c in codes)
+
+
+def test_mdm_not_enrolled_but_dep_yes_is_not_enrolled():
+    """'Enrolled via DEP: Yes' with 'MDM enrollment: No' must not read as MDM-enrolled."""
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if cmd[0] == "sudo":
+            return _make_subprocess_result("", returncode=0)
+        if "status -type enrollment" in cmd_str:
+            return _make_subprocess_result("Enrolled via DEP: Yes\nMDM enrollment: No\n")
+        if "bootstraptoken" in cmd_str:
+            return _make_subprocess_result("Bootstrap Token supported on server: NO\n")
+        return _make_subprocess_result()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "mdm_enrollment" for f in result.findings)
+
+
+def test_mdm_all_commands_fail_is_unsupported_not_clean():
+    mod = _get_module()
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_fake_run_profiles_command_fails()):
+        result = mod.check(_make_profile())
+    assert result.supported is False
+    assert result.unsupported_reason
+
+
+def _admin_run(list_stdout):
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "status -type enrollment" in cmd_str:
+            return _make_subprocess_result("Enrolled via DEP: No\nMDM enrollment: No\n")
+        if "list" in cmd_str:
+            return _make_subprocess_result(list_stdout)
+        return _make_subprocess_result()
+    return fake_run
+
+
+def test_prefixed_profile_lines_are_parsed_and_grouped_by_scope_and_index():
+    mod = _get_module()
+    out = (
+        "_computerLevel[1] attribute: profileIdentifier: com.example.mdm\n"
+        "_computerLevel[1] attribute: name: Example MDM\n"
+        "_computerLevel[2] attribute: name: Parental Controls Profile\n"
+        "someone[1] attribute: name: Example MDM\n"  # same name, user scope: separate profile
+    )
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_admin_run(out)):
+        result = mod.check(_make_profile())
+    allp = next(f for f in result.findings if f.data.get("check") == "all_profiles")
+    assert sorted(allp.data["profiles"]) == ["Example MDM", "Example MDM", "Parental Controls Profile"]
+    assert any(f.data.get("check") == "restrictions_profiles" for f in result.findings)
+
+
+def test_profiles_reported_by_count_but_unparsed_is_couldnt_check():
+    mod = _get_module()
+    out = "There are 2 configuration profiles installed on this system\nsome new format\n"
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_admin_run(out)):
+        result = mod.check(_make_profile())
+    nc = [f for f in result.findings if f.code.endswith("couldnt_check")]
+    assert nc and "2" in nc[0].description
+
+
+def test_no_profiles_sentence_means_none():
+    mod = _get_module()
+    out = "There are no configuration profiles installed\n"
+    with patch.object(_mdm_sys_module.subprocess, "run", side_effect=_admin_run(out)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "all_profiles" for f in result.findings)
+    assert not any(f.code.endswith("couldnt_check") and "profiles" in f.description and "2" in f.description for f in result.findings)

@@ -32,23 +32,14 @@ class Module(ModuleBase):
         devices = _parse_audio_devices(profiler_output)
 
         if not devices:
-            findings.append(
-                Finding(
-                    title="We couldn't list your audio devices",
-                    description=(
-                        "We tried to check your sound settings, but the system didn't "
-                        "give us a list of your audio devices. It just means we can't "
-                        "verify your sound output right now.\n\n"
-                        "What to do: Nothing urgent. If your sound is working normally, "
-                        "you can ignore this. If you are having sound issues, try restarting "
-                        "your Mac to refresh the system."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    data={"check": "no_devices_found"},
-                )
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't give a list of audio devices, so sound settings "
+                    "weren't checked."
+                ),
             )
-            return CheckResult(module_name=self.name, findings=findings)
 
         # Log all available devices as INFO
         device_list = _format_device_list(devices)
@@ -66,10 +57,9 @@ class Module(ModuleBase):
             )
         )
 
-        # Try to get current output device and volume status
-        current_output = self._get_current_output_device()
-        mute_status = self._get_mute_status()
-        volume_level = self._get_volume_level()
+        # Volume and mute come from one AppleScript call:
+        #   output volume:75, input volume:76, alert volume:100, output muted:false
+        volume_level, mute_status = self._get_volume_and_mute()
 
         # Check for muted output (very common user issue)
         if mute_status is not None and mute_status:
@@ -83,7 +73,7 @@ class Module(ModuleBase):
                         "F7) or click the speaker icon in the menu bar to unmute. You "
                         "can also check System Settings > Sound."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "audio_muted"},
                 )
@@ -100,35 +90,11 @@ class Module(ModuleBase):
                         "What to do: Press the volume-up key on your keyboard or drag "
                         "the volume slider up in System Settings > Sound."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     data={"check": "volume_low", "volume_percent": volume_level},
                 )
             )
-
-        # Check if output is routed to a device that may not be connected
-        if current_output:
-            if _is_likely_disconnected_device(current_output, devices):
-                findings.append(
-                    Finding(
-                        title=(
-                            f"Sound is playing to a device that isn't connected: {current_output}"
-                        ),
-                        description=(
-                            f"Your Mac is trying to play sound through '{current_output}', "
-                            "but that device isn't currently plugged in. This usually "
-                            "happens if you unplug headphones or a speaker.\n\n"
-                            "What to do: Open System Settings > Sound and select a different "
-                            "output device, like 'MacBook Speakers' or your current headphones."
-                        ),
-                        severity=Severity.WARNING,
-                        category=self.category,
-                        data={
-                            "check": "device_not_connected",
-                            "current_device": current_output,
-                        },
-                    )
-                )
 
         return CheckResult(module_name=self.name, findings=findings)
 
@@ -220,135 +186,92 @@ class Module(ModuleBase):
         return FixResult(module_name=self.name, actions=actions)
 
     def _run_system_profiler(self) -> str:
-        """Run system_profiler SPAudioDataType and return output."""
+        """Run system_profiler SPAudioDataType and return output ("" on failure)."""
         try:
             result = subprocess.run(
                 ["system_profiler", "SPAudioDataType"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
             )
+            if result.returncode != 0:
+                return ""
             return result.stdout
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    def _get_current_output_device(self) -> str | None:
-        """Try to get current output device name."""
+    def _get_volume_and_mute(self) -> tuple[int | None, bool | None]:
+        """Read output volume (0-100) and mute state; None for whatever couldn't be read."""
         try:
-            # Try to get the default output device using defaults
             result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.default.output"],
+                ["osascript", "-e", "get volume settings"],
                 capture_output=True,
                 text=True,
-                errors="replace",
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
         except (OSError, subprocess.SubprocessError):
-            pass
-        return None
-
-    def _get_mute_status(self) -> bool | None:
-        """Check if system audio is muted."""
-        try:
-            # macOS stores mute status via defaults
-            result = subprocess.run(
-                ["defaults", "read", "-g", "com.apple.sound.beep.muted"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                value = result.stdout.strip()
-                return value == "1"
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
-
-    def _get_volume_level(self) -> int | None:
-        """Try to get current system volume level (0-100)."""
-        try:
-            # Get system volume via osascript (most reliable on macOS)
-            result = subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    "output volume of (get volume settings)",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                volume_str = result.stdout.strip()
-                if volume_str.isdigit():
-                    return int(volume_str)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        return None
+            return None, None
+        if result.returncode != 0:
+            return None, None
+        text = result.stdout
+        vol = re.search(r"output volume:\s*(\d+)", text)
+        muted = re.search(r"output muted:\s*(true|false)", text)
+        return (
+            int(vol.group(1)) if vol else None,
+            (muted.group(1) == "true") if muted else None,
+        )
 
 
 def _parse_audio_devices(output: str) -> list[dict]:
-    """Parse system_profiler SPAudioDataType output to extract audio devices."""
+    """Parse system_profiler SPAudioDataType output.
+
+    Real layout (macOS 12+):
+        Audio:
+
+            Devices:
+
+                MacBook Pro Speakers:
+
+                  Default Output Device: Yes
+                  Output Channels: 2
+    A device header is the "<name>:" line one level below "Devices:"; the
+    "Devices:" line itself is a heading, not a device.
+    """
     devices = []
+    current = None
+    header_indent = None
 
-    lines = output.split("\n")
-    current_device = None
+    for line in output.split("\n"):
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        text = line.strip()
 
-    for line in lines:
-        line_rstrip = line.rstrip()
+        if text == "Devices:":
+            current = None
+            header_indent = indent + 4
+            continue
 
-        # Look for device lines: indented once (4 spaces) with device name and colon
-        if line.startswith("    ") and not line.startswith("        ") and ":" in line:
-            device_name = line_rstrip.split(":")[0].strip()
-            current_device = {
-                "name": device_name,
+        if header_indent is None:
+            continue
+
+        if indent == header_indent and text.endswith(":"):
+            current = {
+                "name": text[:-1].strip(),
                 "type": "unknown",
                 "connected": True,
+                "default_output": False,
             }
-            devices.append(current_device)
-
-        # Parse device details (double-indented)
-        elif current_device and line.startswith("        "):
-            if "Input Channels:" in line:
-                current_device["type"] = "input"
-            elif "Output Channels:" in line:
-                current_device["type"] = "output"
-
-    # If no devices found, try alternative parsing
-    if not devices:
-        devices = _fallback_parse_audio_devices(output)
-
-    return devices
-
-
-def _fallback_parse_audio_devices(output: str) -> list[dict]:
-    """Fallback parser for audio devices using simpler patterns."""
-    devices = []
-    lines = output.split("\n")
-
-    for line in lines:
-        # Look for lines with device type indicators
-        if any(
-            marker in line
-            for marker in [
-                "Internal Microphone",
-                "Internal Speakers",
-                "HDMI",
-                "USB",
-                "Headphones",
-                "Line In",
-                "Optical",
-                "AirPods",
-            ]
-        ):
-            device_name = line.strip().split(":")[0].strip()
-            if device_name:
-                device_type = "input" if "Mic" in device_name else "output"
-                devices.append(
-                    {
-                        "name": device_name,
-                        "type": device_type,
-                        "connected": True,
-                    }
-                )
+            devices.append(current)
+        elif current is not None and indent > header_indent:
+            if text.startswith("Input Channels:"):
+                current["type"] = "both" if current["type"] == "output" else "input"
+            elif text.startswith("Output Channels:"):
+                current["type"] = "both" if current["type"] == "input" else "output"
+            elif text == "Default Output Device: Yes":
+                current["default_output"] = True
 
     return devices
 
@@ -359,9 +282,9 @@ def _format_device_list(devices: list[dict]) -> str:
         return "  (no devices detected)"
 
     lines = []
-    inputs = [d for d in devices if d.get("type") == "input"]
-    outputs = [d for d in devices if d.get("type") == "output"]
-    other = [d for d in devices if d.get("type") not in ("input", "output")]
+    inputs = [d for d in devices if d.get("type") in ("input", "both")]
+    outputs = [d for d in devices if d.get("type") in ("output", "both")]
+    other = [d for d in devices if d.get("type") not in ("input", "output", "both")]
 
     if inputs:
         lines.append("  Input devices:")
@@ -379,9 +302,3 @@ def _format_device_list(devices: list[dict]) -> str:
             lines.append(f"    - {dev.get('name', 'Unknown')}")
 
     return "\n".join(lines)
-
-
-def _is_likely_disconnected_device(current_device: str, available_devices: list[dict]) -> bool:
-    """Check if current output device is not in the list of available devices."""
-    device_names = [d.get("name", "").lower() for d in available_devices]
-    return current_device.lower() not in device_names

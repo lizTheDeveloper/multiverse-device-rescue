@@ -159,9 +159,11 @@ def test_firewall_disabled_critical():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have critical finding for disabled firewall plus summary
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
+    critical_findings = [f for f in result.findings if f.data.get("check") == "alf_disabled"]
     assert len(critical_findings) == 1
-    assert critical_findings[0].data.get("check") == "alf_disabled"
+    # off is the macOS default on a fresh Mac: a warning, not an emergency
+    assert critical_findings[0].severity == Severity.WARNING
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
 def test_stealth_mode_disabled_warning():
@@ -171,9 +173,9 @@ def test_stealth_mode_disabled_warning():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have warning for stealth disabled and summary
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warning_findings = [f for f in result.findings if f.data.get("check") == "stealth_disabled"]
     assert len(warning_findings) == 1
-    assert warning_findings[0].data.get("check") == "stealth_disabled"
+    assert warning_findings[0].severity == Severity.INFO  # stealth off is the macOS default
 
 
 def test_too_many_apps_warning():
@@ -183,22 +185,18 @@ def test_too_many_apps_warning():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have warning for too many apps
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warning_findings = [f for f in result.findings if f.data.get("check") == "too_many_apps"]
     assert len(warning_findings) == 1
-    assert warning_findings[0].data.get("check") == "too_many_apps"
+    assert warning_findings[0].severity == Severity.INFO
     assert warning_findings[0].data.get("count") == 35
 
 
-def test_allow_signed_enabled_warning():
-    """Allow signed software enabled - should flag as WARNING"""
+def test_allow_signed_on_is_a_macos_default_and_not_a_finding():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_allow_signed_enabled()):
         result = mod.check(_make_profile())
-    assert result.has_issues
-    # Should have warning for allow signed
-    warning_findings = [f for f in result.findings if f.severity == Severity.WARNING]
-    assert len(warning_findings) == 1
-    assert warning_findings[0].data.get("check") == "allow_signed_enabled"
+    assert not any(f.data.get("check") == "allow_signed_enabled" for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
 
 
 def test_all_issues_present():
@@ -208,9 +206,11 @@ def test_all_issues_present():
         result = mod.check(_make_profile())
     assert result.has_issues
     # Should have critical for disabled firewall, summary, plus potentially others
-    critical_findings = [f for f in result.findings if f.severity == Severity.CRITICAL]
+    critical_findings = [f for f in result.findings if f.data.get("check") == "alf_disabled"]
     assert len(critical_findings) == 1
-    assert critical_findings[0].data.get("check") == "alf_disabled"
+    # off is the macOS default on a fresh Mac: a warning, not an emergency
+    assert critical_findings[0].severity == Severity.WARNING
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
 
 
 def test_firewall_rules_audit_fix_is_informational():
@@ -278,7 +278,8 @@ def test_macos26_firewall_on_is_not_reported_off():
     assert "security.firewall_rules_audit.alf_disabled" not in codes
     assert "security.firewall_rules_audit.alf_unknown" not in codes
     assert "security.firewall_rules_audit.stealth_disabled" in codes
-    assert "security.firewall_rules_audit.allow_signed_enabled" in codes
+    assert "security.firewall_rules_audit.allow_signed_enabled" not in codes
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
     summary = next(f for f in result.findings if f.data.get("check") == "firewall_summary")
     assert summary.data["alf_enabled"] is True
     assert summary.data["stealth_enabled"] is False

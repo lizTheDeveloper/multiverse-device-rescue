@@ -16,6 +16,10 @@ from rescue.models import (
 from rescue.module_base import ModuleBase
 
 
+# A crontab environment line like PATH=/usr/bin or HOME=/Users/me, not a scheduled task.
+_ENV_LINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+
+
 class Module(ModuleBase):
     name = "cron_jobs_audit"
     category = "security"
@@ -31,10 +35,12 @@ class Module(ModuleBase):
         "security.cron_jobs_audit.suspicious_path",
         "security.cron_jobs_audit.every_minute",
         "security.cron_jobs_audit.obfuscated_command",
+        "security.cron_jobs_audit.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings = []
+        self.__dict__["_unreadable"] = []
 
         # Collect all cron entries from various sources
         cron_entries = []
@@ -73,6 +79,22 @@ class Module(ModuleBase):
                     category=self.category,
                     code="security.cron_jobs_audit.cron_entries_found",
                     data={"check": "cron_entries_found", "count": len(cron_entries), "entries": cron_entries},
+                )
+            )
+
+        unreadable = self.__dict__.get("_unreadable", [])
+        if unreadable:
+            findings.append(
+                Finding(
+                    title="Couldn't read all scheduled tasks",
+                    description=(
+                        "This check couldn't read: " + "; ".join(unreadable) + ". Tasks "
+                        "there were not checked, which is not the same as there being none."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.cron_jobs_audit.couldnt_check",
+                    data={"check": "couldnt_check", "unreadable": unreadable},
                 )
             )
 
@@ -180,17 +202,24 @@ class Module(ModuleBase):
                 ["crontab", "-l"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode != 0:
+                # "crontab: no crontab for <user>" is the normal empty answer
+                if "no crontab" not in (result.stderr or "").lower():
+                    self.__dict__.setdefault("_unreadable", []).append("your own crontab")
                 return []
 
             entries = []
             for line in result.stdout.strip().split("\n"):
                 line = line.strip()
-                if line and not line.startswith("#"):
+                # Skip blanks, comments and environment lines such as PATH=... / HOME=...
+                if line and not line.startswith("#") and not _ENV_LINE.match(line):
                     entries.append(line)
             return entries
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
+            self.__dict__.setdefault("_unreadable", []).append("your own crontab")
             return []
         except Exception:
             return []
@@ -205,11 +234,13 @@ class Module(ModuleBase):
                 ["cat", "/etc/crontab"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 for line in result.stdout.strip().split("\n"):
                     line = line.strip()
-                    if line and not line.startswith("#"):
+                    if line and not line.startswith("#") and not _ENV_LINE.match(line):
                         entries.append(line)
         except OSError:
             pass
@@ -222,6 +253,8 @@ class Module(ModuleBase):
                 ["ls", "-1", "/etc/cron.d/"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 for filename in result.stdout.strip().split("\n"):
@@ -232,11 +265,13 @@ class Module(ModuleBase):
                                 ["cat", f"/etc/cron.d/{filename}"],
                                 capture_output=True,
                                 text=True,
+                                stdin=subprocess.DEVNULL,
+                                timeout=10,
                             )
                             if cat_result.returncode == 0:
                                 for line in cat_result.stdout.strip().split("\n"):
                                     line = line.strip()
-                                    if line and not line.startswith("#"):
+                                    if line and not line.startswith("#") and not _ENV_LINE.match(line):
                                         entries.append(line)
                         except OSError:
                             pass
@@ -259,6 +294,8 @@ class Module(ModuleBase):
                     ["ls", "-1", f"/etc/periodic/{period}/"],
                     capture_output=True,
                     text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
                 )
                 if result.returncode == 0:
                     for script in result.stdout.strip().split("\n"):
@@ -279,6 +316,8 @@ class Module(ModuleBase):
                 ["atq"],
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
             )
             if result.returncode == 0:
                 entries = []
@@ -419,12 +458,14 @@ class Module(ModuleBase):
 
     def _has_suspicious_path(self, entry: str) -> bool:
         """Check if entry executes from /tmp, /var/tmp, or starts with a dot."""
-        # Check for /tmp or /var/tmp in the command
-        if "/tmp/" in entry or "/var/tmp/" in entry:
+        # Output redirects (">> /tmp/x.log 2>&1") only write a log; they don't run
+        # anything from there, so look at the command without them.
+        command = re.sub(r"\d*>>?\s*&?[^\s;&|()<>]+", " ", entry)
+        if "/tmp/" in command or "/var/tmp/" in command:
             return True
 
         # Check for hidden directories (paths starting with .)
-        if re.search(r'\s+/\.\w+', entry):
+        if re.search(r'\s+/\.\w+', command):
             return True
 
         return False

@@ -315,3 +315,77 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.cron_jobs_audit.") for c in declared)
+
+
+# Real crontab (paths generic) - environment lines are not tasks, and a log redirect
+# into /tmp is not a program running from /tmp.
+_REAL_CRONTAB = """# Set PATH and HOME for cron environment
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+HOME=/Users/someone
+
+# every 5 minutes
+*/5 * * * * bash /Users/someone/scripts/auto-sync.sh >> /Users/someone/logs/auto-sync.log 2>&1
+0 2 * * * bash /Users/someone/scripts/archive.sh && bash /Users/someone/scripts/cleanup.sh
+0 * * * * bash /Users/someone/scripts/merge.sh >> /tmp/merge_$(date +\\%Y\\%m\\%d).log 2>&1
+"""
+
+
+def test_real_crontab_counts_jobs_not_environment_lines_and_ignores_log_redirects():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and "crontab" in cmd:
+            return _make_subprocess_result(stdout=_REAL_CRONTAB)
+        return _make_subprocess_result(stdout="")
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    found = next(f for f in result.findings if f.data.get("check") == "cron_entries_found")
+    assert found.data["count"] == 3
+    assert not any(f.data.get("check") == "suspicious_path" for f in result.findings)
+    assert not any(f.severity == Severity.CRITICAL for f in result.findings)
+
+
+def test_program_run_from_tmp_is_still_flagged_even_with_a_log_redirect():
+    mod = _get_module()
+    assert mod._has_suspicious_path("*/5 * * * * /tmp/x.sh >> /var/log/x.log 2>&1")
+    assert not mod._has_suspicious_path("*/5 * * * * /opt/x.sh >> /tmp/x.log 2>&1")
+
+
+def test_unreadable_crontab_is_reported_not_clean():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and "crontab" in cmd:
+            return _make_subprocess_result(returncode=1, stderr="crontab: Operation not permitted")
+        return _make_subprocess_result(stdout="")
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert any(f.code == "security.cron_jobs_audit.couldnt_check" for f in result.findings)
+    # the normal "no crontab" answer is not an error
+    with patch("subprocess.run", side_effect=_fake_run_no_crons()):
+        result = mod.check(_make_profile())
+    assert not result.has_issues
+
+
+def test_redirect_cannot_hide_a_program_joined_without_spaces():
+    mod = _get_module()
+    for entry in (
+        "0 * * * * echo hi >/dev/null&&/var/tmp/p",
+        "* * * * * true >/dev/null;/tmp/.x/run",
+        "* * * * * true 2>&1|/tmp/x",
+        "* * * * * true >>/dev/null||/tmp/x",
+        "* * * * * true >/dev/null&/tmp/x",
+    ):
+        assert mod._has_suspicious_path(entry), entry
+    assert not mod._has_suspicious_path("*/5 * * * * /opt/x.sh >>/tmp/x.log 2>&1")
+    assert not mod._has_suspicious_path("*/5 * * * * /opt/x.sh > /tmp/x.log 2>&1")
+
+
+def test_tmp_joined_cron_line_is_critical_end_to_end():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and "crontab" in cmd:
+            return _make_subprocess_result(stdout="0 * * * * echo hi >/dev/null&&/var/tmp/p\n")
+        return _make_subprocess_result(stdout="")
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data.get("check") == "suspicious_path")
+    assert f.severity == Severity.CRITICAL

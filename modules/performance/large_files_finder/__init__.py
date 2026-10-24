@@ -1,5 +1,5 @@
-import subprocess
 import os
+import time
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -21,6 +21,7 @@ from rescue.fsbounds import is_file_nofollow
 LARGE_FILE_SIZE = 1024 * 1024 * 1024  # 1 GB
 OLD_FILES_DAYS = 90
 OLD_FILE_SIZE = 500 * 1024 * 1024  # 500 MB
+SEARCH_BUDGET_SECONDS = 45  # a scan gives this check 60 s in all
 CRITICAL_TOTAL_SIZE = 50 * 1024 * 1024 * 1024  # 50 GB
 
 # File extensions for categorization
@@ -44,7 +45,19 @@ class Module(ModuleBase):
         home = Path.home()
 
         # Find all large files
+        self.__dict__["_scan_note"] = None
+        self.__dict__["_scan_failed"] = False
         large_files = self._find_large_files(home)
+        scan_note = self.__dict__.get("_scan_note")
+        if self.__dict__.get("_scan_failed") and not large_files:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "The search for big files couldn't run, so nothing was checked. "
+                    + (scan_note or "")
+                ).strip(),
+            )
         old_downloads = self._find_old_large_downloads(home / "Downloads")
         desktop_files = self._find_large_desktop_files(home / "Desktop")
 
@@ -161,6 +174,21 @@ class Module(ModuleBase):
                 )
             )
 
+        if scan_note:
+            findings.append(
+                Finding(
+                    title="The search for big files didn't cover everything",
+                    description=(
+                        scan_note + " The files listed here may not be all of the big "
+                        "files on this Mac, and the total may be too low."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="performance.large_files_finder.couldnt_check",
+                    data={"type": "couldnt_check", "reason": scan_note},
+                )
+            )
+
         # Critical threshold warning (WARNING)
         if total_size >= CRITICAL_TOTAL_SIZE:
             findings.insert(
@@ -269,43 +297,113 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _find_large_files(self, home: Path) -> list[dict]:
-        """Find all files > 1GB using find command."""
-        files = []
+    # Folders people actually keep big files in come first; ~/Library (huge, mostly app
+    # data) comes last, so a time-limited search covers the likely places.
+    _PRIORITY = ("Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures")
+
+    def _find_large_files(self, home: Path, budget_seconds: float = SEARCH_BUDGET_SECONDS) -> list[dict]:
+        """Walk the home folder for files over 1 GB, for at most budget_seconds.
+
+        `find` was not used: it buffers its output, so killing it at the time limit
+        loses every match. Results are kept as they are found, and the note says what
+        was and wasn't covered.
+        """
+        files: list[dict] = []
+        start = time.monotonic()
+        skipped = 0
 
         try:
-            # Use find to locate files > 1GB
-            cmd = [
-                "find",
-                str(home),
-                "-type", "f",
-                "-size", "+1G",
-            ]
+            top = list(os.scandir(home))
+        except OSError:
+            self.__dict__["_scan_note"] = "Your home folder couldn't be opened."
+            self.__dict__["_scan_failed"] = True
+            return files
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
+        def order(entry):
+            name = entry.name
+            if name in self._PRIORITY:
+                return (0, self._PRIORITY.index(name))
+            return (2, 0, name) if name == "Library" else (1, 0, name)
+
+        top.sort(key=order)
+        finished: list[str] = []
+        not_reached: list[str] = []
+        timed_out = False
+
+        for entry in top:
+            if timed_out or time.monotonic() - start > budget_seconds:
+                timed_out = True
+                not_reached.append(entry.name)
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                skipped += 1
+                continue
+            if is_file:
+                self._maybe_add(entry, files)
+                finished.append(entry.name)
+                continue
+            if not is_dir:
+                continue
+            stack = [entry.path]
+            cut_short = False
+            while stack:
+                if time.monotonic() - start > budget_seconds:
+                    cut_short = True
+                    break
+                directory = stack.pop()
+                try:
+                    with os.scandir(directory) as it:
+                        children = list(it)
+                except OSError:
+                    skipped += 1
+                    continue
+                for child in children:
+                    try:
+                        if child.is_dir(follow_symlinks=False):
+                            stack.append(child.path)
+                        elif child.is_file(follow_symlinks=False):
+                            self._maybe_add(child, files)
+                    except OSError:
+                        continue
+            if cut_short:
+                timed_out = True
+                not_reached.append(f"{entry.name} (partly)")
+            else:
+                finished.append(entry.name)
+
+        notes = []
+        if timed_out:
+            notes.append(
+                f"The search stopped after {int(budget_seconds)} seconds so the checkup "
+                "wouldn't hang. It finished: "
+                + (", ".join(finished[:8]) or "nothing")
+                + ". It did not finish: "
+                + ", ".join(not_reached[:8])
+                + ("..." if len(not_reached) > 8 else "")
+                + "."
             )
-
-            if result.returncode == 0 and result.stdout:
-                for line in result.stdout.strip().split("\n"):
-                    if line.strip():
-                        try:
-                            path = Path(line.strip())
-                            if path.exists():
-                                size = path.stat().st_size
-                                files.append({
-                                    "path": str(path),
-                                    "size": size,
-                                })
-                        except (OSError, PermissionError):
-                            continue
-        except (subprocess.TimeoutExpired, Exception):
-            pass
-
+        if skipped:
+            notes.append(
+                f"{skipped} folder(s) couldn't be opened (macOS privacy protection), so "
+                "they were skipped."
+            )
+        if notes:
+            self.__dict__["_scan_note"] = " ".join(notes)
         return files
+
+    @staticmethod
+    def _maybe_add(entry, files: list[dict]) -> None:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return
+        # Space actually used on disk (a sparse file's apparent size can be far larger).
+        used = getattr(st, "st_blocks", 0) * 512 or st.st_size
+        if used > LARGE_FILE_SIZE:
+            files.append({"path": entry.path, "size": used})
 
     def _find_old_large_downloads(self, downloads_dir: Path) -> list[dict]:
         """Find old files >500MB in Downloads that are older than 90 days."""

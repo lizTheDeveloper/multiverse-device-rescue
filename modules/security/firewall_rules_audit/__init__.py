@@ -33,7 +33,6 @@ class Module(ModuleBase):
         "security.firewall_rules_audit.alf_disabled",
         "security.firewall_rules_audit.stealth_disabled",
         "security.firewall_rules_audit.too_many_apps",
-        "security.firewall_rules_audit.allow_signed_enabled",
         "security.firewall_rules_audit.firewall_summary",
         "security.firewall_rules_audit.alf_unknown",
         "security.firewall_rules_audit.stealth_unknown",
@@ -83,7 +82,7 @@ class Module(ModuleBase):
                         "What to do: Open System Settings, go to Network, then click Firewall. "
                         "Turn it on. This is a safe and important step."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     code="security.firewall_rules_audit.alf_disabled",
                     data={"check": "alf_disabled"},
@@ -99,12 +98,12 @@ class Module(ModuleBase):
                         "Your firewall is on, but 'stealth mode' is off. This means your "
                         "Mac answers when other devices on your network check if it is "
                         "there. "
-                        "This is usually a minor issue, but it makes your computer easier "
-                        "to find on the network.\n\n"
+                        "That is how macOS is set up out of the box. It is a minor point: it "
+                        "only makes your computer easier to find on the network.\n\n"
                         "What to do: Open System Settings > Network > Firewall > Firewall "
                         "Options. Check the box for 'Enable Stealth Mode'."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.firewall_rules_audit.stealth_disabled",
                     data={"check": "stealth_disabled"},
@@ -134,38 +133,18 @@ class Module(ModuleBase):
                     title=f"Many apps are allowed through your firewall ({app_count})",
                     description=(
                         f"Your firewall has exceptions for {app_count} different apps. "
-                        "Having many exceptions can weaken your protection because each "
-                        "app is allowed to receive connections without you checking every "
-                        "time.\n\n"
+                        "macOS adds an exception automatically when you open a signed app, "
+                        "so a long list is common. It is worth a look in case an app on the "
+                        "list is one you no longer use.\n\n"
                         f"Here are a few of the allowed apps: {', '.join(sorted(allowed_apps)[:10])}...\n\n"
                         "What to do: Open System Settings > Network > Firewall > Firewall "
                         "Options. Review the list and remove apps you don't use or don't "
                         "need to connect to the internet."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="security.firewall_rules_audit.too_many_apps",
                     data={"check": "too_many_apps", "count": app_count, "apps": allowed_apps},
-                )
-            )
-
-        # Flag WARNING if "automatically allow signed software" is on
-        if allow_signed is True:
-            findings.append(
-                Finding(
-                    title="Firewall automatically allows signed apps",
-                    description=(
-                        "Your firewall is set to automatically allow any app that has "
-                        "a valid digital signature. This is a very permissive setting "
-                        "that bypasses your manual review for many apps.\n\n"
-                        "What to do: Open System Settings > Network > Firewall > Firewall "
-                        "Options. Uncheck 'Automatically allow signed software to receive "
-                        "incoming connections'."
-                    ),
-                    severity=Severity.WARNING,
-                    category=self.category,
-                    code="security.firewall_rules_audit.allow_signed_enabled",
-                    data={"check": "allow_signed_enabled"},
                 )
             )
 
@@ -247,21 +226,6 @@ class Module(ModuleBase):
                             "Open System Settings > Network > Firewall Options and review the list of "
                             "apps allowed through the firewall. Remove access for apps that don't need "
                             "network connectivity."
-                        ),
-                        risk_level=RiskLevel.SAFE,
-                        success=True,
-                        error=None,
-                    )
-                )
-            elif check == "allow_signed_enabled":
-                actions.append(
-                    Action(
-                        title="Disable automatic allow for signed software",
-                        description=(
-                            "To disable automatic allow for signed software, open System Settings > "
-                            "Network > Firewall > Firewall Options and uncheck the 'Automatically allow "
-                            "signed software to receive incoming connections' option. This ensures you "
-                            "review each app's network access explicitly."
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,

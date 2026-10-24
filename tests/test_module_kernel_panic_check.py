@@ -520,3 +520,39 @@ def test_kernel_panic_check_all_actions_required_fields():
         assert action.description
         assert action.risk_level in [RiskLevel.SAFE, RiskLevel.MODERATE, RiskLevel.DESTRUCTIVE]
         assert isinstance(action.success, bool)
+
+
+def test_real_contents_panic_note_counts_once_and_shows_macos_reason(tmp_path):
+    # Real macOS 26 layout: the full panic-full-*.panic was rotated away, leaving the
+    # hidden .contents.panic JSON note whose panic_string names the real cause.
+    import json
+    mod = _get_module()
+    d = tmp_path / "DiagnosticReports"
+    d.mkdir()
+    note = {
+        "files_to_attach": [str(d / "panic-full-2026-07-06-102536.0002.panic")],
+        "log_path": str(d / "panic-full-2026-07-06-102536.0002.panic"),
+        "panic_string": (
+            "panic(cpu 2 caller 0xfffffe00426380e4): userspace watchdog timeout: no successful "
+            "checkins from WindowServer (1 induced crashes) in 167 seconds\n"
+            "service: logd, total successful checkins in 60344 seconds: 6016\n"
+            "com.apple.driver.usb usb usb driver driver driver kext\n"
+        ),
+    }
+    (d / ".contents.panic").write_text(json.dumps(note))
+    with patch.object(mod, "_system_panic_dir", return_value=d), \
+         patch.object(mod, "_user_panic_dir", return_value=tmp_path / "none"):
+        result = mod.check(_make_profile())
+    main = result.findings[0]
+    assert main.data["panic_count"] == 1
+    reason = next(f for f in result.findings if f.title == "What macOS recorded about the crash")
+    assert "WindowServer" in reason.description
+    # the loaded-driver list further down must not produce "causes"
+    assert not any("possible reasons" in f.title.lower() for f in result.findings)
+
+    # once the full report exists too, it is still one crash
+    (d / "panic-full-2026-07-06-102536.0002.panic").write_text(note["panic_string"])
+    with patch.object(mod, "_system_panic_dir", return_value=d), \
+         patch.object(mod, "_user_panic_dir", return_value=tmp_path / "none"):
+        result = mod.check(_make_profile())
+    assert result.findings[0].data["panic_count"] == 1

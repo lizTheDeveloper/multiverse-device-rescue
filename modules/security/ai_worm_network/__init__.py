@@ -62,10 +62,12 @@ class Module(ModuleBase):
         "security.ai_worm_network.stepsecurity_bypass",
         "security.ai_worm_network.beaconing_detected",
         "security.ai_worm_network.token_harvesting_subprocess",
+        "security.ai_worm_network.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
         findings: list[Finding] = []
+        self._not_read = set()
 
         for hit in self._check_active_connections(profile):
             severity, confidence = self._severity_and_confidence(
@@ -127,27 +129,69 @@ class Module(ModuleBase):
             )
 
         familiar_hits = []
-        for hit in self._check_beaconing(profile):
+        unreadable = []
+        for hit in self._merge_by_program(self._check_beaconing(profile)):
             if hit.get("familiar"):
                 familiar_hits.append(hit)
                 continue
             # An identical connection seen in two samples only shows that a
             # connection stayed open, which every API client does. Escalate
-            # only when there is evidence beyond that (binary in a temp or
-            # download folder). Hits without that information are treated as
-            # strong so a signal is never silently downgraded.
+            # only when there is evidence beyond that: the binary is in a temp
+            # or download folder. A location that could not be read (for example
+            # the program was updated or deleted while it kept running) is not
+            # evidence of anything, so it is reported neutrally, never hidden.
+            if hit.get("program_deleted"):
+                name = hit.get("process")
+                findings.append(
+                    Finding(
+                        title=f"{name} is running, but its program file is gone",
+                        description=(
+                            f"{name} is still running and has connection(s) open to "
+                            f"{hit.get('dest')}, but its program file is no longer on disk. "
+                            "This usually happens when an app updates itself while it is "
+                            "open; restarting it clears this. If you don't recognise "
+                            f"{name}, treat it as suspicious.\n\n"
+                            "What to do: Quit and reopen the app. If you don't recognise "
+                            f"{name}, follow the steps below before removing anything.\n\n"
+                            "If you think someone close to you may have put monitoring "
+                            "software on this computer, removing it can alert them. Talk to "
+                            "an advocate first (US National Domestic Violence Hotline: "
+                            "1-800-799-7233, or text START to 88788)."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.ai_worm_network.beaconing_detected",
+                        data={
+                            "check": "beaconing_detected",
+                            "confidence": "medium",
+                            "pid": hit.get("pid"),
+                            "process": name,
+                            "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
+                            "binary": None,
+                            "program_deleted": True,
+                            "interval_seconds": hit.get("interval_seconds"),
+                        },
+                    )
+                )
+                continue
+            if hit.get("location_unknown"):
+                unreadable.append(hit)
+                continue
             strong = hit.get("odd_location", True)
             if strong:
                 findings.append(
                     Finding(
                         title=(
-                            f"{hit.get('process')} keeps checking in with an unknown server"
+                            f"{hit.get('process')} is keeping a connection open to a "
+                            "server from an unusual folder"
                         ),
                         description=(
-                            f"The program {hit.get('process')} connects to {hit.get('dest')} "
-                            "again and "
-                            "again at regular intervals, and it runs from an unusual folder "
-                            f"({hit.get('binary') or 'unknown'}). Malware often 'checks "
+                            f"The program {hit.get('process')} kept a connection to "
+                            f"{hit.get('dest')} open across two checks about "
+                            f"{hit.get('interval_seconds')} seconds apart, and it runs from "
+                            f"an unusual folder ({hit.get('binary')}). Malware often 'checks "
                             "in' like this to "
                             "get instructions, but some ordinary apps do too, so this "
                             "needs a look rather "
@@ -171,21 +215,26 @@ class Module(ModuleBase):
                             "pid": hit.get("pid"),
                             "process": hit.get("process"),
                             "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
                         },
                     )
                 )
             else:
+                where = "Nothing else about this program looks unusual. "
                 findings.append(
                     Finding(
                         title=f"Steady connection: {hit.get('process')} to {hit.get('dest')}",
                         description=(
-                            f"Process {hit.get('process')} (pid {hit.get('pid')}) kept a "
-                            f"connection to {hit.get('dest')} open between two checks "
+                            f"Process {hit.get('process')} (pid {', '.join(str(p) for p in hit.get('pids') or [hit.get('pid')])}) kept "
+                            f"connection(s) to {hit.get('dest')} open between two checks "
                             f"~{hit.get('interval_seconds')}s apart. Developer tools, "
-                            f"AI coding assistants and many apps do this routinely, and "
-                            f"nothing else about this program looks unusual."
+                            f"AI coding assistants and many apps do this routinely. "
+                            f"{where}"
+                            "If you don't recognize the program, look up its name before "
+                            "doing anything else."
                         ),
                         severity=Severity.INFO,
                         category=self.category,
@@ -196,6 +245,8 @@ class Module(ModuleBase):
                             "pid": hit.get("pid"),
                             "process": hit.get("process"),
                             "dest": hit.get("dest"),
+                            "dests": hit.get("dests", []),
+                            "pids": hit.get("pids", []),
                             "binary": hit.get("binary"),
                             "interval_seconds": hit.get("interval_seconds"),
                         },
@@ -248,6 +299,49 @@ class Module(ModuleBase):
                         "process": hit.get("process"),
                         "command": hit.get("command"),
                     },
+                )
+            )
+
+        if unreadable:
+            names = sorted({f"{h.get('process')} (to {h.get('dest')})" for h in unreadable})
+            findings.append(
+                Finding(
+                    title="Couldn't look up where some connected programs are stored",
+                    description=(
+                        "These programs kept a connection open, but this check couldn't "
+                        "find where each one is stored on disk, so it couldn't judge them: "
+                        + ", ".join(names)
+                        + ". That is not the same as them being fine. If you don't "
+                        "recognise a name, look it up before doing anything else."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.ai_worm_network.couldnt_check",
+                    data={
+                        "check": "couldnt_check",
+                        "not_read": ["program location"],
+                        "processes": sorted({str(h.get("process")) for h in unreadable}),
+                    },
+                )
+            )
+
+        if self._not_read:
+            parts = []
+            if "connections" in self._not_read:
+                parts.append("the list of programs connected to the internet")
+            if "processes" in self._not_read:
+                parts.append("the list of running programs")
+            findings.append(
+                Finding(
+                    title="Couldn't check part of your computer's network activity",
+                    description=(
+                        "This check couldn't read " + " or ".join(parts) + ", so it "
+                        "hasn't checked that part. That is not the same as a clean result."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.ai_worm_network.couldnt_check",
+                    data={"check": "couldnt_check", "not_read": sorted(self._not_read)},
                 )
             )
 
@@ -364,8 +458,11 @@ class Module(ModuleBase):
             cmd = ["lsof", "-i", "-n", "-P"]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
+            )
         except (subprocess.TimeoutExpired, OSError):
+            self.__dict__.setdefault("_not_read", set()).add("connections")
             return records
 
         output = result.stdout or ""
@@ -506,6 +603,31 @@ class Module(ModuleBase):
         "/node_modules/.bin/",
     )
 
+    @staticmethod
+    def _merge_by_program(hits: list[dict]) -> list[dict]:
+        """One entry per program: connections of the same program (same name and
+        location state) are merged, keeping every destination and pid."""
+        merged: dict[tuple, dict] = {}
+        for h in hits:
+            if h.get("familiar"):
+                key = ("familiar", h.get("process"), h.get("pid"), h.get("dest"))
+            else:
+                key = (
+                    h.get("process"), h.get("binary"), h.get("odd_location"),
+                    h.get("location_unknown"), h.get("program_deleted"),
+                )
+            if key not in merged:
+                merged[key] = {**h, "dests": [], "pids": []}
+            m = merged[key]
+            if h.get("dest") and h["dest"] not in m["dests"]:
+                m["dests"].append(h["dest"])
+            if h.get("pid") is not None and h["pid"] not in m["pids"]:
+                m["pids"].append(h["pid"])
+        for m in merged.values():
+            if m["dests"]:
+                m["dest"] = ", ".join(m["dests"])
+        return list(merged.values())
+
     def _resolve_binary_path(self, pid: int) -> str | None:
         """Executable path as reported by the kernel, with symlinks resolved.
 
@@ -515,6 +637,9 @@ class Module(ModuleBase):
         try:
             exe = f"/proc/{int(pid)}/exe"
             if os.path.islink(exe):
+                target = os.readlink(exe)
+                if target.endswith(" (deleted)"):
+                    return None  # the file is gone; _missing_binary_state says "deleted"
                 return os.path.realpath(exe)
         except (OSError, ValueError):
             pass
@@ -530,15 +655,43 @@ class Module(ModuleBase):
             pass
         return None
 
+    def _missing_binary_state(self, pid: int) -> str:
+        """Why no program path was found: 'deleted' if the process is still running but
+        its program file is gone (an app updated itself while open, or malware removed
+        itself), otherwise 'unreadable' (the lookup failed, so nothing is known)."""
+        try:
+            os.kill(int(pid), 0)
+        except PermissionError:
+            pass  # exists, owned by someone else
+        except (OSError, ValueError):
+            return "unreadable"
+        try:
+            target = os.readlink(f"/proc/{int(pid)}/exe")
+            if target.endswith(" (deleted)"):
+                return "deleted"
+        except (OSError, ValueError):
+            pass
+        try:
+            lib = ctypes.CDLL(
+                ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib", use_errno=True
+            )
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(int(pid), buf, ctypes.c_uint32(len(buf)))
+            if n <= 0 and ctypes.get_errno() == 2:  # ENOENT for a live pid: file is gone
+                return "deleted"
+        except Exception:
+            pass
+        return "unreadable"
+
     _ODD_LOCATION_MARKERS = (
         "/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/",
         "/var/folders/", "/Downloads/", "/dev/shm/",
     )
 
     def _is_odd_location(self, binary: str | None) -> bool:
-        """True when the program is in a temp/download folder, or its location is unknown."""
+        """True when the program is in a temp/download folder (unknown location: False)."""
         if not binary:
-            return True
+            return False
         return any(m in binary for m in self._ODD_LOCATION_MARKERS)
 
     def _is_allowlisted_beacon(self, process_name: str, pid: int, binary: str | None = None) -> bool:
@@ -575,10 +728,13 @@ class Module(ModuleBase):
                     continue  # talking to itself, not the network
                 binary = self._resolve_binary_path(r["pid"])
                 odd = self._is_odd_location(binary)
+                missing = self._missing_binary_state(r["pid"]) if binary is None else None
+                location_unknown = missing == "unreadable"
+                program_deleted = missing == "deleted"
                 # A familiar name or install folder is chosen by the program, so
                 # it can lower the concern (info) but never hides the connection,
                 # and never overrides a temp/download location.
-                familiar = (not odd) and self._is_allowlisted_beacon(
+                familiar = (not odd) and (binary is not None) and self._is_allowlisted_beacon(
                     r["process"], r["pid"], binary
                 )
                 hits.append(
@@ -588,6 +744,8 @@ class Module(ModuleBase):
                         "dest": r["dest"],
                         "binary": binary,
                         "odd_location": odd,
+                        "location_unknown": location_unknown,
+                        "program_deleted": program_deleted,
                         "familiar": familiar,
                         "interval_seconds": _BEACON_GAP_SECONDS,
                     }
@@ -604,6 +762,7 @@ class Module(ModuleBase):
                 ["ps", "aux"], capture_output=True, text=True, timeout=10
             )
         except (subprocess.TimeoutExpired, OSError):
+            self.__dict__.setdefault("_not_read", set()).add("processes")
             return hits
 
         output = result.stdout or ""

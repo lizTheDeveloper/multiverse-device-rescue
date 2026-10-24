@@ -39,6 +39,14 @@ class Module(ModuleBase):
 
         # Get Ethernet interfaces
         interfaces = self._get_ethernet_interfaces()
+        if interfaces is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "macOS didn't give a list of network ports, so Ethernet wasn't checked."
+                ),
+            )
         if not interfaces:
             findings.append(
                 Finding(
@@ -84,7 +92,7 @@ class Module(ModuleBase):
                     "5. Reset DHCP: System Settings > Network > Ethernet > Advanced > TCP/IP > Renew DHCP Lease\n"
                     "6. If problem persists, the adapter may be faulty - try a different adapter\n"
                     "\n"
-                    "This is a CRITICAL issue - your Ethernet has no network connectivity."
+                    "Your Ethernet port has no network connectivity until this is resolved."
                 )
 
             elif check_type == "link_speed_mismatch":
@@ -172,37 +180,78 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_ethernet_interfaces(self) -> list[str]:
-        """Get list of Ethernet interfaces from networksetup."""
+    def _get_ethernet_interfaces(self) -> Optional[list[str]]:
+        """Ethernet-type ports: [] if there are none, None if the list couldn't be read.
+
+        Real `networksetup -listallhardwareports` layout:
+            Hardware Port: AX88179B
+            Device: en14
+            Ethernet Address: aa:bb:...
+        A USB adapter is named after its chip, not "Ethernet", so devices that
+        system_profiler lists under SPEthernetDataType (BSD Device Name) count too.
+        """
         try:
             result = subprocess.run(
                 ["networksetup", "-listallhardwareports"],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
 
-            if result.returncode != 0:
-                return []
+        profiler_devices = self._profiler_ethernet_devices()
+        interfaces: list[str] = []
+        port = None
+        device = None
 
-            interfaces = []
-            lines = result.stdout.split("\n")
-            i = 0
-            while i < len(lines):
-                line = lines[i].strip()
-                # Look for Ethernet entries
-                if "Ethernet" in line:
-                    # Next line should be "Device: ..."
-                    if i + 1 < len(lines):
-                        device_line = lines[i + 1].strip()
-                        if device_line.startswith("Device:"):
-                            device = device_line.split(":", 1)[1].strip()
-                            interfaces.append(device)
-                i += 1
+        def consider(mac: str | None):
+            if device is None or port is None:
+                return
+            looks_ethernet = bool(re.search(r"ethernet|\blan\b", port, re.IGNORECASE))
+            listed = device in profiler_devices
+            # A locally administered MAC (second-lowest bit of the first byte set) with
+            # no system_profiler entry is a virtual interface: nothing to plug into.
+            virtual = False
+            if mac and not listed:
+                try:
+                    virtual = bool(int(mac.split(":")[0], 16) & 0x02)
+                except ValueError:
+                    virtual = False
+            if (looks_ethernet or listed) and not virtual and device not in interfaces:
+                interfaces.append(device)
 
-            return interfaces
-        except (subprocess.SubprocessError, Exception):
-            return []
+        for raw in result.stdout.split("\n"):
+            line = raw.strip()
+            if line.startswith("Hardware Port:"):
+                consider(None)  # previous port had no MAC line
+                port = line.split(":", 1)[1].strip()
+                device = None
+            elif line.startswith("Device:") and port is not None:
+                device = line.split(":", 1)[1].strip()
+            elif line.startswith("Ethernet Address:") and device is not None:
+                consider(line.split(":", 1)[1].strip())
+                port = device = None
+        consider(None)
+        return interfaces
+
+    def _profiler_ethernet_devices(self) -> set[str]:
+        try:
+            result = subprocess.run(
+                ["system_profiler", "SPEthernetDataType"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return set()
+        if result.returncode != 0:
+            return set()
+        return set(re.findall(r"BSD Device Name:\s*(\S+)", result.stdout))
 
     def _check_interface(self, interface: str) -> list[Finding]:
         """Check a single Ethernet interface for issues."""
@@ -214,7 +263,9 @@ class Module(ModuleBase):
             return findings
 
         # Check link status
-        is_active = iface_info.get("is_active", False)
+        is_active = iface_info.get("is_active")
+        if is_active is None:
+            return findings  # the port reported no link status; nothing to say
         if not is_active:
             findings.append(
                 Finding(
@@ -228,7 +279,7 @@ class Module(ModuleBase):
                         "is plugged in, try unplugging and replugging it, or try a different "
                         "cable."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="network.ethernet_diagnostics.interface_inactive",
                     data={
@@ -257,7 +308,7 @@ class Module(ModuleBase):
                         "if your connection returns. If it does not, try unplugging and "
                         "replugging the Ethernet cable."
                     ),
-                    severity=Severity.CRITICAL,
+                    severity=Severity.WARNING,
                     category=self.category,
                     code="network.ethernet_diagnostics.self_assigned_ip",
                     data={
@@ -270,10 +321,9 @@ class Module(ModuleBase):
             )
 
         # Get link speed
-        speed_info = self._get_link_speed(interface)
-        if speed_info:
-            speed = speed_info.get("speed", "")
-            findings.extend(self._check_link_speed(interface, speed))
+        speed_mbps = iface_info.get("speed_mbps")
+        if speed_mbps:
+            findings.extend(self._check_link_speed(interface, f"{speed_mbps} Mbps"))
 
         # Check MTU
         mtu = iface_info.get("mtu", 0)
@@ -290,7 +340,7 @@ class Module(ModuleBase):
                         "What to do: Nothing right now. If you notice slow internet speeds, "
                         "try restarting your router."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="network.ethernet_diagnostics.non_standard_mtu",
                     data={
@@ -310,72 +360,48 @@ class Module(ModuleBase):
         return findings
 
     def _get_interface_info(self, interface: str) -> dict:
-        """Get interface information via ifconfig."""
+        """Get interface information via ifconfig.
+
+        Real output of an unplugged port:
+            en14: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+                media: autoselect (none)
+                status: inactive
+        "UP" in the flags only means the port is switched on, not that a cable is in;
+        the "status:" line is the link state. is_active is None when it is absent.
+        """
         try:
             result = subprocess.run(
                 ["ifconfig", interface],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
 
             if result.returncode != 0:
                 return {}
 
-            info = {"is_active": False, "ip_address": "", "mtu": 0}
+            info = {"is_active": None, "ip_address": "", "mtu": 0, "speed_mbps": None}
             output = result.stdout
 
-            # Check if interface is up
-            if "status: active" in output.lower():
-                info["is_active"] = True
-            elif "UP," in output or "UP\n" in output:
-                info["is_active"] = True
-
-            # Extract IP address
             for line in output.split("\n"):
-                if "inet " in line:
-                    parts = line.strip().split()
+                stripped = line.strip()
+                status = re.match(r"status:\s*(\w+)", stripped)
+                if status:
+                    info["is_active"] = status.group(1).lower() == "active"
+                if stripped.startswith("inet "):
+                    parts = stripped.split()
                     if len(parts) > 1:
                         info["ip_address"] = parts[1]
-
-                # Extract MTU
-                if "mtu " in line.lower():
-                    match = re.search(r"mtu (\d+)", line, re.IGNORECASE)
-                    if match:
-                        info["mtu"] = int(match.group(1))
+                m = re.search(r"\bmtu (\d+)", stripped, re.IGNORECASE)
+                if m:
+                    info["mtu"] = int(m.group(1))
+                # media: autoselect (1000baseT <full-duplex>)
+                speed = re.match(r"media:.*\((\d+)base", stripped)
+                if speed:
+                    info["speed_mbps"] = int(speed.group(1))
 
             return info
-        except (subprocess.SubprocessError, Exception):
-            return {}
-
-    def _get_link_speed(self, interface: str) -> dict:
-        """Get link speed via system_profiler."""
-        try:
-            result = subprocess.run(
-                ["system_profiler", "SPEthernetDataType"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-            if result.returncode != 0:
-                return {}
-
-            output = result.stdout
-            speed_info = {}
-
-            # Parse output for link speed
-            lines = output.split("\n")
-            for i, line in enumerate(lines):
-                if interface in line or "Ethernet" in line:
-                    # Look for speed info nearby
-                    for j in range(max(0, i - 5), min(len(lines), i + 20)):
-                        if "Link Speed:" in lines[j]:
-                            speed = lines[j].split(":", 1)[1].strip()
-                            speed_info["speed"] = speed
-                            return speed_info
-
-            return speed_info
         except (subprocess.SubprocessError, Exception):
             return {}
 
@@ -384,20 +410,21 @@ class Module(ModuleBase):
         findings = []
 
         # Check for 100 Mbps on gigabit adapter
-        if "100" in speed and "Mbps" in speed:
+        if speed.strip() == "100 Mbps":
             # This might be a speed mismatch (gigabit adapter running at 100)
             findings.append(
                 Finding(
-                    title=f"Ethernet {interface} is running slower than it should",
+                    title=f"Ethernet {interface} is connected at 100 Mbps",
                     description=(
                         f"Your Ethernet port {interface} is connected at {speed}. If your "
-                        "computer and router support faster speeds (like 1000 Mbps), "
-                        "this suggests a physical issue. Common causes include a damaged "
-                        "cable, a loose connection, or a faulty port.\n\n"
+                        "adapter and router both support faster speeds (like 1000 Mbps), "
+                        "this can point to a physical issue. Common causes include a damaged "
+                        "cable, a loose connection, or a faulty port. Older routers and "
+                        "some adapters only do 100 Mbps, in which case this is normal.\n\n"
                         "What to do: Try a different Ethernet cable. If that does not "
                         "help, try plugging into a different port on your router."
                     ),
-                    severity=Severity.WARNING,
+                    severity=Severity.INFO,
                     category=self.category,
                     code="network.ethernet_diagnostics.link_speed_mismatch",
                     data={
@@ -412,47 +439,51 @@ class Module(ModuleBase):
         return findings
 
     def _get_packet_errors(self, interface: str) -> Optional[dict]:
-        """Get packet error stats via netstat."""
+        """Packet counters for one port from `netstat -I <port>`.
+
+        Real output (columns vary, so read the header):
+            Name  Mtu   Network     Address            Ipkts Ierrs    Opkts Oerrs  Coll
+            en14  1500  <Link#16>   9c:69:d3:b4:cb:c3      0     0        0     0     0
+        """
         try:
             result = subprocess.run(
-                ["netstat", "-i"],
+                ["netstat", "-I", interface],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        if result.returncode != 0:
+            return None
 
-            if result.returncode != 0:
+        lines = [l for l in result.stdout.split("\n") if l.strip()]
+        if not lines:
+            return None
+        header = lines[0].split()
+        try:
+            idx = {name: header.index(name) for name in ("Ipkts", "Ierrs", "Opkts", "Oerrs")}
+        except ValueError:
+            return None
+        for line in lines[1:]:
+            parts = line.split()
+            if not parts or parts[0] != interface or "<Link" not in line:
+                continue
+            # The Address column holds a MAC (no spaces), so counting from the right
+            # of the header is safe: take columns relative to the end.
+            offset = len(parts) - len(header)
+            try:
+                vals = {k: int(parts[i + offset]) for k, i in idx.items()}
+            except (ValueError, IndexError):
                 return None
-
-            output = result.stdout
-            lines = output.split("\n")
-
-            for line in lines:
-                if interface in line:
-                    # Parse netstat output
-                    parts = line.split()
-                    # netstat -i format: Name Mtu Network Address Ipkts Ierrs Idrop Opkts Oerrs Coll
-                    if len(parts) >= 10:
-                        try:
-                            # Typically column indices vary, but look for errors
-                            # Standard: Name Mtu Network Address Ipkts Ierrs Idrop Opkts Oerrs Coll
-                            ierrs = int(parts[5]) if parts[5] != "-" else 0
-                            oerrs = int(parts[8]) if parts[8] != "-" else 0
-                            ipkts = int(parts[4]) if parts[4] != "-" else 1  # Avoid division by zero
-                            opkts = int(parts[7]) if parts[7] != "-" else 1
-
-                            return {
-                                "input_errors": ierrs,
-                                "output_errors": oerrs,
-                                "input_packets": ipkts,
-                                "output_packets": opkts,
-                            }
-                        except (ValueError, IndexError):
-                            pass
-
-            return None
-        except (subprocess.SubprocessError, Exception):
-            return None
+            return {
+                "input_errors": vals["Ierrs"],
+                "output_errors": vals["Oerrs"],
+                "input_packets": vals["Ipkts"],
+                "output_packets": vals["Opkts"],
+            }
+        return None
 
     def _check_packet_errors(self, interface: str, errors: dict) -> list[Finding]:
         """Check if packet error rate is acceptable."""
@@ -463,9 +494,9 @@ class Module(ModuleBase):
         ipkts = errors.get("input_packets", 1)
         opkts = errors.get("output_packets", 1)
 
-        # Calculate error rates
-        ierr_rate = (ierrs / ipkts * 100) if ipkts > 0 else 0
-        oerr_rate = (oerrs / opkts * 100) if opkts > 0 else 0
+        # Calculate error rates; a handful of packets is too small a sample to judge.
+        ierr_rate = (ierrs / ipkts * 100) if ipkts >= 100 else 0
+        oerr_rate = (oerrs / opkts * 100) if opkts >= 100 else 0
 
         # Flag if error rate > 1%
         if ierr_rate > 1.0 or oerr_rate > 1.0:
@@ -504,9 +535,13 @@ class Module(ModuleBase):
 
         for iface in interfaces:
             info = self._get_interface_info(iface)
-            status = "active" if info.get("is_active") else "inactive"
-            ip = info.get("ip_address", "no IP")
-            mtu = info.get("mtu", 0)
+            active = info.get("is_active")
+            status = (
+                "active" if active else "not connected" if active is False
+                else "link status not shown"
+            )
+            ip = info.get("ip_address") or "no IP"
+            mtu = info.get("mtu") or "not shown"
 
             summary_parts.append(
                 f"{iface}: {status} (IP: {ip}, MTU: {mtu})"

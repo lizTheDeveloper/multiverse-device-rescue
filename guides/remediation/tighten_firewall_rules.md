@@ -8,7 +8,6 @@ remediates:
   - security.firewall_rules_audit.stealth_disabled
   - security.firewall_rules_audit.stealth_unknown
   - security.firewall_rules_audit.too_many_apps
-  - security.firewall_rules_audit.allow_signed_enabled
   - security.firewall_rules_audit.firewall_summary
 steps_for:
   security.firewall_rules_audit.alf_disabled: [1, 5]
@@ -16,7 +15,6 @@ steps_for:
   security.firewall_rules_audit.stealth_disabled: [2, 5]
   security.firewall_rules_audit.stealth_unknown: [2, 5]
   security.firewall_rules_audit.too_many_apps: [3, 5]
-  security.firewall_rules_audit.allow_signed_enabled: [4, 5]
   security.firewall_rules_audit.firewall_summary: [5]
 automatable_steps: []
 human_only_steps: [1, 2, 3, 4, 5]

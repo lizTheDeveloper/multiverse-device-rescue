@@ -86,12 +86,12 @@ DNS configuration:
 
 resolver #0
   search domain[0] : local
-  nameserver[0] : 192.168.1.100
-  nameserver[1] : 10.0.0.1
+  nameserver[0] : 75.75.75.75
+  nameserver[1] : 75.75.76.76
 """
         elif "networksetup" in cmd or (isinstance(cmd, list) and "networksetup" in cmd[0]):
             if "Wi-Fi" in cmd or (isinstance(cmd, list) and "Wi-Fi" in str(cmd)):
-                result.stdout = "192.168.1.100\n10.0.0.1\n"
+                result.stdout = "75.75.75.75\n75.75.76.76\n"
             else:
                 result.stdout = ""
         return result
@@ -240,3 +240,152 @@ def test_dns_config_fix_unreachable():
     assert fix.all_succeeded
     assert any("unreachable" in a.title.lower() for a in fix.actions)
     assert all(a.success for a in fix.actions)
+
+
+# Real `scutil --dns` and `networksetup -getdnsservers` output (macOS 26, redacted).
+_REAL_SCUTIL = """DNS configuration
+
+resolver #1
+  nameserver[0] : 10.202.0.1
+  if_index : 28 (utun8)
+  flags    : Request A records
+  reach    : 0x00000003 (Reachable,Transient Connection)
+
+resolver #2
+  domain   : local
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  reach    : 0x00000000 (Not Reachable)
+  order    : 300000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 9.9.9.9
+  nameserver[1] : 45.90.28.163
+  nameserver[2] : 45.90.30.163
+  if_index : 14 (en0)
+  flags    : Scoped, Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+"""
+
+
+def _fake_real_run(wifi_dns="9.9.9.9\n45.90.28.163\n45.90.30.163\n"):
+    def fake_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 0
+        result.stderr = ""
+        result.stdout = ""
+        if cmd[0] == "scutil":
+            result.stdout = _REAL_SCUTIL
+        elif cmd[0] == "networksetup":
+            if cmd[-1] == "Wi-Fi":
+                result.stdout = wifi_dns
+            else:
+                result.stdout = "There aren't any DNS Servers set on Ethernet.\n"
+        return result
+    return fake_run
+
+
+def test_real_output_vpn_tunnel_and_user_chosen_resolvers_are_not_warnings():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_real_run()):
+        with patch("socket.getaddrinfo"):
+            result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    info = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+    assert "NextDNS" in info.description and "Quad9" in info.description
+    assert "10.202.0.1" in info.description  # listed as local, not hidden
+
+
+def test_none_set_sentence_is_not_a_dns_server():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_real_run()):
+        with patch("socket.getaddrinfo"):
+            result = mod.check(_make_profile())
+    info = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+    assert "There aren't" not in info.description
+    assert "Ethernet" not in info.data["interface_dns"]
+
+
+def test_scutil_failure_is_unsupported_not_clean():
+    mod = _get_module()
+    def fail(cmd, **kw):
+        r = MagicMock(); r.returncode = 1; r.stdout = ""; return r
+    with patch("subprocess.run", side_effect=fail):
+        result = mod.check(_make_profile())
+    assert result.supported is False and result.unsupported_reason
+
+
+_SCUTIL_ROGUE = """DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.0.77
+  if_index : 14 (en0)
+  flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+"""
+
+# Real `netstat -rn` default rows: the VPN's tunnel default plus the Wi-Fi router.
+_ROUTE_DEFAULT = """Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#28            UCSg                utun8
+default            192.168.0.1        UGScIg                en0
+127                127.0.0.1          UCS                   lo0
+"""
+
+
+def _run_with(scutil, route=_ROUTE_DEFAULT, route_rc=0):
+    def fake_run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = ""
+        if cmd[0] == "scutil":
+            r.stdout = scutil
+        elif cmd[0] == "netstat":
+            r.stdout = route
+            r.returncode = route_rc
+        elif cmd[0] == "networksetup":
+            r.stdout = "There aren't any DNS Servers set on Wi-Fi.\n"
+        return r
+    return fake_run
+
+
+def _check(scutil, **kw):
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_run_with(scutil, **kw)), patch("socket.getaddrinfo"):
+        return mod.check(_make_profile())
+
+
+def test_private_resolver_that_is_not_the_gateway_or_a_tunnel_is_a_warning():
+    result = _check(_SCUTIL_ROGUE)
+    f = next(f for f in result.findings if f.data.get("check_type") == "unexpected_private_dns")
+    assert f.severity == Severity.WARNING
+    assert "unexpected device on your network" in f.description
+    assert "192.168.0.77" in f.description
+
+
+def test_private_resolver_equal_to_the_gateway_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("192.168.0.77", "192.168.0.1"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_private_resolver_on_a_tunnel_interface_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("(en0)", "(utun8)").replace("14", "28"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_loopback_resolver_is_fine():
+    result = _check(_SCUTIL_ROGUE.replace("192.168.0.77", "127.0.0.1"))
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_gateway_unknown_does_not_raise_a_warning():
+    result = _check(_SCUTIL_ROGUE, route="", route_rc=1)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    info = next(f for f in result.findings if f.data.get("check_type") == "dns_info")
+    assert "couldn't confirm" in info.description

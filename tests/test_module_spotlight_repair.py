@@ -198,7 +198,8 @@ def test_large_index_size():
                 ]
                 with patch.object(Path, "home", return_value=Path("/Users/test")):
                     with patch.object(Path, "exists", return_value=True):
-                        result = module.check(profile)
+                        with patch("os.listdir", return_value=["dir1"]):
+                            result = module.check(profile)
 
     assert len(result.findings) == 1
     finding = result.findings[0]
@@ -384,3 +385,25 @@ def test_indexing_disabled_still_warns():
             result = module.check(_make_profile())
     assert any(f.data.get("issue_type") == "disabled_indexing" and f.severity == Severity.WARNING
                for f in result.findings)
+
+
+def test_private_index_folder_is_reported_as_unreadable_not_zero():
+    # Real macOS 26: /System/Volumes/Data/.Spotlight-V100 is drwx--x--- root:_mds_stores
+    # ("Permission denied"), and `defaults read com.apple.Spotlight orderedItems` fails.
+    module = _get_module()
+    def fake_run(cmd, **kwargs):
+        cmd_str = " ".join(cmd)
+        if "mdutil -s" in cmd_str:
+            return _make_subprocess_result(stdout="/:\n\tIndexing enabled. \n")
+        if "ps -eo" in cmd_str:
+            return _make_subprocess_result(stdout="PID PCPU COMM\n100 0.3 mds\n")
+        return _make_subprocess_result(returncode=1)
+    with patch("subprocess.run", side_effect=fake_run), \
+         patch.object(Path, "exists", return_value=True), \
+         patch("os.listdir", side_effect=PermissionError("denied")):
+        result = module.check(_make_profile())
+    assert len(result.findings) == 1
+    desc = result.findings[0].description
+    assert "Excluded volumes: couldn't be read" in desc
+    assert "Index size: couldn't be read" in desc
+    assert "unknown" not in desc and "Excluded volumes: 0" not in desc
