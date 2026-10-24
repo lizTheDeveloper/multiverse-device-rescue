@@ -30,6 +30,15 @@ class Module(ModuleBase):
 
     def check(self, profile: SystemProfile) -> CheckResult:
         installed_apps = self._get_installed_apps()
+        if installed_apps is None:
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "Windows would not list the installed Store apps, so they were not "
+                    "checked. That is not the same as having no extra apps."
+                ),
+            )
         known_bloatware = _load_known_bloatware()
 
         findings = []
@@ -46,12 +55,12 @@ class Module(ModuleBase):
                         description=(
                             f"Your computer comes with {entry['name']} installed. {entry['description']} "
                             f"Removing it could free up {entry['estimated_resource_savings']}.\n\n"
-                            "It is just extra software that may slow your device down.\n\n"
+                            "It is optional software, not a problem on its own.\n\n"
                             "What to do: If you do not use this app, you can uninstall "
                             "it to improve performance. Go to Settings > Apps > Installed "
                             f"apps, find {entry['name']}, and select Uninstall."
                         ),
-                        severity=Severity.WARNING,
+                        severity=Severity.INFO,
                         category=self.category,
                         data={
                             "app_name": app_name,
@@ -69,9 +78,9 @@ class Module(ModuleBase):
             Finding(
                 title=f"Your apps: {total_count} installed, {bloatware_count} known extra software",
                 description=(
-                    f"Your system has {total_count} installed UWP/Store apps. "
-                    f"Found {bloatware_count} bloatware apps. "
-                    f"Removing bloatware can free up disk space and improve system responsiveness."
+                    f"Your system has {total_count} installed Store apps. "
+                    f"{bloatware_count} of them are on the list of optional pre-installed apps. "
+                    f"Removing apps you don't use frees some disk space."
                 ),
                 severity=Severity.INFO,
                 category=self.category,
@@ -97,12 +106,10 @@ class Module(ModuleBase):
                         description=(
                             f"To remove '{app_name}' from your system:\n"
                             f"1. Open Settings (Win + I)\n"
-                            f"2. Go to Apps > Apps & features\n"
+                            f"2. Go to Apps > Installed apps\n"
                             f"3. Search for '{app_name}' in the list\n"
                             f"4. Click on it and select 'Uninstall'\n"
-                            f"5. Follow the prompts to complete removal\n\n"
-                            f"Alternatively, use PowerShell (as Administrator):\n"
-                            f"Remove-AppxPackage -Package '{app_name}' -User $env:USERNAME"
+                            f"5. Follow the prompts to complete removal"
                         ),
                         risk_level=RiskLevel.SAFE,
                         success=True,
@@ -116,7 +123,7 @@ class Module(ModuleBase):
                     Action(
                         title=f"Review and remove bloatware ({bloatware} found)",
                         description=(
-                            f"Your system has {total} installed Store apps, with {bloatware} identified as bloatware. "
+                            f"Your system has {total} installed Store apps, with {bloatware} on the optional pre-installed list. "
                             f"Review the apps above and use the removal instructions to uninstall the ones you don't need. "
                             f"Removing bloatware can free up disk space and improve system performance, especially on older machines."
                         ),
@@ -127,39 +134,38 @@ class Module(ModuleBase):
 
         return FixResult(module_name=self.name, actions=actions)
 
-    def _get_installed_apps(self) -> list[tuple[str, str]]:
+    def _get_installed_apps(self) -> list[tuple[str, str]] | None:
         """
         Get installed UWP/Store apps using PowerShell Get-AppxPackage.
-        Returns list of (Name, Publisher) tuples.
+        Returns list of (Name, Publisher) tuples, or None if they could not be listed
+        (the CSV always has a header row, so empty output is a failure).
         """
-        apps = []
-
         try:
             result = subprocess.run(
                 [
                     "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
                     "-Command",
                     "Get-AppxPackage | Select-Object Name, Publisher | ConvertTo-Csv -NoTypeInformation",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
             )
-
-            if result.returncode == 0 and result.stdout.strip():
-                lines = result.stdout.strip().split("\n")
-                # Skip header line
-                for line in lines[1:]:
-                    if line.strip():
-                        # Parse CSV line: "Name","Publisher"
-                        parts = _parse_csv_line(line)
-                        if len(parts) >= 2:
-                            name = parts[0].strip('"')
-                            publisher = parts[1].strip('"')
-                            apps.append((name, publisher))
-        except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
+        except (OSError, FileNotFoundError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        apps = []
+        lines = result.stdout.strip().split("\n")
+        # Skip header line
+        for line in lines[1:]:
+            if line.strip():
+                parts = _parse_csv_line(line)
+                if len(parts) >= 2:
+                    apps.append((parts[0].strip('"'), parts[1].strip('"')))
         return apps
 
 

@@ -55,7 +55,7 @@ POWERSHELL_WITH_BLOATWARE = (
     '"Microsoft.Windows.ShellExperienceHost","Microsoft Corporation"\n'
     '"Microsoft.VCLibs.140.00","Microsoft Corporation"\n'
     '"king.com.CandyCrushSodaSaga","king.com"\n'
-    '"Microsoft.Xbox.TCUI","Microsoft Corporation"\n'
+    '"Microsoft.XboxApp","Microsoft Corporation"\n'
     '"Microsoft.MixedRealityPortal","Microsoft Corporation"\n'
     '"Microsoft.SkypeApp","Microsoft Corporation"\n'
 )
@@ -147,7 +147,7 @@ def test_win_bloatware_detects_candy_crush():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
     assert len(warnings) > 0
 
     # Should find at least Candy Crush
@@ -161,7 +161,7 @@ def test_win_bloatware_detects_xbox():
     with patch("subprocess.run", side_effect=_fake_powershell_run(POWERSHELL_WITH_BLOATWARE)):
         result = mod.check(_make_profile())
 
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
     bloatware_names = [f.data.get("bloatware_name", "") for f in warnings]
     assert any("Xbox" in name for name in bloatware_names)
 
@@ -172,7 +172,7 @@ def test_win_bloatware_detects_mixed_reality():
     with patch("subprocess.run", side_effect=_fake_powershell_run(POWERSHELL_WITH_BLOATWARE)):
         result = mod.check(_make_profile())
 
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
     bloatware_names = [f.data.get("bloatware_name", "") for f in warnings]
     assert any("Reality" in name or "VR" in name for name in bloatware_names)
 
@@ -183,7 +183,7 @@ def test_win_bloatware_detects_skype():
     with patch("subprocess.run", side_effect=_fake_powershell_run(POWERSHELL_WITH_BLOATWARE)):
         result = mod.check(_make_profile())
 
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
     bloatware_names = [f.data.get("bloatware_name", "") for f in warnings]
     assert any("Skype" in name for name in bloatware_names)
 
@@ -195,12 +195,12 @@ def test_win_bloatware_multiple_bloatware():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
     # Should detect multiple bloatware apps
     assert len(warnings) >= 3
 
     # Should have summary
-    summary = [f for f in result.findings if f.severity == Severity.INFO]
+    summary = [f for f in result.findings if "total_apps" in f.data]
     assert len(summary) >= 1
     assert summary[0].data["bloatware_count"] >= 3
 
@@ -212,8 +212,8 @@ def test_win_bloatware_mixed_apps():
         result = mod.check(_make_profile())
 
     assert result.has_issues
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
-    infos = [f for f in result.findings if f.severity == Severity.INFO]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
+    infos = [f for f in result.findings if "total_apps" in f.data]
 
     # Should find at least some bloatware (Candy Crush, Xbox)
     assert len(warnings) >= 2
@@ -234,11 +234,9 @@ def test_win_bloatware_powershell_failure():
     with patch("subprocess.run", side_effect=fake_run_failure):
         result = mod.check(_make_profile())
 
-    # Should not crash, should return findings with empty app list
-    assert result.has_issues
-    summary = [f for f in result.findings if "your apps:" in f.title.lower()]
-    assert len(summary) >= 1
-    assert summary[0].data["total_apps"] == 0
+    # Regression: a failed listing used to read "0 installed, 0 found"
+    assert result.supported is False
+    assert not result.findings
 
 
 def test_win_bloatware_powershell_timeout():
@@ -253,8 +251,7 @@ def test_win_bloatware_powershell_timeout():
     with patch("subprocess.run", side_effect=fake_run_timeout):
         result = mod.check(_make_profile())
 
-    # Should not crash
-    assert result.has_issues
+    assert result.supported is False
 
 
 def test_win_bloatware_fix_is_informational():
@@ -292,8 +289,8 @@ def test_win_bloatware_fix_provides_removal_instructions():
 
     # Each should contain both GUI and PowerShell removal methods
     for action in bloatware_actions:
-        assert "Settings" in action.description or "Apps & features" in action.description
-        assert "PowerShell" in action.description or "Remove-AppxPackage" in action.description
+        assert "Settings" in action.description or "Installed apps" in action.description
+        assert "Uninstall" in action.description
 
 
 def test_win_bloatware_summary_action():
@@ -337,7 +334,7 @@ def test_win_bloatware_resource_savings_in_findings():
     with patch("subprocess.run", side_effect=_fake_powershell_run(POWERSHELL_WITH_BLOATWARE)):
         result = mod.check(_make_profile())
 
-    warnings = [f for f in result.findings if f.severity == Severity.WARNING]
+    warnings = [f for f in result.findings if "bloatware_name" in f.data]
 
     # Each bloatware finding should have resource savings data
     for finding in warnings:
@@ -352,5 +349,27 @@ def test_win_bloatware_empty_output():
     with patch("subprocess.run", side_effect=_fake_powershell_run("")):
         result = mod.check(_make_profile())
 
-    # Should not crash
-    assert result.has_issues
+    assert result.supported is False
+
+
+def test_xbox_identity_pieces_and_disney_plus_are_not_matched():
+    """Regression: 'xbox' and 'disney' substrings matched Windows' sign-in plumbing and Disney+."""
+    from modules.bloatware.win_bloatware import _load_known_bloatware, _match_bloatware
+    known = _load_known_bloatware()
+    for name, pub in (
+        ("Microsoft.XboxIdentityProvider", "CN=Microsoft Corporation"),
+        ("Microsoft.XboxGameCallableUI", "CN=Microsoft Corporation"),
+        ("Microsoft.Xbox.TCUI", "CN=Microsoft Corporation"),
+        ("Disney.37853FC22B2CE", "CN=Disney"),
+        ("Microsoft.Windows.PeopleExperienceHost", "CN=Microsoft Corporation"),
+    ):
+        assert _match_bloatware(name, pub, known) is None, name
+    assert _match_bloatware("Microsoft.XboxApp", "CN=Microsoft Corporation", known)["name"] == "Xbox App"
+
+
+def test_no_nonexistent_removal_command_is_suggested():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_powershell_run(POWERSHELL_WITH_BLOATWARE)):
+        check = mod.check(_make_profile())
+        fix = mod.fix(check, Mode.MANUAL)
+    assert not any("Remove-AppxPackage -Package" in a.description for a in fix.actions)
