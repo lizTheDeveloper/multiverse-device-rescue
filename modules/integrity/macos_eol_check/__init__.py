@@ -253,19 +253,13 @@ def _get_eol_status(version: float) -> str:
         - "eol": end of life
         - "critical_eol": critically end of life (2+ years past EOL)
     """
-    # macOS 15 (Sequoia): supported
-    # macOS 14 (Sonoma): security updates only (older than the latest three yearly releases may drop off)
-    # macOS 13 (Ventura): supported (security updates only)
-    # macOS 12 (Monterey): EOL
-    # macOS 11 (Big Sur): EOL
-    # macOS 10.15 (Catalina): CRITICAL EOL
-    # macOS 10.14 and below: CRITICAL EOL
-
+    # UPDATE EACH AUTUMN when Apple ships a new macOS: Apple patches the current
+    # major version and the two before it. As of 2026-10 that is 27, 26 and 15
+    # (macOS 16-25 do not exist), so 15 and newer are supported and 14 and older
+    # no longer get security updates.
     if version >= 15.0:
         return "supported"
-    elif version >= 13.0 and version < 15.0:
-        return "security_only"
-    elif (version >= 12.0 and version < 13.0) or (version >= 11.0 and version < 12.0):
+    elif version >= 11.0:
         return "eol"
     elif version >= 10.0:
         # All 10.x versions are critical EOL
