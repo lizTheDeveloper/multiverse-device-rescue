@@ -411,3 +411,12 @@ def test_other_hostnames_hidden_inside_an_adobe_block_are_still_flagged():
     result = _check_hosts(content)
     assert any(f.data.get("check") == "suspicious_ip_redirect" for f in result.findings)
     assert any(f.data.get("check") == "bank_domain_redirect" for f in result.findings)
+
+
+def test_other_adobe_names_or_addresses_inside_the_block_are_still_flagged():
+    for line in ("10.9.9.9 account.adobe.com", "10.9.9.9 detect-ccd.creativecloud.adobe.com"):
+        content = _ADOBE_HOSTS.replace(
+            "## Adobe Creative Cloud WAM - End ##", line + "\n## Adobe Creative Cloud WAM - End ##"
+        )
+        result = _check_hosts(content)
+        assert any(f.data.get("check") == "suspicious_ip_redirect" for f in result.findings), line

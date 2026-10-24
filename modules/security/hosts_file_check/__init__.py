@@ -33,6 +33,10 @@ WELL_KNOWN_DOMAINS = {
     "banking.com",
 }
 
+# The exact line Adobe Creative Cloud writes inside its marked block. Any other
+# line, even an adobe.com name or the same name at another address, is reported.
+_ADOBE_WAM_ENTRIES = {("166.117.29.222", "detect-ccd.creativecloud.adobe.com")}
+
 # Bank domains (sensitive)
 BANK_DOMAINS = {
     "paypal.com",
@@ -356,7 +360,7 @@ class Module(ModuleBase):
 
         Entries inside Adobe Creative Cloud's own marked block
         (``## Adobe Creative Cloud WAM - Start ##`` ... ``- End ##``) whose host
-        is an adobe.com name carry ``expected: "Adobe Creative Cloud"``. A host
+        is exactly Adobe's real line carry ``expected: "Adobe Creative Cloud"``. A host
         that is not an Adobe name is never excused by sitting in the block.
         """
         entries = []
@@ -393,9 +397,7 @@ class Module(ModuleBase):
                     continue
 
                 entry = {"ip": ip, "hostname": hostname}
-                if in_adobe_block and (
-                    hostname == "adobe.com" or hostname.endswith(".adobe.com")
-                ):
+                if in_adobe_block and (ip, hostname) in _ADOBE_WAM_ENTRIES:
                     entry["expected"] = "Adobe Creative Cloud"
                 entries.append(entry)
 
