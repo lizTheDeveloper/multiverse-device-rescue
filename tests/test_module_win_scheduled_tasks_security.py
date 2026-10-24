@@ -491,3 +491,26 @@ def test_command_failure_is_not_clean():
     with patch("subprocess.run", return_value=r):
         result = mod.check(_make_profile())
     assert result.supported is False
+
+
+def test_user_task_running_from_temp_is_a_warning():
+    """Regression: only SYSTEM tasks from Temp were flagged; a user-level one got nothing."""
+    for cmd in ("C:\\Users\\u\\AppData\\Local\\Temp\\x.exe", "C:\\Users\\u\\Downloads\\x.exe",
+                "C:\\Users\\Public\\x.exe", "C:\\Users\\u\\AppData\\Roaming\\z\\x.exe"):
+        result = _run_tasks([{"TaskName": "Helper", "TaskPath": "\\", "RunAsUser": "u",
+                              "ScheduleType": "At logon", "Task To Run": cmd}])
+        f = [x for x in result.findings if x.code == "security.win_scheduled_tasks_security.temp_path_user"]
+        assert f and f[0].severity == Severity.WARNING, cmd
+
+
+def test_microsoft_folder_task_running_a_foreign_binary_is_examined():
+    """Tarrask-style: a task under \\Microsoft\\Windows\\ that runs something not in Windows/Program Files."""
+    result = _run_tasks([{"TaskName": "Update", "TaskPath": "\\Microsoft\\Windows\\Foo\\", "RunAsUser": "SYSTEM",
+                          "ScheduleType": "At logon", "Task To Run": "C:\\ProgramData\\x\\svc.exe"}])
+    assert any(f.severity != Severity.INFO for f in result.findings)
+
+
+def test_genuine_microsoft_task_in_system32_is_skipped():
+    result = _run_tasks([{"TaskName": "Maint", "TaskPath": "\\Microsoft\\Windows\\Foo\\", "RunAsUser": "SYSTEM",
+                          "ScheduleType": "At logon", "Task To Run": "C:\\Windows\\System32\\foo.exe"}])
+    assert not [f for f in result.findings if f.severity != Severity.INFO]

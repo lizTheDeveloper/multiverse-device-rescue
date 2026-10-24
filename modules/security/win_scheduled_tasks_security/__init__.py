@@ -29,6 +29,7 @@ class Module(ModuleBase):
     emits_codes = [
         "security.win_scheduled_tasks_security.encoded_powershell",
         "security.win_scheduled_tasks_security.temp_path_system",
+        "security.win_scheduled_tasks_security.temp_path_user",
         "security.win_scheduled_tasks_security.non_microsoft_system",
         "security.win_scheduled_tasks_security.frequent_schedule",
         "security.win_scheduled_tasks_security.recent_boot_logon",
@@ -70,7 +71,10 @@ class Module(ModuleBase):
 
             # Skip Microsoft-owned tasks and well-known updaters, unless they run
             # something from a temp/download folder or use an encoded command.
-            if self._is_microsoft_task(task_name, task_path, run_as_user, command) and not (
+            # Only a task whose program is a Windows/Program Files binary is skipped;
+            # a task registered under \\Microsoft\\ that runs something else is examined.
+            if self._is_microsoft_task(task_name, task_path, run_as_user, command) and \
+                    self._is_installed_program_path(command) and not (
                 self._is_temp_path(command) or self._has_encoded_powershell(command)
             ):
                 continue
@@ -134,6 +138,33 @@ class Module(ModuleBase):
                 )
 
             # Check for non-Microsoft SYSTEM tasks (WARNING)
+            # Any other account running a program from Temp/Downloads/AppData/Public
+            elif self._is_temp_path(command):
+                suspicious_tasks.append(task)
+                findings.append(
+                    Finding(
+                        title=f"A task runs a file from a temp or download folder: {task_name}",
+                        description=(
+                            f"The task '{task_name}' runs a file from a temporary, "
+                            "download or user-profile folder. Installed programs normally "
+                            "live in Program Files, so this is a pattern often used by "
+                            f"unwanted software to keep running. Command: {command[:200]}\n\n"
+                            "What to do: Open Task Scheduler, find this task, and check "
+                            "whether you recognize the program. If you do not, right-click "
+                            "it and choose Disable."
+                        ),
+                        severity=Severity.WARNING,
+                        category=self.category,
+                        code="security.win_scheduled_tasks_security.temp_path_user",
+                        data={
+                            "task_name": task_name,
+                            "task_path": task_path,
+                            "command": command,
+                            "run_as_user": run_as_user,
+                        },
+                    )
+                )
+
             elif self._runs_as_system(run_as_user) and not self._is_installed_program_path(command):
                 suspicious_tasks.append(task)
                 findings.append(
@@ -446,6 +477,8 @@ class Module(ModuleBase):
             r"\\temp\\",
             r"AppData\\Local\\Temp",
             r"AppData\\Local\\temp",
+            r"\\AppData\\Roaming\\",
+            r"\\Users\\Public\\",
             r"\\Downloads\\",
             r"\\downloads\\",
             r"ProgramData\\Temp",
