@@ -154,3 +154,80 @@ def test_fix_tells_you_to_back_up_before_diagnosing_a_failing_drive():
     fix = mod.fix(check, Mode.CLI)
     assert fix.executed_mutations == []
     assert "Back up" in fix.actions[0].title
+
+
+def _journal_calls(mod, by_call, stderr_first=""):
+    """Fake `run` returning a different stdout for each journalctl invocation."""
+    calls = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        idx = len(calls) - 1
+        out = by_call[idx] if idx < len(by_call) else ""
+        return CommandResult(
+            args=list(args), returncode=0, stdout=out,
+            stderr=stderr_first if idx == 0 else "", timed_out=False, error=None,
+            duration_s=0.01, truncated=False,
+        )
+
+    return patch.object(sys.modules[type(mod).__module__], "run", side_effect=fake), calls
+
+
+def test_pcie_corrected_error_noise_is_not_failing_ram():
+    mod = _get_module()
+    line = ("Jun 01 10:00:00 host kernel: pcieport 0000:00:1c.0: AER: Corrected error received: "
+            "0000:00:1c.0\n"
+            "Jun 01 10:00:01 host kernel: pcieport 0000:00:1c.0: PCIe Bus Error: severity=Corrected, "
+            "type=Physical Layer\n")
+    with _journal(mod, stdout=line):
+        result = mod.check(_profile())
+    assert not any(c.endswith("memory_error") for c in _codes(result))
+
+
+def test_optical_drive_and_loop_io_errors_are_not_drive_failure():
+    mod = _get_module()
+    lines = ("Jun 01 10:00:00 host kernel: blk_update_request: I/O error, dev sr0, sector 0\n"
+             "Jun 01 10:00:01 host kernel: blk_update_request: I/O error, dev loop3, sector 8\n")
+    with _journal(mod, stdout=lines):
+        result = mod.check(_profile())
+    assert not any(c.endswith("storage_io_error") for c in _codes(result))
+
+
+def test_one_oom_kill_is_one_entry_not_several_lines():
+    mod = _get_module()
+    lines = (
+        "Jun 01 10:00:00 host kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),task=firefox,pid=1234\n"
+        "Jun 01 10:00:00 host kernel: Out of memory: Killed process 1234 (firefox) total-vm:1kB\n"
+        "Jun 01 10:00:00 host kernel: oom_reaper: reaped process 1234 (firefox)\n"
+    )
+    with _journal(mod, stdout=lines):
+        result = mod.check(_profile())
+    finding = next(f for f in result.findings if f.code.endswith("oom_kill"))
+    assert finding.data["count"] == 1
+
+
+def test_restricted_journal_hint_means_not_checked():
+    mod = _get_module()
+    patcher, _ = _journal_calls(
+        mod, ["Jun 01 10:00:00 host myapp[1]: something\n"],
+        stderr_first="Hint: You are currently not seeing messages from other users and the system.",
+    )
+    with patcher:
+        result = mod.check(_profile())
+    assert result.supported is False
+    assert "systemd-journal" in result.unsupported_reason
+
+
+def test_info_level_kernel_segfaults_are_read_separately():
+    """segfault lines are logged at priority 6, which --priority=0..4 never returns."""
+    mod = _get_module()
+    segs = "".join(
+        f"Jun 01 10:00:0{i} host kernel: gedit[99{i}]: segfault at 0 ip 00007f sp 00007ffc error 4\n"
+        for i in range(4)
+    )
+    patcher, calls = _journal_calls(mod, ["", segs])
+    with patcher:
+        result = mod.check(_profile())
+    assert "integrity.linux_journal_errors.segfault" in _codes(result)
+    assert any("-k" in c and any(a.startswith("--grep=") for a in c) for c in calls)
+    assert "--quiet" not in calls[0]

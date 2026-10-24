@@ -84,7 +84,7 @@ _SIGNALS: list[_Signal] = [
     ),
     _Signal(
         key="memory_error",
-        pattern=re.compile(r"(?i)\b(edac|machine check|mce:|hardware error|corrected error)\b"),
+        pattern=re.compile(r"(?i)\b(edac|machine check|mce:|hardware error)\b"),
         severity=Severity.CRITICAL,
         label="memory or CPU hardware errors",
         code="integrity.linux_journal_errors.memory_error",
@@ -101,19 +101,31 @@ _SIGNALS: list[_Signal] = [
     ),
     _Signal(
         key="oom_kill",
-        pattern=re.compile(r"(?i)(out of memory: kill|oom-kill|killed process \d+)"),
+        # One kill logs several lines (the "oom-kill:" constraint line, the reaper, ...);
+        # only the line naming the killed process counts as one event.
+        pattern=re.compile(r"(?i)(out of memory: kill(ed)? process|killed process \d+ \()"),
         severity=Severity.WARNING,
         label="out-of-memory kills",
         code="integrity.linux_journal_errors.oom_kill",
     ),
     _Signal(
         key="segfault",
-        pattern=re.compile(r"(?i)\b(segfault at|general protection fault|traps:)\b"),
+        pattern=re.compile(r"(?i)(segfault at|general protection fault|traps: )"),
         severity=Severity.WARNING,
         label="program crashes",
         code="integrity.linux_journal_errors.segfault",
     ),
 ]
+
+# Journal lines that look like hardware trouble but are not about this machine's
+# RAM or main drives: PCIe link noise (AER), and removable/virtual devices.
+_IGNORE = re.compile(
+    r"(?i)(pcieport|\bAER:|pcie bus error|\bdev (sr\d+|fd\d+|loop\d+|zram\d+|nbd\d+)\b)"
+)
+
+# Kernel crash messages are logged at info level (priority 6), below the priority
+# filter used for everything else, so they are read separately.
+_CRASH_GREP = "segfault at|general protection fault|traps: "
 
 # A single segfault is an application bug; a pile of them in one week is a
 # pattern worth reporting.
@@ -162,7 +174,6 @@ class Module(ModuleBase):
                 f"--since={self.since}",
                 f"--lines={self.max_lines}",
                 "--no-pager",
-                "--quiet",
             ],
             timeout=_TIMEOUT,
         )
@@ -187,13 +198,46 @@ class Module(ModuleBase):
                     "system-wide errors."
                 ),
             )
+        # journalctl prints this hint (it is hidden by --quiet) when the account can only
+        # see its own messages: the kernel and system services would be missing.
+        if "not seeing messages from other users" in (result.stderr or "").lower():
+            return CheckResult(
+                module_name=self.name,
+                supported=False,
+                unsupported_reason=(
+                    "This account can only read its own part of the journal, not the "
+                    "kernel and system services, so system errors were not checked. "
+                    "Re-run with sudo, or add your user to the 'systemd-journal' group."
+                ),
+            )
 
         matches: dict[str, list[str]] = {}
+        seen = set()
         for line in result.stdout.splitlines():
+            seen.add(line)
+            if _IGNORE.search(line):
+                continue
             for signal in _SIGNALS:
                 if signal.pattern.search(line):
                     matches.setdefault(signal.key, []).append(line.strip()[:300])
                     break
+
+        # Kernel crash lines (info level) need their own read; if the journal here
+        # cannot grep, the crash check is simply skipped.
+        crash = run(
+            [
+                "journalctl", "-k", f"--since={self.since}", f"--lines={self.max_lines}",
+                "--no-pager", "--quiet", f"--grep={_CRASH_GREP}",
+            ],
+            timeout=_TIMEOUT,
+        )
+        if crash.error is None and crash.returncode == 0:
+            segfault = next(sg for sg in _SIGNALS if sg.key == "segfault")
+            for line in crash.stdout.splitlines():
+                if line in seen:
+                    continue
+                if segfault.pattern.search(line):
+                    matches.setdefault("segfault", []).append(line.strip()[:300])
 
         findings: list[Finding] = []
         for signal in _SIGNALS:
@@ -217,9 +261,10 @@ class Module(ModuleBase):
                 "earliest warning available and it is worth acting on immediately."
             ),
             "memory_error": (
-                "The hardware reported a memory or CPU error. Even 'corrected' errors "
-                "indicate failing RAM, and uncorrected ones silently corrupt whatever "
-                "was in memory at the time — including files being written."
+                "The hardware reported a memory or CPU error. Corrected errors are fixed "
+                "on the fly, but a steady stream of them is an early sign of failing RAM; "
+                "uncorrected ones can silently corrupt whatever was in memory at the "
+                "time, including files being written."
             ),
             "filesystem_error": (
                 "The filesystem detected corruption. If it remounted read-only, the "
