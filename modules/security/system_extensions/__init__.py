@@ -221,7 +221,7 @@ class Module(ModuleBase):
                 ext["category"] = category
                 extensions.append(ext)
 
-        if stated_count is None and result.stdout.strip():
+        if stated_count is None:
             return None
         if stated_count is not None and stated_count != len(extensions):
             # macOS said there are N extensions but we could read a different number.

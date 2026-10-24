@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from rescue.models import (
@@ -317,6 +318,15 @@ class Module(ModuleBase):
 
             lines = result.stdout.strip().split("\n")
             non_apple_kexts = []
+            # A real answer has the "Index" header and at least one module row.
+            if not (
+                any(l.startswith("Index") for l in lines)
+                and any(re.search(r"\S+\s+\([\d.]+\)", l) for l in lines if not l.startswith("Index"))
+            ):
+                self._not_checked.append(
+                    "which kernel extensions are loaded (kextstat gave an empty or unreadable answer)"
+                )
+                return findings
 
             for line in lines:
                 # Skip header line and empty lines

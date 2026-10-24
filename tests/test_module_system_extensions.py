@@ -103,7 +103,11 @@ def test_system_extensions_no_extensions():
     mod = _get_module()
     with patch("subprocess.run", side_effect=_fake_run_no_extensions()):
         result = mod.check(_make_profile())
-    assert not result.has_issues
+    # Empty output with exit 0 and no "0 extension(s)" line is not "none installed"
+    assert result.supported is False
+    with patch("subprocess.run", side_effect=_run_with("0 extension(s)\n")):
+        result = mod.check(_make_profile())
+    assert result.supported and not result.findings
 
 
 def test_system_extensions_real_output_finds_all_four():

@@ -410,3 +410,22 @@ def test_real_lstat_listing_does_not_crash():
     mod = _get_module()
     entries = mod._list_root_dot_entries()
     assert all(n.startswith(".") for n, _ in entries)
+
+
+def test_empty_kextstat_is_couldnt_check_not_clean():
+    mod = _get_module()
+
+    def run(cmd, **kwargs):
+        r = MagicMock()
+        r.returncode = 0
+        r.stderr = ""
+        r.stdout = "System Integrity Protection status: enabled.\n" if "csrutil" in " ".join(cmd) else ""
+        return r
+
+    with patch("modules.security.rootkit_check.subprocess.run", side_effect=run), patch.object(
+        type(mod), "_list_root_dot_entries", staticmethod(lambda: [])
+    ):
+        result = mod.check(_make_profile())
+    text = " ".join(f.description for f in result.findings)
+    assert "no kernel extensions from outside Apple" not in text
+    assert any(f.code == "security.rootkit_check.couldnt_check" for f in result.findings)
