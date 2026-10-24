@@ -47,10 +47,19 @@ def _fake(system=None, login=None, trust=NO_TRUST, openssl=None):
         return "".join(PEM.format(n=i) for i, _ in enumerate(certs))
 
     def run(self, args, input=None):
+        # Real macOS: for a missing/invalid keychain `show-keychain-info` fails
+        # (rc 49/50) but `find-certificate -a -p` exits 0 with EMPTY output.
+        if args[0] == "security" and args[1] == "login-keychain":
+            return _res('    "/Users/x/Library/Keychains/login.keychain-db"\n')
+        if args[0] == "security" and args[1] == "show-keychain-info":
+            certs = system if args[-1].endswith("System.keychain") else login
+            if certs is None:
+                return _res(rc=50, stderr="The specified keychain could not be found.")
+            return _res(stderr='Keychain "x" no-timeout')
         if args[0] == "security" and args[1] == "find-certificate":
             certs = system if args[-1].endswith("System.keychain") else login
             if certs is None:
-                return _res(rc=44, stderr="could not be found")
+                return _res("")
             return _res(build(certs))
         if args[0] == "security" and args[1] == "dump-trust-settings":
             return _res(trust)
@@ -74,6 +83,7 @@ def _check(system=None, login=None, trust=NO_TRUST):
         return orig_read(self, path)
 
     with patch.object(type(mod), "_run", _fake(system, login, trust)), \
+         patch("os.path.isfile", return_value=True), patch("os.access", return_value=True), \
          patch.object(type(mod), "_read_keychain", read):
         return mod, mod.check(_make_profile())
 
@@ -142,3 +152,22 @@ def test_emitted_codes_are_declared():
     assert all(c.startswith("security.certificate_audit.") for c in declared)
     mod, r = _check(system=[GOOD, OLD], login=None)
     assert {f.code for f in r.findings} <= declared
+
+
+def test_missing_keychain_file_is_couldnt_check_not_zero_certs():
+    # Real: find-certificate on a nonexistent path exits 0 with no output; we
+    # must notice the file isn't there / isn't a keychain (show-keychain-info rc 50).
+    _, r = _check(system=[GOOD], login=None)
+    cc = [f for f in r.findings if f.code == "security.certificate_audit.couldnt_check"]
+    assert len(cc) == 1 and "login keychain" in cc[0].description
+
+
+def test_nonexistent_path_is_not_read(tmp_path):
+    mod = _get_module()
+    assert mod._read_keychain(str(tmp_path / "nope.keychain-db")) is None
+
+
+def test_login_keychain_path_comes_from_security():
+    mod = _get_module()
+    with patch.object(type(mod), "_run", _fake()):
+        assert mod._login_keychain_path() == "/Users/x/Library/Keychains/login.keychain-db"

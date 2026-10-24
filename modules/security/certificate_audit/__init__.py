@@ -1,3 +1,4 @@
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +39,7 @@ class Module(ModuleBase):
         not_checked: list[str] = []
 
         system = self._read_keychain("/Library/Keychains/System.keychain")
-        login_path = str(Path.home() / "Library" / "Keychains" / "login.keychain-db")
+        login_path = self._login_keychain_path()
         login = self._read_keychain(login_path)
 
         if system is None and login is None:
@@ -244,7 +245,17 @@ class Module(ModuleBase):
         return run_command(args, timeout=20, input=input)
 
     def _read_keychain(self, path: str) -> tuple[list[dict], int] | None:
-        """(certificates, number we could not read) or None if unreadable."""
+        """(certificates, number we could not read) or None if unreadable.
+
+        `find-certificate` exits 0 with NO output for a path that doesn't exist
+        or isn't a keychain, so first make sure it is a real, readable keychain
+        (`show-keychain-info` fails with rc 49/50 otherwise).
+        """
+        if not (os.path.isfile(path) and os.access(path, os.R_OK)):
+            return None
+        info = self._run(["security", "show-keychain-info", path])
+        if not info.ok:
+            return None
         result = self._run(["security", "find-certificate", "-a", "-p", path])
         if not result.ok:
             return None
@@ -264,6 +275,15 @@ class Module(ModuleBase):
         if pems and not certs:
             return None
         return certs, unreadable
+
+    def _login_keychain_path(self) -> str:
+        """The user's login keychain, as macOS reports it (falls back to the usual path)."""
+        result = self._run(["security", "login-keychain"])
+        if result.ok:
+            m = re.search(r'"([^"]+)"', result.stdout)
+            if m:
+                return m.group(1)
+        return str(Path.home() / "Library" / "Keychains" / "login.keychain-db")
 
     def _describe(self, pem: str) -> dict | None:
         result = self._run(
