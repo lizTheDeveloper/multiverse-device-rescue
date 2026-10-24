@@ -402,9 +402,9 @@ def _parse_usb_devices(output: str) -> list[dict]:
 
     def is_device(node: dict) -> bool:
         fields = node["fields"]
-        return ("USB Product ID" in fields or "Product ID" in fields) and not node[
-            "name"
-        ].endswith("Bus")
+        # Buses never carry a USB Product ID, so the field alone tells them
+        # apart; the name is supplied by the device and proves nothing.
+        return "USB Product ID" in fields or "Product ID" in fields
 
     device_nodes = [n for n in nodes if is_device(n)]
     devices: list[dict] = []

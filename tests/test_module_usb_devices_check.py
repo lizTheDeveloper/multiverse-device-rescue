@@ -204,3 +204,13 @@ def test_nested_hubs_count_only_their_own_direct_devices():
         result = mod.check(_make_profile())
     overload = [f for f in result.findings if f.data.get("check") == "hub_overload"]
     assert [f.data["device_count"] for f in overload] == [6]
+
+
+def test_a_device_whose_name_ends_in_bus_is_still_listed():
+    mod = _get_module()
+    output = _fake_run_single_device()(["x"])  # reuse the real-format bus header
+    text = output.stdout.replace("USB3.0 Flash Drive:", "Audio Bus:")
+    with patch("subprocess.run", side_effect=lambda cmd, **kw: _make_subprocess_result(text)):
+        result = mod.check(_make_profile())
+    listed = [f for f in result.findings if f.data.get("check") == "device_list"]
+    assert listed and listed[0].data["device_count"] == 1
