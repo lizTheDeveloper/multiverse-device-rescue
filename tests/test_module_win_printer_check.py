@@ -387,3 +387,45 @@ SERVICE_NAME: Spooler
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrinterStatusAsNumber(unittest.TestCase):
+    """Windows PowerShell 5.1's ConvertTo-Json writes the PrinterStatus enum as a number;
+    calling .lower() on it used to crash the whole check."""
+
+    def test_integer_status_does_not_crash_and_is_named(self):
+        from modules.integrity.win_printer_check import _parse_printers_info
+        info = _parse_printers_info(json.dumps([
+            {"Name": "Office", "PrinterStatus": 0, "PortName": "IP_1", "DriverName": "X", "Shared": False},
+            {"Name": "Hall", "PrinterStatus": 8, "PortName": "IP_2", "DriverName": "X", "Shared": False},
+        ]))
+        self.assertEqual([p["status"] for p in info["printers"]], ["Normal", "Offline"])
+
+    def test_check_with_numeric_status(self):
+        self.module = Module()
+        self.profile = SystemProfile(
+            platform=Platform.WIN32, os_name="Windows", os_version="10",
+            architecture="x86_64", cpu_model="Intel", cpu_cores=4, ram_bytes=8000000000,
+        )
+
+        def run(cmd, *a, **kw):
+            r = MagicMock()
+            r.returncode = 0
+            r.stderr = ""
+            text = " ".join(cmd)
+            if "Get-Printer" in text:
+                r.stdout = json.dumps([
+                    {"Name": "Office", "PrinterStatus": 0, "PortName": "IP_1", "DriverName": "X", "Shared": False},
+                    {"Name": "Hall", "PrinterStatus": 8, "PortName": "IP_2", "DriverName": "X", "Shared": False},
+                ])
+            elif cmd[0] == "sc":
+                r.stdout = "SERVICE_NAME: Spooler\n        STATE              : 4  RUNNING\n        START_TYPE         : 2  AUTO_START\n"
+            else:
+                r.stdout = ""
+            return r
+
+        with patch("subprocess.run", side_effect=run):
+            result = self.module.check(self.profile)
+        offline = [f for f in result.findings if "Hall" in f.title or "Hall" in f.description]
+        self.assertTrue(offline)
+        self.assertFalse([f for f in result.findings if "Office" in f.title and f.severity == Severity.WARNING])

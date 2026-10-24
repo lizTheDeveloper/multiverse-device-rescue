@@ -104,7 +104,7 @@ class Module(ModuleBase):
                     )
 
                     # Flag WARNING if printer is in error or offline state
-                    if printer["status"].lower() not in ["normal", "idle", "processing"]:
+                    if printer["status"].lower() not in _OK_PRINTER_STATES:
                         findings.append(
                             Finding(
                                 title=f"Your printer '{printer['name']}' is having a problem",
@@ -357,7 +357,8 @@ class Module(ModuleBase):
         try:
             ps_cmd = (
                 "Get-Printer | "
-                "Select-Object Name, PrinterStatus, PortName, DriverName, Shared | "
+                "Select-Object Name, @{N='PrinterStatus';E={[string]$_.PrinterStatus}}, "
+                "PortName, DriverName, Shared | "
                 "ConvertTo-Json"
             )
             result = subprocess.run(
@@ -470,7 +471,7 @@ def _parse_printers_info(json_output: str) -> dict:
 
         for printer in data:
             name = printer.get("Name", "Unknown")
-            status = printer.get("PrinterStatus", "Unknown")
+            status = _status_text(printer.get("PrinterStatus"))
             port = printer.get("PortName", "Unknown")
             driver = printer.get("DriverName", "Unknown")
             shared = printer.get("Shared", False)
@@ -507,7 +508,7 @@ def _parse_print_jobs_info(json_output: str) -> dict:
             name = job.get("Name", "Unknown")
             job_id = job.get("Id", "Unknown")
             printer_name = job.get("PrinterName", "Unknown")
-            status = job.get("Status", "Unknown")
+            status = _status_text(job.get("Status"))
 
             info["jobs"].append(
                 {
@@ -521,3 +522,32 @@ def _parse_print_jobs_info(json_output: str) -> dict:
         return info
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         return info
+
+
+# Windows PowerShell 5.1 writes the PrinterStatus enum into JSON as a number.
+_PRINTER_STATUS_NAMES = {
+    0: "Normal", 1: "Paused", 2: "Error", 3: "PendingDeletion", 4: "PaperJam",
+    5: "PaperOut", 6: "ManualFeed", 7: "PaperProblem", 8: "Offline", 9: "IOActive",
+    10: "Busy", 11: "Printing", 12: "OutputBinFull", 13: "NotAvailable", 14: "Waiting",
+    15: "Processing", 16: "Initializing", 17: "WarmingUp", 18: "TonerLow", 19: "NoToner",
+    20: "PagePunt", 21: "UserIntervention", 22: "OutOfMemory", 23: "DoorOpen",
+    24: "ServerUnknown", 25: "PowerSave",
+}
+
+# States that are ordinary working states, not faults
+_OK_PRINTER_STATES = [
+    "normal", "idle", "processing", "printing", "busy", "waiting",
+    "initializing", "warmingup", "powersave", "tonerlow", "ioactive",
+    "not reported",
+]
+
+
+def _status_text(value) -> str:
+    """A status as text: accepts a string or the enum's number; never raises."""
+    if value is None or value == "":
+        return "not reported"
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return _PRINTER_STATUS_NAMES.get(value, f"status code {value}")
+    return str(value)
