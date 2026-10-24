@@ -29,6 +29,7 @@ class Module(ModuleBase):
         "network.vpn_leak_check.dns_leak",
         "network.vpn_leak_check.split_tunneling",
         "network.vpn_leak_check.vpn_not_connected",
+        "network.vpn_leak_check.couldnt_check",
     ]
 
     def check(self, profile: SystemProfile) -> CheckResult:
@@ -46,6 +47,12 @@ class Module(ModuleBase):
                 ),
             )
 
+        unparsed = self._unparsed_rows
+        if not vpn_list and unparsed:
+            return CheckResult(
+                module_name=self.name,
+                findings=[self._couldnt_check(["vpn_rows"])],
+            )
         if not vpn_list:
             # No VPNs configured - this is normal for most users
             findings.append(
@@ -100,26 +107,58 @@ class Module(ModuleBase):
         )
 
         # If a VPN is connected, perform leak checks
+        unchecked = ["vpn_rows"] if unparsed else []
         if vpn_connected:
-            # Check DNS configuration
             dns_leak_status = self._check_dns_leak(vpn_connected)
-            if dns_leak_status["has_leak"]:
+            split_tunnel_status = self._check_split_tunneling(vpn_connected)
+            if dns_leak_status is None:
+                unchecked.append("dns")
+            if split_tunnel_status is None:
+                unchecked.append("route")
+            split = bool(split_tunnel_status and split_tunnel_status["has_split_tunnel"])
+            full_tunnel = split_tunnel_status is not None and not split
+
+            if dns_leak_status and dns_leak_status["has_leak"]:
+                servers = ', '.join(dns_leak_status['non_vpn_servers'])
+                if full_tunnel:
+                    severity = Severity.WARNING
+                    title = f"Your VPN '{vpn_connected}' may not be hiding your web searches"
+                    description = (
+                        f"Your VPN '{vpn_connected}' is connected, but your device "
+                        "is still sending its main web lookups (DNS) to servers outside "
+                        f"the VPN: {servers}. "
+                        "This means the websites you visit might be visible to your "
+                        "internet provider, even though the rest of your traffic "
+                        "is hidden.\n\n"
+                        "What to do: Open your VPN app and look for a setting called "
+                        "'DNS Leak Protection' (or similar) and turn it on."
+                    )
+                else:
+                    severity = Severity.INFO
+                    title = f"Your VPN '{vpn_connected}' leaves web lookups outside the VPN"
+                    if split:
+                        description = (
+                            f"Your VPN '{vpn_connected}' is connected, but your Mac's main "
+                            "web lookups (DNS) go to servers outside the VPN: "
+                            f"{servers}. Your main route to the internet also stays "
+                            "outside the VPN, so this fits a split setup. Many work "
+                            "VPNs are set up this way on purpose.\n\n"
+                            "What to do: If you want everything to go through the VPN, "
+                            "look in your VPN app for a 'Route all traffic' or DNS "
+                            "setting. If it was set up this way on purpose, leave it."
+                        )
+                    else:
+                        description = (
+                            f"Your VPN '{vpn_connected}' is connected, but your Mac's main "
+                            "web lookups (DNS) go to servers outside the VPN: "
+                            f"{servers}. We couldn't read your Mac's main route, so we "
+                            "can't tell whether the VPN is meant to work this way."
+                        )
                 findings.append(
                     Finding(
-                        title=(
-                            f"Your VPN '{vpn_connected}' may not be hiding your web searches"
-                        ),
-                        description=(
-                            f"Your VPN '{vpn_connected}' is connected, but your device "
-                            "is still sending its main web lookups (DNS) to servers outside "
-                            f"the VPN: {', '.join(dns_leak_status['non_vpn_servers'])}. "
-                            "This means the websites you visit might be visible to your "
-                            "internet provider, even though the rest of your traffic "
-                            "is hidden.\n\n"
-                            "What to do: Open your VPN app and look for a setting called "
-                            "'DNS Leak Protection' (or similar) and turn it on."
-                        ),
-                        severity=Severity.WARNING,
+                        title=title,
+                        description=description,
+                        severity=severity,
                         category=self.category,
                         code="network.vpn_leak_check.dns_leak",
                         data={
@@ -131,9 +170,7 @@ class Module(ModuleBase):
                     )
                 )
 
-            # Check for split tunneling
-            split_tunnel_status = self._check_split_tunneling(vpn_connected)
-            if split_tunnel_status["has_split_tunnel"]:
+            if split:
                 findings.append(
                     Finding(
                         title=f"Your VPN '{vpn_connected}' is not carrying all your traffic",
@@ -180,7 +217,30 @@ class Module(ModuleBase):
                 )
             )
 
+        if unchecked:
+            findings.append(self._couldnt_check(unchecked))
+
         return CheckResult(module_name=self.name, findings=findings)
+
+    _PART_WORDS = {
+        "dns": "which servers answer your web lookups (DNS)",
+        "route": "where your Mac's main route to the internet goes",
+        "vpn_rows": "one or more entries in your network service list",
+    }
+
+    def _couldnt_check(self, parts: list[str]) -> Finding:
+        what = "; ".join(self._PART_WORDS[p] for p in parts)
+        return Finding(
+            title="Part of the VPN check couldn't run",
+            description=(
+                f"We couldn't read {what}, so that part wasn't checked. "
+                "This does not mean the VPN is leaking or that it isn't."
+            ),
+            severity=Severity.INFO,
+            category=self.category,
+            code="network.vpn_leak_check.couldnt_check",
+            data={"check": "couldnt_check", "parts": list(parts)},
+        )
 
     def fix(self, findings: CheckResult, mode: Mode) -> FixResult:
         """Provide informational guidance on VPN configuration and DNS leak protection."""
@@ -255,8 +315,10 @@ class Module(ModuleBase):
 
     _NC_ROW = re.compile(
         r'^\*?\s*\((?P<state>[^)]*)\)\s+(?P<uuid>[0-9A-Fa-f-]{36})\s+'
-        r'(?P<kind>.*?)\s+"(?P<name>[^"]*)"\s+\[(?P<tag>[^\]]*)\]\s*$'
+        r'(?P<kind>.*?)\s+"(?P<name>.*)"\s+\[(?P<tag>[^\]]*)\]\s*$'
     )
+    _UUID_IN_ROW = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+    _unparsed_rows = 0
     _VPN_PPP = {"L2TP", "PPTP"}
     _TUNNEL_PREFIXES = ("utun", "ppp", "ipsec", "tun", "tap", "wg")
 
@@ -281,9 +343,12 @@ class Module(ModuleBase):
             return None
 
         vpns = []
+        self._unparsed_rows = 0
         for line in result.stdout.split("\n"):
             m = self._NC_ROW.match(line.strip())
             if not m:
+                if self._UUID_IN_ROW.search(line):
+                    self._unparsed_rows += 1
                 continue
             tag = m.group("tag")
             kind, _, sub = tag.partition(":")
@@ -319,14 +384,13 @@ class Module(ModuleBase):
     def _is_tunnel(cls, iface: str) -> bool:
         return iface.startswith(cls._TUNNEL_PREFIXES)
 
-    def _check_dns_leak(self, vpn_name: str) -> dict:
+    def _check_dns_leak(self, vpn_name: str) -> dict | None:
         """With a VPN connected, are the Mac's general DNS servers outside the tunnel?
 
         Only the general (unscoped, no `domain`) resolvers matter. Scoped
         resolvers are per-interface lists that macOS always keeps, so they are
-        not a leak. If the interface can't be read, nothing is claimed.
+        not a leak. None if the lookups' servers or interfaces can't be read.
         """
-        empty = {"has_leak": False, "non_vpn_servers": [], "all_servers": []}
         try:
             result = subprocess.run(
                 ["scutil", "--dns"],
@@ -336,13 +400,15 @@ class Module(ModuleBase):
                 stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError):
-            return empty
+            return None
         if result.returncode != 0:
-            return empty
+            return None
 
         general = result.stdout.split("DNS configuration (for scoped queries)")[0]
         all_servers: list[str] = []
         outside: list[str] = []
+        unreadable_block = False
+        readable = False
         for block in re.split(r"\n\s*resolver #\d+\s*\n", "\n" + general)[1:]:
             if re.search(r"^\s*domain\s*:", block, re.M):
                 continue
@@ -351,24 +417,29 @@ class Module(ModuleBase):
             for sv in servers:
                 if sv not in all_servers:
                     all_servers.append(sv)
+            if servers and not iface:
+                unreadable_block = True
+            if servers and iface:
+                readable = True
             if servers and iface and not self._is_tunnel(iface.group(1)):
                 for sv in servers:
                     label = f"{sv} (via {iface.group(1)})"
                     if label not in outside:
                         outside.append(label)
+        if not outside and (unreadable_block or not readable):
+            return None
         return {
             "has_leak": bool(outside),
             "non_vpn_servers": outside,
             "all_servers": all_servers,
         }
 
-    def _check_split_tunneling(self, vpn_name: str) -> dict:
+    def _check_split_tunneling(self, vpn_name: str) -> dict | None:
         """With a VPN connected, does the Mac's main IPv4 default route bypass it?
 
         Interface-scoped default routes (flag I) always exist alongside a VPN and
         are ignored; the unscoped default route is the one traffic actually uses.
         """
-        none = {"has_split_tunnel": False, "default_routes": []}
         try:
             result = subprocess.run(
                 ["netstat", "-rn", "-f", "inet"],
@@ -378,9 +449,9 @@ class Module(ModuleBase):
                 stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError):
-            return none
+            return None
         if result.returncode != 0:
-            return none
+            return None
 
         main_ifaces = []
         for line in result.stdout.split("\n"):
@@ -388,7 +459,7 @@ class Module(ModuleBase):
             if len(parts) >= 4 and parts[0] == "default" and "I" not in parts[2]:
                 main_ifaces.append(parts[3])
         if not main_ifaces:
-            return none
+            return None
         bypass = [i for i in main_ifaces if not self._is_tunnel(i)]
         return {
             "has_split_tunnel": bool(bypass) and not any(self._is_tunnel(i) for i in main_ifaces),

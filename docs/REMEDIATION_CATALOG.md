@@ -63,6 +63,7 @@
 | `network.router_security_audit.admin_service_open` | router_security_audit | Secure your home router |
 | `network.router_security_audit.router_manual_review` | router_security_audit | Secure your home router |
 | `network.router_security_audit.upnp_enabled` | router_security_audit | Secure your home router |
+| `network.vpn_leak_check.couldnt_check` | vpn_leak_check | Check that your VPN is protecting your traffic |
 | `network.vpn_leak_check.dns_leak` | vpn_leak_check | Check that your VPN is protecting your traffic |
 | `network.vpn_leak_check.no_vpns_configured` | vpn_leak_check | — **gap** |
 | `network.vpn_leak_check.split_tunneling` | vpn_leak_check | Check that your VPN is protecting your traffic |

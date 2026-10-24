@@ -237,6 +237,7 @@ def test_every_finding_carries_its_check_code():
         _fake_run_vpn_connected_dns_leak(),
         _fake_run_vpn_connected_split_tunnel(),
         _fake_run_vpn_not_connected(),
+        _fail_all({"dns"}),
     ):
         with patch("subprocess.run", side_effect=fake):
             findings += mod.check(_make_profile()).findings
@@ -281,3 +282,126 @@ def test_scutil_failure_is_couldnt_check():
     with patch("subprocess.run", side_effect=fake_run):
         result = mod.check(_make_profile())
     assert result.supported is False and result.unsupported_reason
+
+
+# Work VPN with split DNS: general resolver on the home router (en0), a supplemental
+# `domain` resolver on the tunnel, and the default route staying on en0.
+_DNS_SPLIT_WORK = """DNS configuration
+
+resolver #1
+  nameserver[0] : 192.168.0.1
+  if_index : 14 (en0)
+  flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+
+resolver #2
+  domain   : corp.example.com
+  nameserver[0] : 10.202.0.1
+  if_index : 28 (utun8)
+  flags    : Request A records
+  reach    : 0x00000003 (Reachable,Transient Connection)
+  order    : 100000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 192.168.0.1
+  if_index : 14 (en0)
+  flags    : Scoped, Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+"""
+
+
+def _fail_all(names):
+    """Run like _runner but make the named commands fail (rc 1, no output)."""
+    base = _runner(_NC_LIST_HEAD + _NC_VPN_UP, _UP, _DNS_VPN_OK, _NETSTAT_FULL_TUNNEL)
+    def fake_run(cmd, **kwargs):
+        if cmd[0] in names or cmd[:2] == ["scutil", "--dns"] and "dns" in names:
+            r = MagicMock(); r.returncode = 1; r.stdout = ""; r.stderr = "x"; return r
+        return base(cmd, **kwargs)
+    return fake_run
+
+
+def _codes(result):
+    return [f.code for f in result.findings]
+
+
+def test_connected_vpn_with_unreadable_dns_says_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fail_all({"dns"})):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "couldnt_check")
+    assert f.code == "network.vpn_leak_check.couldnt_check"
+    assert "lookups" in f.description.lower() or "dns" in f.description.lower()
+    assert f.data["parts"] == ["dns"]
+
+
+def test_connected_vpn_with_unreadable_routes_says_couldnt_check():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fail_all({"netstat"})):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "couldnt_check")
+    assert f.data["parts"] == ["route"]
+
+
+def test_netstat_without_unscoped_default_route_is_couldnt_check():
+    mod = _get_module()
+    only_scoped = "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\ndefault 192.168.0.1 UGScIg en0\n"
+    fake = _runner(_NC_LIST_HEAD + _NC_VPN_UP, _UP, _DNS_VPN_OK, only_scoped)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert any(f.data["check"] == "couldnt_check" and f.data["parts"] == ["route"] for f in result.findings)
+
+
+def test_resolver_without_interface_is_couldnt_check_not_clean():
+    mod = _get_module()
+    dns = "DNS configuration\n\nresolver #1\n  nameserver[0] : 9.9.9.9\n  flags    : Request A records\n\nDNS configuration (for scoped queries)\n"
+    fake = _runner(_NC_LIST_HEAD + _NC_VPN_UP, _UP, dns, _NETSTAT_FULL_TUNNEL)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert any(f.data["check"] == "couldnt_check" and f.data["parts"] == ["dns"] for f in result.findings)
+
+
+def test_work_vpn_split_dns_is_info_not_warning():
+    mod = _get_module()
+    fake = _runner(_NC_LIST_HEAD + _NC_VPN_UP, _UP, _DNS_SPLIT_WORK, _NETSTAT_BYPASS)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+    checks = [f.data["check"] for f in result.findings]
+    assert "split_tunneling" in checks
+    dns = [f for f in result.findings if f.data["check"] == "dns_leak"]
+    for f in dns:
+        assert f.severity == Severity.INFO
+        assert "on purpose" in f.description
+
+
+def test_full_tunnel_with_outside_dns_is_still_a_warning():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_run_vpn_connected_dns_leak()):
+        result = mod.check(_make_profile())
+    f = next(f for f in result.findings if f.data["check"] == "dns_leak")
+    assert f.severity == Severity.WARNING
+
+
+def test_vpn_name_with_quotes_is_still_found():
+    mod = _get_module()
+    uuid = "11111111-2222-3333-4444-555555555555"
+    row = f'* (Connected)      {uuid} VPN (com.example.App) "Work "Secure" VPN"   [VPN:com.example.App]\n'
+    fake = _runner(_NC_LIST_HEAD + row, {uuid: "Connected\n"}, _DNS_VPN_OK, _NETSTAT_FULL_TUNNEL)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    summary = next(f for f in result.findings if f.data["check"] == "vpn_config_summary")
+    assert summary.data["vpn_connected"] == 'Work "Secure" VPN'
+
+
+def test_unparseable_vpn_row_is_couldnt_check_not_no_vpns():
+    mod = _get_module()
+    uuid = "11111111-2222-3333-4444-555555555555"
+    row = f"* (Connected) {uuid} something unexpected\n"
+    fake = _runner(_NC_LIST_HEAD + row)
+    with patch("subprocess.run", side_effect=fake):
+        result = mod.check(_make_profile())
+    assert not any(f.data["check"] == "no_vpns_configured" for f in result.findings)
+    f = next(f for f in result.findings if f.data["check"] == "couldnt_check")
+    assert f.data["parts"] == ["vpn_rows"]
