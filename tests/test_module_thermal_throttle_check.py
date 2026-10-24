@@ -210,8 +210,8 @@ def test_thermal_cpu_frequency_normal():
         result = mod.check(_make_profile())
     assert result.has_issues
     freq_findings = [f for f in result.findings if f.data.get("check") == "cpu_frequency"]
-    assert len(freq_findings) > 0
-    assert freq_findings[0].severity == Severity.INFO
+    # Intel hw.cpufrequency is the nominal clock, not a measurement: no "normal" claim
+    assert freq_findings == []
 
 
 def test_thermal_throttle_active():
@@ -445,3 +445,33 @@ def test_never_calls_sudo_or_thermlog():
         mod.check(_make_profile())
     flat = [" ".join(c) for c in seen]
     assert not any(c.startswith("sudo") or "thermlog" in c for c in flat)
+
+
+def _pmset_run(text):
+    base = _make_subprocess_result()
+
+    def run(cmd, **kw):
+        if "pmset" in " ".join(cmd):
+            r = base(cmd, **kw)
+            r.stdout = text
+            return r
+        return base(cmd, **kw)
+    return run
+
+
+def test_one_no_note_plus_recorded_warning_is_not_all_clear():
+    mod = _get_module()
+    text = ("Note: No thermal warning level has been recorded\n"
+            "Performance warning level = 70\n")
+    with patch("subprocess.run", side_effect=_pmset_run(text)):
+        result = mod.check(_make_profile())
+    f = [f for f in result.findings if f.data.get("check") == "thermal_throttle_state"]
+    assert f and f[0].severity == Severity.WARNING
+
+
+def test_all_clear_needs_both_thermal_and_performance_notes():
+    mod = _get_module()
+    text = "Note: No thermal warning level has been recorded\nNote: No CPU power status has been recorded\n"
+    with patch("subprocess.run", side_effect=_pmset_run(text)):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "thermal_throttle_state" for f in result.findings)

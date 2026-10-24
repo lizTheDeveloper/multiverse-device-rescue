@@ -66,6 +66,8 @@ class Module(ModuleBase):
             not_checked.append("the processor temperature")
         if not fan_findings:
             not_checked.append("fan speed")
+        if throttle_data and not throttle_findings:
+            not_checked.append("whether macOS is limiting the processor (its answer was not understood)")
         if not_checked:
             why = (
                 "Apple silicon Macs only share these with programs run as an "
@@ -200,6 +202,7 @@ class Module(ModuleBase):
                 capture_output=True,
                 text=True,
                 timeout=5,
+                stdin=subprocess.DEVNULL,
             )
             if (
                 current_result.returncode == 0
@@ -370,21 +373,6 @@ class Module(ModuleBase):
                             },
                         )
                     )
-                else:
-                    findings.append(
-                        Finding(
-                            title="CPU frequency normal",
-                            description=f"Current CPU frequency: {current_ghz:.2f} GHz (max: {max_ghz:.2f} GHz, {freq_percent:.0f}% of max)",
-                            severity=Severity.INFO,
-                            category=self.category,
-                            data={
-                                "check": "cpu_frequency",
-                                "current_ghz": current_ghz,
-                                "max_ghz": max_ghz,
-                                "percent_of_max": freq_percent,
-                            },
-                        )
-                    )
         except (ValueError, AttributeError):
             pass
 
@@ -403,18 +391,33 @@ class Module(ModuleBase):
             int(m)
             for m in re.findall(r"CPU_(?:Speed|Scheduler)_Limit\s*=\s*(\d+)", output)
         ]
-        recorded_none = "has been recorded" in output
-        if not limits and not recorded_none:
-            return findings  # not something we understand: treat as not read
+        lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+        none_thermal = any("No thermal warning level has been recorded" in ln for ln in lines)
+        none_perf = any("No performance warning level has been recorded" in ln for ln in lines)
+        # Any other line that is not a "Note:" and is not a limit/CPU-count line is a
+        # recorded level (or something we don't understand).
+        other = [
+            ln for ln in lines
+            if not ln.startswith("Note:")
+            and not re.match(r"CPU_(?:Speed_Limit|Scheduler_Limit|Available_CPUs)\b", ln)
+        ]
+        recorded_warning = bool(other)
+        if recorded_warning or any(v < 100 for v in limits):
+            limits_low = any(v < 100 for v in limits)
+        elif none_thermal and none_perf:
+            limits_low = False
+        else:
+            return findings  # cannot tell: caller reports it as not checked
 
         # Look for indicators of active throttling
-        if any(v < 100 for v in limits):
+        if limits_low or recorded_warning:
             findings.append(
                 Finding(
                     title="Your Mac is slowing itself down to stay cool",
                     description=(
-                        "Your Mac is currently running its processor slower than usual "
-                        "to keep it from getting too hot.\n\n"
+                        "macOS has recorded a thermal or performance warning, meaning "
+                        "it is (or recently was) running the processor slower than "
+                        "usual to keep it from getting too hot.\n\n"
                         "This usually happens when the computer is working hard or if "
                         "dust has built up inside, blocking airflow. You might notice "
                         "apps taking longer to open.\n\n"
