@@ -83,20 +83,21 @@ class Module(ModuleBase):
         # own default (0x95), which already covers removable drives, so absent
         # is the safe default and not a finding. 0x91 does NOT include 0x04.
         policy_int = _to_int(autorun_policy)
-        if autorun_state == "value" and policy_int is not None and not policy_int & 0x04:
+        # 0x91 (the commonly recommended value) and 0xFF switch AutoRun off for the
+        # drive types that matter and are always treated as protective.
+        protective = policy_int in (0x91, 0xFF) or bool(policy_int is not None and policy_int & 0x04)
+        if autorun_state == "value" and policy_int is not None and not protective:
             findings.append(
                 Finding(
-                    title=(
-                        "Your computer runs programs automatically when you plug in a USB drive"
-                    ),
+                    title="AutoRun is not switched off for discs and similar drives",
                     description=(
                         "A Windows setting called AutoRun has been set so that it is "
-                        "not switched off for USB drives. This means "
-                        "that if you plug in a USB drive that has malicious software on "
-                        "it, your computer might start that software automatically without "
-                        "asking you first.\n\n"
-                        "This is a common way for viruses to spread, so it is safer to "
-                        "turn it off.\n\n"
+                        "not switched off for CD/DVD discs and similar drives. A disc "
+                        "that has malicious software on it could start that software "
+                        "when it is inserted, without asking you first. (Since a 2009 "
+                        "Windows update, USB sticks can no longer start programs this "
+                        "way.)\n\n"
+                        "It is safer to turn it off.\n\n"
                         "What to do: Open the Start menu, type 'Local Group Policy Editor' "
                         "and press Enter. Go to Computer Configuration > Administrative "
                         "Templates > Windows Components > AutoPlay Policies, open 'Set "
@@ -114,11 +115,11 @@ class Module(ModuleBase):
         elif autorun_state == "value" and policy_int is not None:
             findings.append(
                 Finding(
-                    title="AutoRun is turned off for USB drives",
+                    title="AutoRun is turned off",
                     description=(
-                        "Windows AutoRun is switched off for removable drives "
-                        f"(setting {autorun_policy}), so a USB drive cannot start programs "
-                        "by itself."
+                        "Windows AutoRun is switched off "
+                        f"(setting {autorun_policy}), so discs and drives cannot start "
+                        "programs by themselves."
                     ),
                     severity=Severity.INFO,
                     category=self.category,
@@ -182,18 +183,18 @@ class Module(ModuleBase):
                     title="Disable AutoRun for removable drives",
                     description=(
                         "To disable AutoRun for removable and fixed drives, set the "
-                        "NoDriveTypeAutoRun registry value to 0x91:\n\n"
+                        "NoDriveTypeAutoRun registry value to 0xFF:\n\n"
                         "Method 1 (Group Policy Editor):\n"
                         "1. Open gpedit.msc\n"
                         "2. Navigate to: Computer Configuration > Administrative Templates > "
                         "Windows Components > AutoPlay Policies\n"
                         "3. Set 'Turn off AutoPlay' to Enabled\n"
-                        "4. Set 'NoDriveTypeAutoRun' to '0x91' (All drives)\n\n"
+                        "4. Set 'NoDriveTypeAutoRun' to '0xFF' (All drives)\n\n"
                         "Method 2 (Registry Editor):\n"
                         "1. Open regedit.exe\n"
                         "2. Navigate to: HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\"
                         "CurrentVersion\\Policies\\Explorer\n"
-                        "3. Create or modify DWORD 'NoDriveTypeAutoRun' with value 0x91\n\n"
+                        "3. Create or modify DWORD 'NoDriveTypeAutoRun' with value 0xFF\n\n"
                         "Note: This requires Administrator privileges and a system restart "
                         "may be required for the change to take effect."
                     ),

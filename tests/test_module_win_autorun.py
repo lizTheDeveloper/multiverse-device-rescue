@@ -87,7 +87,7 @@ def test_win_autorun_enabled_for_removable_drives():
 def test_hex_values_are_compared_as_numbers_not_decimal_text():
     """Regression: '0xff' / '0x4' are masks; 0x91 does not cover removable drives (0x04)."""
     mod = _get_module()
-    for value, expect_warning in (("0xff", False), ("0x4", False), ("0x91", True), ("145", True)):
+    for value, expect_warning in (("0xff", False), ("0x4", False), ("0x91", False), ("145", False)):
         with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value=value, autoplay_value="1")):
             result = mod.check(_make_profile())
         assert ("autorun_enabled" in _codes(result)) is expect_warning, value
@@ -201,3 +201,22 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.win_autorun.") for c in declared)
+
+
+def test_recommended_values_never_warn():
+    """0x91 (what the guide recommended) and 0xFF are protective; they must not warn."""
+    mod = _get_module()
+    for value in ("0x91", "0xff", "0xFF"):
+        with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value=value, autoplay_value="1")):
+            result = mod.check(_make_profile())
+        assert "autorun_enabled" not in _codes(result), value
+        assert not [f for f in result.findings if f.severity != Severity.INFO]
+
+
+def test_autorun_warning_text_does_not_claim_usb_executables():
+    mod = _get_module()
+    with patch("subprocess.run", side_effect=_fake_reg_query_run(autorun_value="0", autoplay_value="1")):
+        result = mod.check(_make_profile())
+    f = _codes(result)["autorun_enabled"]
+    assert "USB" in f.description and "no longer" in f.description
+    assert "plug in a USB drive that has malicious" not in f.description

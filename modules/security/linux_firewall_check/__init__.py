@@ -186,15 +186,17 @@ class Module(ModuleBase):
         result = self._tool("firewall-cmd", "--state")
         if result.error is not None:
             return {"tool": "firewalld", "installed": False, "active": None}
-        # `firewall-cmd --state` prints "running" (exit 0) or "not running" (exit
-        # non-zero). "running" is a substring of "not running", so compare whole.
-        text = result.stdout.strip().lower()
-        if text == "running" and result.returncode == 0:
+        # `firewall-cmd --state` prints "running" on stdout (exit 0). When the daemon is
+        # stopped it exits 252 and the message "not running" goes to STDERR. Anything
+        # else (permission denied, no D-Bus) is "could not tell".
+        out = result.stdout.strip().lower()
+        err = result.stderr.strip().lower()
+        if result.returncode == 0 and out == "running":
             active = True
-        elif text == "not running":
+        elif result.returncode == 252 or "not running" in out or "not running" in err:
             active = False
         else:
-            active = None  # e.g. permission denied or D-Bus unavailable
+            active = None
         return {"tool": "firewalld", "installed": True, "active": active}
 
     def _nftables(self) -> dict:

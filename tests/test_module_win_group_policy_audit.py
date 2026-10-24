@@ -24,6 +24,12 @@ COMPUTER SETTINGS
     The following GPOs were not applied because they were filtered out
     -------------------------------------------------------------------
         N/A
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
 """
 
 # A home PC: only the local policy, which every Windows PC has.
@@ -37,6 +43,12 @@ COMPUTER SETTINGS
     The following GPOs were not applied because they were filtered out
     -------------------------------------------------------------------
         N/A
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
 """
 
 GPRESULT_USER_OUTPUT = """
@@ -50,6 +62,12 @@ USER SETTINGS
     The following GPOs were not applied because they were filtered out
     -------------------------------------------------------------------
         N/A
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
 """
 
 GPRESULT_USER_LOCAL_ONLY = """
@@ -364,3 +382,31 @@ def test_unreadable_net_accounts_is_not_clean():
         result = mod.check(_make_profile())
     cc = [f for f in result.findings if f.code == "security.win_group_policy_audit.couldnt_check"]
     assert cc and "minimum password length" in cc[0].description
+
+
+GPRESULT_NOTHING_FILTERED = """
+COMPUTER SETTINGS
+------------------
+    Applied Group Policy Objects
+    -----------------------------
+        Local Group Policy
+
+    The computer is a part of the following security groups
+    -------------------------------------------------------
+        BUILTIN\\Administrators
+        Everyone
+        NT AUTHORITY\\Authenticated Users
+"""
+
+
+def test_security_groups_are_not_counted_as_policies():
+    """Regression: with nothing filtered, the security-groups block followed the GPO list and its
+    names became 'GPOs' -> false 'old work rules' WARNING on a home PC."""
+    mod = _get_module()
+    fake = MagicMock(returncode=0, stdout=GPRESULT_NOTHING_FILTERED, stderr="")
+    with patch("subprocess.run", return_value=fake):
+        assert mod._get_applied_gpos("computer") == []
+    with_gpos = GPRESULT_NOTHING_FILTERED.replace(
+        "        Local Group Policy\n", "        Local Group Policy\n        Corp Policy\n")
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=with_gpos, stderr="")):
+        assert mod._get_applied_gpos("computer") == ["Corp Policy"]

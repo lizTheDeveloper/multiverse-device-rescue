@@ -226,13 +226,23 @@ class Module(ModuleBase):
         if result.returncode != 0 or "Applied Group Policy Objects" not in out:
             return None
         section = out.split("Applied Group Policy Objects", 1)[1]
-        section = section.split("The following", 1)[0]
         gpos = []
+        seen_name = False
         for line in section.splitlines():
             gpo = line.strip()
-            if not gpo or set(gpo) <= set("-="):
+            if not gpo:
+                if seen_name:
+                    break  # a blank line ends the list of applied GPOs
                 continue
-            if gpo.lower() in ("n/a", "local group policy"):
+            # The next block (filtered GPOs, security groups) is not a policy list.
+            low = gpo.lower()
+            if low.startswith("the following") or low.startswith("the user is a part") \
+                    or low.startswith("the computer is a part") or "security groups" in low:
+                break
+            if set(gpo) <= set("-="):
+                continue
+            seen_name = True
+            if low in ("n/a", "local group policy"):
                 continue
             gpos.append(gpo)
         return gpos
