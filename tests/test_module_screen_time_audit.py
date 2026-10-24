@@ -43,7 +43,7 @@ def _fake_run_screen_time_disabled():
             cmd_str = cmd
 
         if "defaults read com.apple.ScreenTimeAgent ScreenTimeEnabled" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
+            return _make_subprocess_result(stdout="0\n")
         return _make_subprocess_result()
     return fake_run
 
@@ -59,7 +59,7 @@ def _fake_run_screen_time_enabled_no_passcode():
         if "ScreenTimeEnabled" in cmd_str:
             return _make_subprocess_result(stdout="1\n")
         elif "ScreenTimePasscodeSet" in cmd_str:
-            return _make_subprocess_result(stderr="", returncode=1)
+            return _make_subprocess_result(stdout="0\n")
         elif "ContentPrivacyRestrictionsEnabled" in cmd_str:
             return _make_subprocess_result(stderr="", returncode=1)
         elif "DowntimeEnabled" in cmd_str:
@@ -223,3 +223,32 @@ def test_emitted_codes_are_declared():
     declared = set(mod.emits_codes)
     assert declared, "emits_codes must be populated"
     assert all(c.startswith("security.screen_time_audit.") for c in declared)
+
+
+def test_real_mac_missing_keys_are_couldnt_check_not_off():
+    # Real macOS 26: `defaults read com.apple.ScreenTimeAgent ScreenTimeEnabled` prints
+    # "The domain/default pair of (...) does not exist" and exits 1, on a Mac whose
+    # Screen Time history shows it was set up.
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        return _make_subprocess_result(
+            stderr="The domain/default pair of (com.apple.ScreenTimeAgent, ScreenTimeEnabled) does not exist",
+            returncode=1,
+        )
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    text = " ".join(f.title + f.description for f in result.findings).lower()
+    assert "is not enabled" not in text
+    assert any(f.code == "security.screen_time_audit.couldnt_check" for f in result.findings)
+    assert not any(f.severity == Severity.WARNING for f in result.findings)
+
+
+def test_enabled_with_unreadable_passcode_is_not_a_no_passcode_warning():
+    mod = _get_module()
+    def fake_run(cmd, **kwargs):
+        if "ScreenTimeEnabled" in " ".join(cmd):
+            return _make_subprocess_result(stdout="1\n")
+        return _make_subprocess_result(returncode=1)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = mod.check(_make_profile())
+    assert not any(f.data.get("check") == "screen_time_no_passcode" for f in result.findings)

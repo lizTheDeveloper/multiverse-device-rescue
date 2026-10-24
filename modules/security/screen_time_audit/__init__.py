@@ -28,6 +28,7 @@ class Module(ModuleBase):
         "security.screen_time_audit.screen_time_no_passcode",
         "security.screen_time_audit.content_privacy_restrictions",
         "security.screen_time_audit.downtime_enabled",
+        "security.screen_time_audit.couldnt_check",
         "security.screen_time_audit.app_limits_configured",
         "security.screen_time_audit.communication_limits_configured",
         "security.screen_time_audit.screen_time_disabled",
@@ -67,7 +68,7 @@ class Module(ModuleBase):
 
             # Check if Screen Time passcode is set (critical for enforcing limits)
             passcode_set = self._check_screen_time_passcode()
-            if not passcode_set:
+            if passcode_set is False:
                 findings.append(
                     Finding(
                         title="Screen Time is on, but there is no passcode to protect it",
@@ -158,8 +159,26 @@ class Module(ModuleBase):
                 )
             )
 
-        # If Screen Time is not enabled, suggest it for family devices
-        if screen_time_enabled != "1":
+        # macOS doesn't keep the on/off switch where `defaults` can read it on every
+        # version, so a missing value means "couldn't tell", not "off".
+        if screen_time_enabled not in ("0", "1"):
+            findings.append(
+                Finding(
+                    title="Couldn't tell whether Screen Time is on",
+                    description=(
+                        "Reclaim City couldn't read whether Screen Time is turned on for "
+                        "this Mac. This is not a sign of a problem. To see for yourself, "
+                        "open System Settings > Screen Time."
+                    ),
+                    severity=Severity.INFO,
+                    category=self.category,
+                    code="security.screen_time_audit.couldnt_check",
+                    data={"check": "couldnt_check"},
+                )
+            )
+
+        # If Screen Time is explicitly off, mention it for family devices
+        if screen_time_enabled == "0":
             findings.append(
                 Finding(
                     title="Screen Time is not enabled",
@@ -288,30 +307,23 @@ class Module(ModuleBase):
                 ["defaults", "read", domain, key],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             if result.returncode == 0:
                 return result.stdout.strip()
             return ""
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return ""
 
-    def _check_screen_time_passcode(self) -> bool:
-        """Check if Screen Time passcode is set.
-
-        Returns:
-            True if passcode is set, False otherwise
-        """
-        try:
-            result = subprocess.run(
-                ["defaults", "read", "com.apple.ScreenTimeAgent", "ScreenTimePasscodeSet"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip() == "1"
+    def _check_screen_time_passcode(self) -> bool | None:
+        """Is a Screen Time passcode set? None if macOS doesn't say (key missing/unreadable)."""
+        value = self._read_defaults("com.apple.ScreenTimeAgent", "ScreenTimePasscodeSet")
+        if value == "1":
+            return True
+        if value == "0":
             return False
-        except OSError:
-            return False
+        return None
 
     def _check_app_limits(self) -> bool:
         """Check if any App Limits are configured.
@@ -324,12 +336,14 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "AppLimits"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             # If the key exists and has content, it's configured
             if result.returncode == 0 and result.stdout.strip():
                 return True
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _check_communication_limits(self) -> bool:
@@ -343,10 +357,12 @@ class Module(ModuleBase):
                 ["defaults", "read", "com.apple.ScreenTimeAgent", "CommunicationLimits"],
                 capture_output=True,
                 text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
             )
             # If the key exists and has content, it's configured
             if result.returncode == 0 and result.stdout.strip():
                 return True
             return False
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
